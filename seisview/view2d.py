@@ -1442,6 +1442,111 @@ def render_figure_image(plot: pg.PlotWidget,
     return _image_exporter(plot, opt).export(toBytes=True)
 
 
+# ------------------------------------------------------------ SVG 兼容垫片
+# Qt 6.10+ 的 QSvgGenerator 把路径写成 ``M 10 20 L 30 40``、矩阵写成
+# ``matrix(1 0 0 1 0 0)``（SVG 标准允许的空格分隔）；pyqtgraph 0.14 的
+# SVGExporter.correctCoordinates 却硬按 ``x,y`` / ``a,b,c,d,e,f`` 的逗号格式解析，
+# 于是 ``x,y = c.split(',')`` 抛 ValueError，SVG 导出直接失败（CI 上 PySide6 6.12
+# 首次暴露）。这里在 correctCoordinates 之前把 DOM 属性归一化成它认识的格式 —— 只改
+# 属性字符串，不改绘制逻辑；旧版 Qt 的输出归一化后逐字节不变（幂等），两条路都保住。
+
+_SVG_TOKEN = re.compile(r"[A-Za-z]|[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?")
+
+
+def _svg_pairs(text: str) -> str | None:
+    """把坐标序列归一成 ``x,y x,y``；遇到无法安全改写的指令返回 ``None``。"""
+    tokens = _SVG_TOKEN.findall(text)
+    if not tokens:
+        return None
+    out: list[str] = []
+    cmd = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isalpha():
+            if tok in "Zz":
+                # 闭合指令 pyqtgraph 解析不了：改成「连回起点」的显式线段
+                if not out:
+                    return None
+                first = [t for t in _SVG_TOKEN.findall(out[0])
+                         if not t.isalpha()]
+                if len(first) < 2:
+                    return None
+                out.append(f"L{first[0]},{first[1]}")
+                cmd = ""
+                i += 1
+                continue
+            # H / V（单参数）、A（弧线）等无法两两配对，保持原文不动
+            if cmd or tok not in "MLCQSTmlcqst":
+                return None
+            cmd = tok
+            i += 1
+            continue
+        if i + 1 >= len(tokens) or tokens[i + 1][0].isalpha():
+            return None
+        out.append(f"{cmd}{tok},{tokens[i + 1]}")
+        cmd = ""
+        i += 2
+    return " ".join(out)
+
+
+def _svg_matrix(text: str) -> str | None:
+    """``matrix(1 0 0 1 0 0)`` → ``matrix(1,0,0,1,0,0)``；已是逗号格式返回 None。"""
+    m = re.fullmatch(r"\s*matrix\(([^()]*)\)\s*", text)
+    if m is None or "," in m.group(1):
+        return None
+    vals = m.group(1).split()
+    if len(vals) != 6:
+        return None
+    return f"matrix({','.join(vals)})"
+
+
+def _normalize_svg_dom(node) -> None:
+    """递归把 Qt 6.10+ 的空格分隔 SVG 属性改成 pyqtgraph 0.14 认识的逗号格式。"""
+    try:
+        elements = ([node] if hasattr(node, "getAttribute") else []) + \
+                   list(node.getElementsByTagName("*"))
+    except Exception:
+        return
+    for el in elements:
+        if not hasattr(el, "getAttribute"):
+            continue
+        matrix = el.getAttribute("transform")
+        if matrix:
+            fixed = _svg_matrix(matrix)
+            if fixed is not None and fixed != matrix:
+                el.setAttribute("transform", fixed)
+        tag = getattr(el, "tagName", "")
+        attr = "d" if tag == "path" else ("points" if tag == "polyline" else "")
+        if not attr:
+            continue
+        text = el.getAttribute(attr)
+        if not text:
+            continue
+        fixed = _svg_pairs(text)
+        if fixed is not None and fixed != text:
+            el.setAttribute(attr, fixed)
+
+
+def _patch_svg_exporter_for_qt6() -> None:
+    """给 pyqtgraph 的 SVG 导出装一次兼容垫片（重复调用无副作用）。"""
+    # pyqtgraph.exporters 的 __init__ 里 ``SVGExporter`` 是**类**，会把同名子模块
+    # 盖掉；``import ... as`` 拿到的是类而不是模块，必须走 importlib。
+    import importlib
+    svgmod = importlib.import_module("pyqtgraph.exporters.SVGExporter")
+
+    if getattr(svgmod, "_seisview_svg_patch", False):
+        return
+    original = svgmod.correctCoordinates
+
+    def patched(node, *args, **kwargs):
+        _normalize_svg_dom(node)
+        return original(node, *args, **kwargs)
+
+    svgmod.correctCoordinates = patched
+    svgmod._seisview_svg_patch = True
+
+
 def export_figure(plot: pg.PlotWidget, path: str, fmt: str,
                   options: ExportFigureOptions | None = None) -> str:
     """把构建好的图写出 PNG / SVG（物理尺寸、DPI、透明背景、字体已生效）。"""
@@ -1450,6 +1555,7 @@ def export_figure(plot: pg.PlotWidget, path: str, fmt: str,
     out = str(path)
     fmt = str(fmt).lower()
     if fmt == "svg":
+        _patch_svg_exporter_for_qt6()
         from pyqtgraph.exporters import SVGExporter
         exporter = SVGExporter(plot.getPlotItem())
         params = exporter.parameters()
