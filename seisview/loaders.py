@@ -79,6 +79,10 @@ class VariableInfo:
         return f"{n:.1f} GB"
 
 
+class LoadCancelled(Exception):
+    """载入被用户取消。**不是错误**，调用方应静默收尾。"""
+
+
 class LoadError(RuntimeError):
     """读取失败（含不支持格式），消息面向用户，可直接显示。"""
 
@@ -138,7 +142,7 @@ def list_variables(path: str | os.PathLike) -> list[VariableInfo]:
             return _list_seismic(p)
         raise LoadError(
             f"不支持的扩展名：{suffix}（仅支持 .npy / .npz / .mat / .sgy / .segy / .su）")
-    except LoadError:
+    except (LoadError, LoadCancelled):
         raise
     except Exception as exc:
         raise LoadError(
@@ -615,13 +619,19 @@ def _lazy_seismic(p: Path, info: dict):
     return view
 
 
-def _load_seismic(p: Path) -> np.ndarray:
+def _load_seismic(p: Path, progress=None, cancel=None) -> np.ndarray:
+    report = progress or (lambda frac, text: None)
     t0 = time.perf_counter()
+    report(0.02, "正在扫描道头…")
     info = _scan_seismic(p)
     t1 = time.perf_counter()
     lazy = _lazy_seismic(p, info)
     t2 = time.perf_counter()
     if lazy is not None:
+        # 惰性视图只要几毫秒，但取消语义要一致：用户按过取消就不该再交出结果
+        if cancel is not None and cancel():
+            raise LoadCancelled()
+        report(1.0, "")
         if os.environ.get("SEISVIEW_PROFILE"):
             print(f"[SeisView] {p.name}: 扫道头 {t1 - t0:.3f}s / "
                   f"建 mmap 视图 {t2 - t1:.3f}s / 合计 {t2 - t0:.3f}s")
@@ -632,8 +642,14 @@ def _load_seismic(p: Path) -> np.ndarray:
             "请先在外部抽稀或只取一部分炮")
     cube = np.zeros((info["n_shot"], info["n_r"], info["ns"]),
                     dtype=np.dtype(info["store_dtype"] or "f4"))
+    n_blocks = max(1, len(info["blocks"]))
+    report(0.15, f"正在整块读入（{info['n_shot']} 炮）…")
     with _open_seismic(p) as f:
         for k, (kind, payload) in enumerate(info["blocks"]):
+            if cancel is not None and cancel():
+                raise LoadCancelled()
+            if k % 16 == 0:
+                report(0.15 + 0.8 * k / n_blocks, f"正在读第 {k + 1}/{n_blocks} 炮…")
             if kind == "range":
                 start, stop, r0 = payload
                 cube[k, r0:r0 + (stop - start)] = np.asarray(
@@ -642,6 +658,7 @@ def _load_seismic(p: Path) -> np.ndarray:
                 fidx, ridx = payload
                 cube[k, ridx] = np.asarray([f.trace[int(i)] for i in fidx],
                                            dtype=cube.dtype)
+    report(1.0, "")
     if os.environ.get("SEISVIEW_PROFILE"):
         t3 = time.perf_counter()
         print(f"[SeisView] {p.name}: 扫道头 {t1 - t0:.3f}s / "
@@ -661,42 +678,75 @@ def load_meta(path: str | os.PathLike, key: str) -> dict:
 
 
 # ====================================================================== 载入数组
-def load_array(path: str | os.PathLike, key: str) -> np.ndarray:
+def load_array(path: str | os.PathLike, key: str,
+               progress=None, cancel=None) -> np.ndarray:
     """载入指定变量。
 
     ``.npy`` 走 mmap（不占常驻内存），``.mat`` 走缓存，``.npz`` 只解压目标成员，
     ``.sgy``/``.segy``/``.su`` 按道头现搭 ``(炮, 道, 时间)`` 立方体。
+
+    ``progress(frac, text)`` 与 ``cancel()`` 可选：SEG-Y 整块读的循环里会逐炮回报
+    进度并检查取消（抛 :class:`LoadCancelled`）。``npz``/``mat`` 是一次到底的调用，
+    中途中断不了 —— 取消只能在它返回后生效。
     """
     p = Path(path)
     suffix = p.suffix.lower()
+    report = progress or (lambda frac, text: None)
     try:
         if suffix in SEISMIC_SUFFIXES:
-            return _load_seismic(p)
-        if suffix == ".npy":
-            arr = np.load(p, mmap_mode="r", allow_pickle=False)
-            if not np.issubdtype(arr.dtype, np.number):
-                raise LoadError(f"{key} 不是数值数组（{arr.dtype}）")
-            return arr
-        if suffix == ".npz":
-            with np.load(p, allow_pickle=False) as z:
-                if key not in z.files:
-                    raise LoadError(f"{p.name} 中不存在变量 {key}")
-                return z[key]
-        if suffix == ".mat":
-            data = _load_mat_cached(str(p))
-            if key not in data:
-                raise LoadError(f"{p.name} 中不存在变量 {key}")
-            arr = data[key]
-            if not isinstance(arr, np.ndarray):
-                raise LoadError(f"{key} 不是矩阵变量（{type(arr).__name__}）")
-            return arr
-        raise LoadError(f"不支持的扩展名：{suffix}")
-    except LoadError:
+            return _load_seismic(p, report, cancel)
+        report(0.05, "正在读取…")
+        arr = _load_array_plain(p, key, suffix)
+        if cancel is not None and cancel():
+            raise LoadCancelled()
+        report(1.0, "")
+        return arr
+    except (LoadError, LoadCancelled):
         raise
     except Exception as exc:
         raise LoadError(
             f"{p.name} 读取失败：文件可能已损坏或不是有效的 {suffix or '数据'} 文件"
             f"（{type(exc).__name__}）") from exc
+
+
+def _load_array_plain(p: Path, key: str, suffix: str) -> np.ndarray:
+    """非 SEG-Y 的读法（一次到底，中途无法取消）。"""
+    if suffix == ".npy":
+        arr = np.load(p, mmap_mode="r", allow_pickle=False)
+        if not np.issubdtype(arr.dtype, np.number):
+            raise LoadError(f"{key} 不是数值数组（{arr.dtype}）")
+        return arr
+    if suffix == ".npz":
+        with np.load(p, allow_pickle=False) as z:
+            if key not in z.files:
+                raise LoadError(f"{p.name} 中不存在变量 {key}")
+            return z[key]
+    if suffix == ".mat":
+        data = _load_mat_cached(str(p))
+        if key not in data:
+            raise LoadError(f"{p.name} 中不存在变量 {key}")
+        arr = data[key]
+        if not isinstance(arr, np.ndarray):
+            raise LoadError(f"{key} 不是矩阵变量（{type(arr).__name__}）")
+        return arr
+    raise LoadError(f"不支持的扩展名：{suffix}")
+
+
+def load_estimate(path: str | os.PathLike, key: str) -> dict | None:
+    """预估这次载入会占多少**常驻内存**（只对 SEG-Y/SU 有意义）。
+
+    返回 ``{"bytes", "lazy", "shots", "recs", "samples"}``，非 SEG-Y 返回 None。
+    ``lazy=True`` 表示能用零拷贝的 mmap 视图（:func:`_lazy_seismic`），此时几乎
+    不吃内存；``False`` 才需要整块读进内存。
+    """
+    p = Path(path)
+    if p.suffix.lower() not in SEISMIC_SUFFIXES:
+        return None
+    info = _scan_seismic(p)
+    return {"bytes": int(info["nbytes"]),
+            "lazy": _lazy_seismic(p, info) is not None,
+            "shots": int(info["n_shot"]), "recs": int(info["n_r"]),
+            "samples": int(info["ns"])}
 
 
 def file_fingerprint(path: str | os.PathLike) -> str:

@@ -30,3 +30,14 @@ class Dataset:
         self.pos = {"shot": self.vol.ns // 2,
                     "recv": self.vol.nr // 2,
                     "time": max(0, self.vol.nt // 4)}
+
+    def clamp_pos(self) -> None:
+        """把三个切片位置钳到这份数据自己的范围内。
+
+        对比时位置是**广播**给所有数据的，但低维数据在缺的那个轴上长度是 1：
+        不钳的话 ``pos["shot"]`` 会留着"第 12 炮"这种它根本没有的取值，
+        标题与读数就会显示一个不存在的位置（取片时虽然会被 clip 掩盖过去）。
+        """
+        self.pos["shot"] = min(max(int(self.pos.get("shot", 0)), 0), self.vol.ns - 1)
+        self.pos["recv"] = min(max(int(self.pos.get("recv", 0)), 0), self.vol.nr - 1)
+        self.pos["time"] = min(max(int(self.pos.get("time", 0)), 0), self.vol.nt - 1)

@@ -532,6 +532,76 @@ class VariableTable(QtWidgets.QTableWidget):
     def info_of_key(self, key: str) -> VariableInfo | None:
         return next((i for i in self._infos if i.key == key), None)
 
+    def select_key(self, key: str) -> None:
+        """把选中行对到某个变量上（载入哪个就高亮哪个，免得和实际显示对不上）。"""
+        for row in range(self.rowCount()):
+            item = self.item(row, 0)
+            if item is not None and item.text() == key:
+                self.selectRow(row)
+                return
+
+
+class VariableChoiceDialog(QtWidgets.QDialog):
+    """一个文件里有多个变量时，**先选要载入哪个，再去确认轴序**。
+
+    以前的顺序是反的：先自动载入第一个、立刻问轴序，想换变量得去左栏表里再点一次
+    ——那一次会**重读整个文件**，还得**再选一遍轴序**。选择提到最前面以后，
+    一次导入只读一次盘、只问一次轴序。
+
+    只有一个变量时不会弹这个框（见 DatasetService.pick_variable）。
+    """
+
+    def __init__(self, file_name: str, infos, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("选择变量")
+        self.setModal(True)
+        self.setMinimumWidth(480)
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        head = QtWidgets.QLabel("载入哪一个变量？")
+        head.setObjectName("Title")
+        root.addWidget(head)
+
+        hint = QtWidgets.QLabel(
+            f"{file_name}\n这个文件里有 {len(infos)} 个可载入的变量。"
+            "选好之后再确认轴序，一次读盘完成。")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self.table = VariableTable()
+        self.table.fill(infos)                     # fill 会选中第 1 行
+        # 高度按**实际行高**算，别用固定倍数：行高随字体变，多给的高度会留一坨空白。
+        # 超过 8 个变量就固定 8 行高，其余滚动。
+        self.table.resizeRowsToContents()
+        shown = min(len(infos), 8)
+        body = sum(self.table.rowHeight(r) for r in range(shown))
+        head = self.table.horizontalHeader().sizeHint().height()
+        self.table.setFixedHeight(body + head + 4)
+        self.table.itemDoubleClicked.connect(lambda _item: self.accept())
+        root.addWidget(self.table)
+
+        foot = QtWidgets.QHBoxLayout()
+        foot.setContentsMargins(0, 4, 0, 0)
+        foot.setSpacing(8)
+        foot.addStretch(1)
+        cancel = QtWidgets.QPushButton("取消")
+        cancel.setObjectName("Ghost")
+        cancel.clicked.connect(self.reject)
+        go = QtWidgets.QPushButton("载入这个变量")
+        go.setObjectName("Primary")
+        go.clicked.connect(self.accept)
+        go.setDefault(True)
+        foot.addWidget(cancel)
+        foot.addWidget(go)
+        root.addLayout(foot)
+
+    def selected(self):
+        return self.table.current_info()
+
 
 # ==================================================================== 轴序确认
 _ROLE_ORDER = (ROLE_SHOT, ROLE_RECV, ROLE_TIME)
@@ -1008,6 +1078,10 @@ class ExportDialog(QtWidgets.QDialog):
       对比模式下所有数据源叠加成一张图，线型单独设置；
     * **波形图** —— 同理，把当前单道波形重画成论文用图。
 
+    「剖面图 / wiggle 剖面 / 波形图」还有第三种输出格式：**MATLAB 脚本 (.m)**。
+    它不是另一种图，而是同一张图的另一种"落地方式"—— 写一个能直接运行的
+    ``.m`` 和配套的 ``.mat``，在 MATLAB 里重建出可继续编辑的 figure。
+
     入口只保留这一个（顶栏按钮 / Ctrl+E）：自定义导出、部分片层、剖面/波形图片导出
     都在这里分层，不再散落到多处。
     """
@@ -1021,13 +1095,16 @@ class ExportDialog(QtWidgets.QDialog):
                    ("Seismic Unix (.su)", "su")],
         "slices": [("NumPy 单文件 (.npy)", "npy"), ("NumPy 容器 (.npz)", "npz"),
                    ("MATLAB (.mat)", "mat")],
-        "slice_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg")],
-        "wiggle_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg")],
-        "wave_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg")],
+        "slice_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
+                        ("MATLAB 脚本 (.m)", "m")],
+        "wiggle_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
+                         ("MATLAB 脚本 (.m)", "m")],
+        "wave_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
+                       ("MATLAB 脚本 (.m)", "m")],
     }
     IMAGE_MODES = ("slice_image", "wiggle_image", "wave_image")
     SUFFIX = {"npy": ".npy", "npz": ".npz", "mat": ".mat", "sgy": ".sgy",
-              "su": ".su", "png": ".png", "svg": ".svg"}
+              "su": ".su", "png": ".png", "svg": ".svg", "m": ".m"}
 
     previewRequested = QtCore.Signal()
 
@@ -2245,8 +2322,8 @@ class PanelCapsule(QtWidgets.QFrame):
         self._effect.setOpacity(self.IDLE_OPACITY)
         self.setGraphicsEffect(self._effect)
         self._fade = QtCore.QPropertyAnimation(self._effect, b"opacity", self)
-        self._fade.setDuration(140)
-        self._fade.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        self._fade.setDuration(style.MOTION["fast"])
+        self._fade.setEasingCurve(style.ease_out())
 
     def set_slice_dots(self, count: int, detached: list[bool] | None = None) -> None:
         """剖面有几块、哪几块被拉出为独立窗口。只有 ≥ 2 块时才画点。"""
@@ -3621,7 +3698,8 @@ class ImportIntentDialog(QtWidgets.QDialog):
 
     def __init__(self, file_name: str, shape_text: str, current_text: str,
                  *, allow_compare: bool, compare_blocked: bool = False,
-                 dup_warning: str = "", parent=None):
+                 dup_warning: str = "", compare_note: str = "",
+                 refuse_reason: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("导入数据")
         self.setModal(True)
@@ -3659,8 +3737,17 @@ class ImportIntentDialog(QtWidgets.QDialog):
             ask.setObjectName("Hint")
             ask.setWordWrap(True)
             root.addWidget(ask)
+            if compare_note:
+                # 判定结果先摆出来：能并排哪几个面、还是只能叠波形 ——
+                # 用户不用点完"对比"再自己发现"剖面区只有一块"。
+                note = QtWidgets.QLabel(f"对比后可看：{compare_note}")
+                note.setObjectName("Hint")
+                note.setWordWrap(True)
+                root.addWidget(note)
         else:
-            ask = QtWidgets.QLabel("形状与当前数据不同，将替换当前数据。")
+            text = (f"无法对比：{refuse_reason}\n将替换当前数据。" if refuse_reason
+                    else "形状与当前数据不同，将替换当前数据。")
+            ask = QtWidgets.QLabel(text)
             ask.setObjectName("Hint")
             ask.setWordWrap(True)
             root.addWidget(ask)

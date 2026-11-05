@@ -307,15 +307,19 @@ def split_layout(size: int = 18, ink=None, on: bool = False) -> QtGui.QPixmap:
     return _end(p, pm)
 
 
-def reset_view(size: int = 18, ink=None) -> QtGui.QPixmap:
-    """「复位视角」：一圈带箭头的回转弧。挂在三维标题行右侧。"""
+def reset_view(size: int = 18, ink=None, angle: float = 70.0) -> QtGui.QPixmap:
+    """「复位」：一圈带箭头的回转弧。挂在三维标题行右侧与工作区胶囊的刷新键。
+
+    ``angle`` 是弧的**起点角**（度，逆时针，箭头跟着走）。刷新键把它从 70° 连续
+    转到 430°，画面上就是"绕一圈回到原位" —— 不必另做一套旋转素材。
+    """
     ink = style.TEXT_DIM if ink is None else ink
     pm, p = _begin(size)
     p.setPen(_pen(ink, 1.5))
     p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
     p.drawArc(QtCore.QRectF(4.0, 4.0, 10.0, 10.0),
-              int(70 * 16), int(250 * 16))
-    a = math.radians(70.0)                    # 箭头放在弧的起点（70°）
+              int(angle * 16), int(250 * 16))
+    a = math.radians(angle)                  # 箭头放在弧的起点
     cx = 9.0 + math.cos(a) * 5.0
     cy = 9.0 - math.sin(a) * 5.0
     p.setPen(QtCore.Qt.PenStyle.NoPen)

@@ -100,38 +100,54 @@ def screen_line_colors() -> tuple[str, ...]:
     return tuple(style.SCREEN_LINES)
 
 
+# 线型与颜色一起构成**双编码**：只靠颜色区分数据源，红绿色弱的用户（约 8% 男性）
+# 在 3 份数据叠加时会分不清哪条是哪条。顺序固定"实线优先"——第一份数据永远是
+# 最"正常"的那条，读图时不会因为线型本身先被注意到。
+_SCREEN_DASHES = ("solid", "dash", "dot", "dashdot")
+
+
 def screen_line_styles(n: int) -> list[tuple[str, str]]:
-    """屏幕要用的 (颜色, 线型)：一律实线，只用颜色区分数据源。"""
+    """屏幕要用的 ``(颜色, 线型)``：颜色 + 线型双编码，段数不叠加。"""
     colors = screen_line_colors()
-    return [(colors[i % len(colors)], "solid") for i in range(max(0, n))]
+    return [(colors[i % len(colors)], _SCREEN_DASHES[i % len(_SCREEN_DASHES)])
+            for i in range(max(0, n))]
 
 
 class _HoverLabel(QtWidgets.QLabel):
-    """剖面右上角的坐标读数。
+    """剖面右下角的坐标读数（HUD）。
 
-    关键约束：**文本变化不能改变布局尺寸**。普通 QLabel 的 sizeHint 会随文字长度
-    增长，在对比模式下会顶宽当前面板、把旁边的剖面挤窄（鼠标指到哪幅、哪幅就变大）。
-    这里把 sizeHint 钉成固定首选宽度、minimumSizeHint 钉成 0，文字过长时自动省略，
-    布局就完全不受悬停内容影响。
+    两条硬约束：
+
+    1. **文本变化不能改变布局尺寸** —— 它浮在图像上、不进任何布局，所以这一点
+       现在由"不参与布局"天然保证；但仍然把 ``minimumSizeHint`` 的宽度钉成 0，
+       万一将来有人把它塞回布局，也不会重演"鼠标指到哪幅、哪幅就变宽"。
+    2. **贴边不越界** —— 尺寸与位置由 :meth:`SlicePanel._place_hud` 统一算，
+       面板再窄也不会让读数跑到画面外面去。
+
+    多行：一行一项（索引 + 物理量）。等宽字体下两列自然对齐，数字跳动也不会让
+    整块胶囊忽宽忽窄。
     """
 
-    PREFERRED_WIDTH = 190
+    PREFERRED_WIDTH = 190        # 仅作上限参考，实际宽度按内容与面板宽度取小
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._full = "—"
-        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft
                           | QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.setText("—")
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred,
                            QtWidgets.QSizePolicy.Policy.Preferred)
 
     def sizeHint(self) -> QtCore.QSize:                 # noqa: N802
-        return QtCore.QSize(self.PREFERRED_WIDTH,
-                            self.fontMetrics().height() + 2)
+        fm = self.fontMetrics()
+        lines = self._full.splitlines() or [""]
+        width = max((fm.horizontalAdvance(ln) for ln in lines), default=0)
+        return QtCore.QSize(width + 18, fm.height() * len(lines) + 10)
 
     def minimumSizeHint(self) -> QtCore.QSize:          # noqa: N802
-        return QtCore.QSize(0, self.fontMetrics().height() + 2)
+        fm = self.fontMetrics()
+        return QtCore.QSize(0, fm.height() * max(1, len(self._full.splitlines())) + 10)
 
     def set_full_text(self, text: str) -> None:
         self._full = str(text)
@@ -143,11 +159,76 @@ class _HoverLabel(QtWidgets.QLabel):
         self._apply_elide()
 
     def _apply_elide(self) -> None:
+        # 逐行省略：elidedText 只处理单行，直接喂多行文本会得到一坨错位的东西
         width = max(0, self.width() - 2)
-        text = self.fontMetrics().elidedText(
-            self._full, QtCore.Qt.TextElideMode.ElideRight, width)
-        if text != self.text():
-            self.setText(text)
+        if width < 20:
+            # 还没被定位过（刚建出来、还没悬停过）：原样显示。
+            # 否则"0 宽度 → 省略成 ⋯ → 更窄"会自我强化，占位符都显示不出来。
+            if self.text() != self._full:
+                self.setText(self._full)
+            return
+        fm = self.fontMetrics()
+        shown = "\n".join(
+            fm.elidedText(line, QtCore.Qt.TextElideMode.ElideRight, width)
+            for line in self._full.splitlines())
+        if shown != self.text():
+            self.setText(shown)
+
+
+class _TitleLabel(QtWidgets.QLabel):
+    """剖面标题（数据名 + 切片位置），**不参与决定面板的最小宽度**。
+
+    这是一个比读数更隐蔽的布局陷阱：普通 QLabel 的 ``minimumSizeHint`` 就是整段
+    文字的宽度，于是标题越长，它所在面板的宽度下限越高。对比模式下三块并排时，
+    三个长文件名（如 ``marchenko_2022_snm_wd1e-4_field``）会把各自面板的下限顶到
+    300~550px；可用宽度不够时 QSplitter 只能**按最小宽度的比例**分配 —— 表现就是：
+
+    * 名字最长的那块（通常是后加进来的第三块）最宽，而且拖不窄；
+    * 刷新键里的"等分归位"调 ``setSizes`` 后又被最小值重新分配一遍，点了像没反应。
+
+    这里把 ``minimumSizeHint`` 的宽度钉成 0、放不下时末尾省略（与 ``_HoverLabel``
+    同一套做法），标题于是只影响"希望多宽"，不再决定"最少多宽"。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__("", parent)
+        self._full = ""
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred,
+                           QtWidgets.QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text)
+
+    def full_text(self) -> str:
+        """完整标题（仅供需要比较文本的调用方使用）。"""
+        return self._full
+
+    # sizeHint 仍按**完整文本**算：否则会形成"省略 → 更窄 → 省略更狠"的正反馈，
+    # 最后标题缩成 0 宽什么都看不见（同 ElidedLabel 的注释）。
+    def sizeHint(self) -> QtCore.QSize:                # noqa: N802 （Qt 接口名）
+        fm = self.fontMetrics()
+        return QtCore.QSize(fm.horizontalAdvance(self._full), fm.height())
+
+    def minimumSizeHint(self) -> QtCore.QSize:         # noqa: N802 （Qt 接口名）
+        return QtCore.QSize(0, self.fontMetrics().height())
+
+    def setText(self, text: str) -> None:              # noqa: N802 （Qt 接口名）
+        self._full = str(text)
+        self.updateGeometry()
+        self._apply()
+
+    def resizeEvent(self, ev) -> None:                 # noqa: N802 （Qt 接口名）
+        super().resizeEvent(ev)
+        self._apply()
+
+    def _apply(self) -> None:
+        width = max(0, self.width() - 2)
+        fm = self.fontMetrics()
+        shown = (fm.elidedText(self._full, QtCore.Qt.TextElideMode.ElideRight, width)
+                 if width else self._full)
+        if shown != super().text():
+            super().setText(shown)
+        # 省略后鼠标悬停能看到全名（不省略时不挂 tooltip，免得画面上冒提示）
+        self.setToolTip(self._full if shown != self._full else "")
 
 
 class SliceView(pg.PlotWidget):
@@ -440,8 +521,18 @@ class SliceView(pg.PlotWidget):
         super().mouseDoubleClickEvent(ev)
 
     def leaveEvent(self, ev) -> None:          # noqa: N802 （Qt 接口名）
-        super().leaveEvent(ev)
         self.hover_left.emit()
+        super().leaveEvent(ev)
+
+    def image_rect(self) -> QtCore.QRect:
+        """图像（ViewBox）在本控件坐标系里的矩形。
+
+        浮层要贴在"图像右下角"，不能用整个控件的高度来算 —— 控件底下还压着
+        坐标轴与刻度数字，按控件高度贴边会把刻度数字盖住。
+        """
+        vb = self.getViewBox()
+        poly = self.mapFromScene(vb.mapToScene(vb.boundingRect()))
+        return poly.boundingRect()
 
     def set_reference(self, value: float | None, text: str | None = None) -> None:
         """在剖面上标出下方单道波形取自哪一道。
@@ -484,10 +575,14 @@ class SliceView(pg.PlotWidget):
 
 # ==================================================================== 剖面对比面板
 class SlicePanel(QtWidgets.QFrame):
-    """一个数据集对应的剖面面板：标题行（抓手 + 线型图例 + 数据源名 + 读数）+ 剖面视图。
+    """一个数据集对应的剖面面板：标题行（抓手 + 线型图例 + 数据源名）+ 剖面视图。
 
     多数据对比时并排出现若干块，每块标题带数据源识别色，方便一眼对上哪块是哪份数据。
-    单份数据时不显示标题文字（只保留读数），避免和上方面板标题重复。
+    单份数据时不显示标题文字（只保留图例），避免和上方面板标题重复。
+
+    **坐标读数不在标题行**，而是浮在剖面右下角（见 :attr:`hover`）：标题行要放
+    "哪份数据 + 当前切片"，读数要放"光标处的索引与物理量"，两者的长度互不相干，
+    挤在一行里时读数会被长文件名压成 0 宽。
 
     标题行 ``header`` 是一个独立控件：主窗口在它上面挂**拖动**监听（拉出为独立窗口 /
     拖到另一块上交换顺序），所以这里不实现任何鼠标逻辑，只负责长这个样子。
@@ -495,6 +590,9 @@ class SlicePanel(QtWidgets.QFrame):
 
     picked = QtCore.Signal(int, int)            # (列号, 行号)
     hovered = QtCore.Signal(int, int)
+
+    HUD_MARGIN = 10                             # 读数距剖面右边 / 下边的留白
+    HUD_MIN_W = 96                              # 再窄也要够看清一行索引
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -518,13 +616,10 @@ class SlicePanel(QtWidgets.QFrame):
         self.swatch.setFixedSize(24, 10)
         self.swatch.setVisible(False)
         head.addWidget(self.swatch)
-        self.title = QtWidgets.QLabel("")
+        self.title = _TitleLabel()
         self.title.setObjectName("PanelTitle")
         head.addWidget(self.title)
         head.addStretch(1)
-        self.hover = _HoverLabel()
-        self.hover.setObjectName("Value")
-        head.addWidget(self.hover)
         lay.addWidget(self.header)
 
         self.view = SliceView()
@@ -532,6 +627,18 @@ class SlicePanel(QtWidgets.QFrame):
         self.view.hovered.connect(self.hovered)
         self.view.hover_left.connect(self.reset_hover)
         lay.addWidget(self.view, 1)
+        # 坐标读数**浮在图像右下角**，不进标题行：对比模式下标题要显示数据名与
+        # 切片位置，两者挤在一条 200px 的标题行里时读数会被压成 0 宽（一个字都
+        # 显示不出来）。沉到图上以后，它与标题互不争抢，还更靠近视线落点。
+        self.hover = _HoverLabel(self.view)
+        self.hover.setObjectName("HoverHud")
+        self.hover.setFont(style.mono_font(9))
+        # 浮层不能挡住取点/拖动/滚轮
+        self.hover.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hover.setVisible(False)
+        self.hover.resize(self.HUD_MIN_W, self.hover.sizeHint().height())
+        self.view.installEventFilter(self)
         self.set_title("", show=False)
         self.set_reorder_affordance(False)
 
@@ -551,11 +658,43 @@ class SlicePanel(QtWidgets.QFrame):
             self.swatch.setVisible(True)
 
     def set_hover(self, text: str) -> None:
+        """鼠标在画面上移动：更新读数并把它贴到右下角（见 :meth:`_place_hud`）。"""
         self.hover.set_full_text(text)
+        self._place_hud()
+        if not self.hover.isVisible():
+            self.hover.show()
+        self.hover.raise_()                     # 必须在图像之上
 
     def reset_hover(self) -> None:
-        """鼠标离开画面：用破折号表示“无坐标”（0 是合法坐标，不能拿来占位）。"""
+        """鼠标离开画面：读数**收起来**。
+
+        不再常驻显示破折号 —— 一块浮在图上、内容恒为"—"的胶囊只会挡住同相轴；
+        "现在没有坐标"这件事，看不见就是最准确的表达。文本仍置为"—"，
+        供需要读取当前状态的地方（含测试）使用。
+        """
         self.hover.set_full_text("—")
+        self.hover.hide()
+
+    def _place_hud(self) -> None:
+        """把读数贴在**图像**右下角；面板太窄时先收宽度，绝不越界。"""
+        if self.view.width() <= 0 or self.view.height() <= 0:
+            return
+        area = self.view.image_rect()
+        if area.width() < 40 or area.height() < 40:     # 还没画出来：退回整块控件
+            area = self.view.rect()
+        hint = self.hover.sizeHint()
+        avail = max(1, area.width() - 2 * self.HUD_MARGIN)
+        width = max(1, min(max(hint.width(), self.HUD_MIN_W), avail))
+        height = hint.height()
+        self.hover.resize(width, height)
+        self.hover.move(area.right() - width - self.HUD_MARGIN + 1,
+                        area.bottom() - height - self.HUD_MARGIN + 1)
+
+    def eventFilter(self, obj, ev) -> bool:                # noqa: N802 （Qt 接口名）
+        """面板尺寸变化时把读数重新贴边（浮层不参与布局，只能自己跟）。"""
+        if obj is self.view and ev.type() == QtCore.QEvent.Type.Resize:
+            self._place_hud()
+        return super().eventFilter(obj, ev)
 
     def set_reorder_affordance(self, on: bool) -> None:
         """对比模式才显示“换序”抓手；单数据时这里不该出现第二个六点。

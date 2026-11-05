@@ -19,6 +19,24 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui
 
+# ------------------------------------------------------------------ 动效
+# 时长与缓动**只在这里定义**，其它模块按语义取，不要再各写一个数字。
+# 语义：
+#   fast  —— 悬停淡入、图标之类的即时反馈（短到"感觉到但不等待"）
+#   base  —— 布局重排 / 尺寸插值（主力值；三块面板的收放都走它）
+#   slow  —— 窗口几何这类大范围变化
+#   sweep —— 一次性的"扫过"反馈（刷新键绕一圈）
+MOTION = {"fast": 120, "base": 190, "slow": 280, "sweep": 380}
+
+
+def ease_out() -> QtCore.QEasingCurve:
+    """统一缓动：快起慢收。
+
+    以前散着用 ``InOutCubic``（两头都慢），在"用户已经确认动作、只想快点落定"的
+    场合会显得拖沓；``OutQuart`` 起步即走、尾段收得干净，更像仪器的响应。
+    """
+    return QtCore.QEasingCurve(QtCore.QEasingCurve.Type.OutQuart)
+
 # ------------------------------------------------------------------ 调色板
 # 每组键与模块顶层的名字一一对应；set_theme 会把它们原样装回全局。
 _DEEPBLUE = {
@@ -366,6 +384,13 @@ QPushButton#Primary {{
 QPushButton#Primary:hover {{
     background-color: {PRIMARY_HOVER};
 }}
+/* 通用规则 QPushButton:disabled 用的是元素选择器，特异性低于 #Primary / #Play，
+   不加这几条的话禁用态仍然是亮的——按钮看着能点、其实点不动。 */
+QPushButton#Primary:disabled, QPushButton#Play:disabled {{
+    background-color: {DISABLED_BG};
+    border-color: {DISABLED_BORDER};
+    color: {TEXT_OFF};
+}}
 QPushButton#Ghost {{
     background-color: transparent;
     border: 1px solid {LINE};
@@ -710,6 +735,17 @@ QProgressBar {{
     font-size: 10px;
 }}
 QProgressBar::chunk {{ background-color: {ACCENT}; border-radius: 2px; }}
+
+/* 剖面右下角的坐标读数（HUD）。浮在图像之上，所以底色要够沉才读得清，
+   但保留一点透明度，不至于把同相轴整块盖死。 */
+QLabel#HoverHud {{
+    background-color: {CAPSULE_BG};
+    color: {TEXT};
+    border: 1px solid {LINE};
+    border-radius: 9px;
+    padding: 3px 9px;
+    font-size: 10px;
+}}
 """
 
 

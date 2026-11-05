@@ -4,9 +4,9 @@
 
 SeisView is a desktop visualization and conversion tool for seismic data. It provides linked 3D volume, 2D slice and single-trace waveform views, multi-dataset comparison, and export of publication-ready figures and data files.
 
-![SeisView main window](assets/主界面v0.4.0.png)
+![SeisView main window](assets/主界面v0.5.0.png)
 
-![Example data loaded](assets/载入示例后的界面v0.4.0.png)
+![Example data loaded](assets/载入示例后的界面v0.5.0.png)
 
 ---
 
@@ -14,11 +14,13 @@ SeisView is a desktop visualization and conversion tool for seismic data. It pro
 
 - **Data loading**: reads `.npy`, `.npz`, `.mat`, `.sgy` / `.segy` and `.su` files. Files can be dragged into the window or opened from the command line.
 - **Linked views**: the 3D volume, common-shot slice, common-receiver slice, time slice and single-trace waveform stay linked. Selecting a face on the volume or a trace on a slice keeps the slice position and target trace consistent across views.
-- **Multi-dataset comparison**: displays up to three datasets of the same shape side by side, with synchronized slices and target traces. All panels share one color-scale window, and overlaid curves are colored by dataset order.
+- **Multi-dataset comparison**: displays up to three datasets side by side, with synchronized slices and target traces. All panels share one color-scale window, and overlaid curves are colored by dataset order. Datasets of different dimensions can be mixed: a 3D volume next to its 2D slice, a 2D slice with a single-trace waveform overlay, or 3D + 2D + trace together.
+- **Recent files & session restore**: the top-bar "Recent" menu lists recently opened files with their variable names (hover for the full path). The current set of datasets is remembered on exit and restored on the next launch.
 - **Display controls**: density image or wiggle-only rendering, color-scale mode, contrast, AGC and render decimation. Controls that do not apply to the current view are disabled.
 - **Sweep browsing**: the playhead or playback moves through slices continuously for inspecting lateral continuity.
 - **Workspace layout**: single-view and split-view modes with several preset layouts. Panels can be reordered, torn off into floating windows, or docked back.
-- **Export and conversion**: whole volumes, per-slice data, slice figures, wiggle slice figures and waveform figures. Figures are written as PNG / SVG with physical axis units; wiggle and waveform figures support curve styles and a legend toggle.
+- **Export and conversion**: whole volumes, per-slice data, slice figures, wiggle slice figures and waveform figures. Figures are written as PNG / SVG with physical axis units, or as **MATLAB scripts (`.m` + `_data.mat`)** that rebuild an editable figure inside MATLAB.
+- **Diagnostics**: run logs and crash logs are written locally; error dialogs offer a button to open the log folder.
 
 ## Typical use cases
 
@@ -95,6 +97,7 @@ The top-bar **Export / Convert** button (`Ctrl+E`) provides the following conten
 | Slice figure | PNG / SVG | White background, four-sided axes and a color bar |
 | Wiggle slice figure | PNG / SVG | Wiggle-only figure; all compared datasets overlaid |
 | Waveform figure | PNG / SVG | Current trace; all compared datasets included |
+| MATLAB script | `.m` + `_data.mat` | Rebuilds the figure as a native, editable MATLAB figure; color map, physical size, fonts and figure language follow the export settings, with automatic CJK font switching for Chinese captions |
 
 Matrix exports contain only the data, without sampling metadata; missing traces are filled with 0. Figures are redrawn from the full-resolution slice or trace data (independent of on-screen decimation) and use the current color scale, contrast and AGC settings; they do not include the UI theme or window decoration.
 
@@ -113,7 +116,7 @@ Figure export provides the following settings:
 - The waveform figure can export a selected time range, adjustable in 0.1 s steps.
 - The export preview supports wheel zoom and drag-to-pan.
 
-![Export PNG settings](assets/导出png设置v0.4.0.png)
+![Export PNG settings](assets/导出png设置v0.5.0.png)
 
 ## Build the Windows application
 
@@ -130,6 +133,18 @@ dist\SeisView\SeisView.exe
 - OpenGL 4.x for the 3D view (if unavailable, slice and waveform views still work and a message is shown in the right panel)
 
 ## Changelog
+
+### v0.5.0
+
+- **Cross-dimension comparison**: datasets no longer need identical shapes. A 3D volume can sit next to its own 2D common-shot slice (the 2D panel stays fixed while the volume sweeps), a 2D slice can overlay a single-trace waveform, and 3D + 2D + trace can be compared all at once — two slice panels, three waveform curves, the 3D panel as usual. Panel eligibility is decided per dimension; data that cannot produce a panel or match the time axis is rejected with a clear reason.
+- **MATLAB script export**: slice / wiggle / waveform figures can be exported as a `.m` script with a companion `_data.mat` that rebuilds an editable figure in MATLAB (save it as a native `.fig` with `savefig`). Color map, physical size, fonts and figure language follow the export settings; Chinese captions switch to a CJK font automatically.
+- **Recent files & session restore**: a top-bar "Recent" menu lists recently opened files and variables (long names elided in the middle, full path on hover). The current set of datasets is remembered on exit and restored on the next launch, including slice direction, position and the active panel; auto-restore can be disabled in the menu.
+- **Import flow reworked to "choose variable first, then axis order"**: multi-variable files show a variable list first, then the axis-order dialog, with a single disk read per import (previously switching variables re-read the whole file and re-asked axis order). Single-variable files skip the list. Dragging in several files only asks on the first one; command-line launches never ask.
+- **Readouts & feedback**: slice coordinate readouts moved to a bottom-right overlay (long file names no longer squeeze them to zero width); it hides automatically when the mouse leaves. The workspace refresh button spins once when clicked; screen curves now use color + line-style dual encoding, synchronized between the header legend and the waveform legend; animation durations and easing are unified (120 / 190 / 280 / 380 ms, ease-out).
+- **More robust loading and export**: large files load on a worker thread with a cancellable progress bar (SEG-Y can be truly interrupted; `.npz` / `.mat` are single-shot calls, so cancel takes effect when the read finishes); SEG-Y files with irregular trace headers that must be read in full show an estimated memory footprint and ask before loading; failed exports delete the half-written file, and multi-figure failures are merged into one message.
+- **Diagnostics**: new run logs and crash logs; uncaught exceptions record the full stack and offer to open the log folder; every error dialog has an "Open log" button.
+- **Fixes**: slice widths in three-dataset comparison no longer become uneven (the third panel had a hidden minimum width caused by its title text, and even splitting used ratios instead of exact pixels); "Open file" no longer silently replaces the current dataset when one is loaded (it now asks compare or replace); the disabled primary button no longer looks clickable; very long names no longer stretch the "Recent" menu off-screen.
+- **Engineering**: added GitHub Actions (Windows × Python 3.10 / 3.11 running the full test suite); pinned dependencies with `requirements.lock.txt`; the version number now has a single source (`make_version_info.py` generates the exe version resource from `__version__`). Tests grew from 125 to 191.
 
 ### v0.4.0
 

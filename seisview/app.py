@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import APP_NAME
+from . import APP_NAME, __version__
 
 # 启动画面用色**先写死**：此时还不 import style，尽量缩短“进程已启动、
 # 但屏幕上还没有任何窗口”的空窗期。取值与默认深蓝主题一致。
@@ -105,6 +105,9 @@ def _pyi_splash():
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
+    # 日志与崩溃钩子要**最先装好**：后面任何一步崩了都得有现场可查
+    from . import diagnostics
+    diagnostics.setup()
     # 让所有 OpenGL 上下文共享资源（必须在 QApplication 之前设）。
     # 三维面板可以整块拉到独立窗口 / 再放回来，控件会被 reparent、GL 上下文随之重建；
     # 不共享的话，pyqtgraph 缓存在类上的着色器程序在新上下文里全部失效，三维面板
@@ -121,7 +124,9 @@ def main(argv: list[str] | None = None) -> int:
     splash = None if boot_splash is not None else _make_splash()
 
     from . import style
-    style.apply_theme(app)
+    theme_key = style.apply_theme(app)
+    diagnostics.install_qt_handler()
+    diagnostics.log_banner({"版本": __version__, "主题": theme_key})
     icon = asset_path("seisview.ico") or asset_path("seisview.png")
     if icon is not None:                 # 任务栏 / 标题栏图标
         app.setWindowIcon(QtGui.QIcon(str(icon)))
@@ -147,9 +152,13 @@ def main(argv: list[str] | None = None) -> int:
         QtCore.QTimer.singleShot(60, _close_boot)
     elif splash is not None:
         splash.finish(win)
-    # 命令行里给了文件就直接打开
+    # 命令行里给了文件就直接打开；否则把上次那组数据摆回来。
+    # 用 singleShot(0) 让主窗口先画出第一帧：恢复要把窗口标题/状态栏都改一遍，
+    # 先让用户看到"窗口起来了"，再看到"数据在往里填"。
     if len(argv) > 1:
         win.open_path(argv[1])
+    else:
+        QtCore.QTimer.singleShot(0, win.restore_last_session)
     return app.exec()
 
 

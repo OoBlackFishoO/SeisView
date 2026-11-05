@@ -14,6 +14,7 @@ from .layout_config import (CAPSULE_KEY, GROUP_OF, KEY_PAIR, PANEL_LABELS,
                             PANEL_ORDER, PANEL_PRIORITY, PINNED_OF,
                             WORKSPACE_MARGIN)
 from .view2d import SlicePanel
+from .volume import volume_rank
 from .widgets import (LAYOUT_TITLE, THREE_KEYS,
                       pair_layout, three_free_pair)
 
@@ -351,13 +352,15 @@ class LayoutEngine:
         （``_default3_key``，没配过就是内置的 B）。
         清空数据再导入不一定能救 —— 浮窗状态是独立于数据的一份状态，只有这里会重置它。
         """
+        self._animate_reset_button()          # 先给自己一个"按到了"的反馈
         for widget in list(self.host._detached):
             self.host._close_detached(widget, silent=True)
         self.host._reclaim_stray_panels()
         self.host._clear_drag_layout(relayout=False)   # 万一是拖动中途调用：先撤掉瞬时状态
         avail = self._available_panels()
         one_d = avail == {"trace"}
-        two_d = bool(self.host.datasets) and all(d.vol.is_single_shot for d in self.host.datasets)
+        two_d = bool(self.host.datasets) and max(
+            volume_rank(d.vol) for d in self.host.datasets) <= 1
         self.host._content_shown = {"slice": "slice" in avail, "trace": "trace" in avail,
                                     "right": "right" in avail and not two_d}
         if one_d:
@@ -374,18 +377,33 @@ class LayoutEngine:
 
         剖面之间是用户可拖动的 splitter：拖窄一块、拖宽另一块之后，
         刷新键除了复位整体布局，也应当把这几块"归位"成等宽。
+
+        可用宽度取 ``splitter.width() - 分隔条``，而不是 ``sum(sizes())``：
+        后者不含分隔条、也可能是面板刚重建时的旧值，算出来的等分值会偏小，
+        交给 Qt 归一化后仍是"差不多"而不是"一样宽"。
         """
         sp = getattr(self.host, "slice_split", None)
         count = sp.count() if sp is not None else 0
         if count < 2:
             return
-        total = self._total(sp)
-        if total > count:
-            base, extra = divmod(total, count)
-            target = [base + (1 if i < extra else 0) for i in range(count)]
+        # 只按**可见**的那几块等分：低维对比数据的面板是隐藏的（只进波形面板），
+        # 把它们算进分母会让可见面板永远差一截。
+        kids = [sp.widget(i) for i in range(count)]
+        visible = [i for i, w in enumerate(kids) if w is not None and not w.isHidden()]
+        if len(visible) < 2:
+            return                      # 只剩一块：splitter 自己会让它铺满
+        total = sp.width() - sp.handleWidth() * (len(visible) - 1)
+        if total <= 0:                       # 还没显示出来：退回已有尺寸
+            total = self._total(sp)
+        target = [0] * count
+        if total >= len(visible):
+            base, extra = divmod(total, len(visible))
+            for n, i in enumerate(visible):
+                target[i] = base + (1 if n < extra else 0)
         else:
             # 剖面还没显示（尺寸为 0）时给等权值，等它拿到空间自然等分。
-            target = [1] * count
+            for i in visible:
+                target[i] = 1
         self._apply_sizes(sp, target, animate=False)
 
     def _reclaim_stray_panels(self) -> None:
@@ -402,13 +420,18 @@ class LayoutEngine:
             self.host._restore_detached(widget)
 
     def _available_panels(self) -> set[str]:
-        """当前数据允许显示的面板：一维只有单道，二维没有三维，三维全开。"""
+        """当前数据允许显示的面板：以**最高维**那份为准。
+
+        三维在场 → 三块都能开；只有二维 → 剖面 + 单道（三维收起）；只有一维 →
+        只剩单道。低维的对比数据不改变这个判断（它只进单道波形面板）。
+        """
         vols = [d.vol for d in self.host.datasets]
         if not vols:
             return set(PANEL_ORDER)
-        if all(v.is_single_trace for v in vols):
+        top = max(volume_rank(v) for v in vols)
+        if top == 0:
             return {"trace"}
-        if all(v.is_single_shot for v in vols):
+        if top == 1:
             return {"slice", "trace"}
         return set(PANEL_ORDER)
 
@@ -426,7 +449,8 @@ class LayoutEngine:
                 kind, 20, style.TEXT if on and allowed else style.TEXT_MUTE,
                 style.ACCENT, on and allowed)))
             btn.setToolTip(self.host._capsule_tip(key, on, allowed))
-        n = len(self.host.panels)
+        # 圆点表示"剖面区里有几块" —— 低维对比数据不占剖面区，不该算进去
+        n = sum(1 for h in self.host.panel_holders if not h.isHidden())
         group_floating = self.host._is_detached(self.host.slice_wrap)
         self.host.capsule.set_slice_dots(n, [group_floating] * n)
         f1, f2 = (self.host._pair_order + ["", ""])[:2]
@@ -440,14 +464,72 @@ class LayoutEngine:
             else "交换先后")
         self.host._sync_reset_entry()
 
+    def _reset_icon(self, angle: float = 70.0) -> QtGui.QIcon:
+        """刷新键的图标：一条回转弧，``angle`` 决定弧的起点角。"""
+        return QtGui.QIcon(icons.reset_view(18, style.TEXT_DIM, angle))
+
     def _sync_reset_entry(self) -> None:
         """胶囊右侧的刷新键：一键复位布局并找回所有面板（对比剖面同时等宽归位）。"""
         cap = getattr(self.host, "capsule", None)
         if cap is None:
             return
-        cap.reset_btn.setIcon(QtGui.QIcon(
-            icons.reset_view(18, style.TEXT_DIM)))
+        if getattr(self.host, "_reset_anim", None) is not None:
+            return                      # 旋转动画在跑：图标交给它逐帧画，别抢
+        cap.reset_btn.setIcon(self._reset_icon())
         cap.reset_btn.setToolTip("复位布局／找回所有面板／对比剖面等宽")
+
+    def _animate_reset_button(self) -> None:
+        """刷新键"绕一圈"：把回转弧从 70° 转到 430°。
+
+        这个键一次会做很多事（收浮窗 → 重建布局树 → 动画改窗口尺寸），原先按钮本身
+        一动不动，用户不确定"到底点到了没有"，反馈只落在最底下那行状态文字上。
+        让图标自己扫一圈，动作与结果就对上了。
+
+        两个刻意的取舍：**只转一圈、不循环**（循环旋转会被读成"正在加载"，而这
+        是个瞬时动作）；转动期间**禁用按钮**（连点会触发两轮布局动画互相抢）。
+        """
+        cap = getattr(self.host, "capsule", None)
+        if cap is None:
+            return
+        self._stop_reset_anim()
+        anim = QtCore.QVariantAnimation(self.host)
+        anim.setDuration(style.MOTION["sweep"])
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(style.ease_out())
+
+        def _frame(value) -> None:
+            try:
+                cap.reset_btn.setIcon(self._reset_icon(70.0 + 360.0 * float(value)))
+            except RuntimeError:               # 窗口已关：动画随宿主一起没了
+                pass
+
+        def _done() -> None:
+            self.host._reset_anim = None
+            try:
+                cap.reset_btn.setIcon(self._reset_icon())
+                cap.reset_btn.setEnabled(True)
+            except RuntimeError:               # pragma: no cover
+                pass
+
+        anim.valueChanged.connect(_frame)
+        anim.finished.connect(_done)
+        cap.reset_btn.setEnabled(False)
+        self.host._reset_anim = anim
+        anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _stop_reset_anim(self) -> None:
+        anim = getattr(self.host, "_reset_anim", None)
+        if anim is None:
+            return
+        self.host._reset_anim = None
+        try:
+            anim.stop()
+        except RuntimeError:                   # DeleteWhenStopped 已经删了对象
+            pass
+        cap = getattr(self.host, "capsule", None)
+        if cap is not None:
+            cap.reset_btn.setEnabled(True)
 
     def _capsule_tip(self, key: str, on: bool, allowed: bool = True) -> str:
         name = PANEL_LABELS[key]
@@ -578,7 +660,8 @@ class LayoutEngine:
         self.host._save_ui_state()
         self.host.status.setText("已恢复内置默认布局。")
 
-    def _relayout_content(self, animate: bool = True, duration: int = 190) -> None:
+    def _relayout_content(self, animate: bool = True,
+                          duration: int = style.MOTION["base"]) -> None:
         """按当前摆法 + 三块面板的显隐重排右侧工作区。
 
         **总窗口大小也跟着走**：先按当前排版算一遍"自然尺寸"（见
@@ -1022,7 +1105,7 @@ class LayoutEngine:
         anim.setStartValue(self.host.geometry())
         anim.setEndValue(QtCore.QRect(anchor.x() + off.x(), anchor.y() + off.y(),
                                       tw, th))
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        anim.setEasingCurve(style.ease_out())
         anim.finished.connect(self.host._ensure_on_screen)
         self.host._layout_anim = anim
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
@@ -1073,7 +1156,8 @@ class LayoutEngine:
         return max(1, sum(splitter.sizes()))
 
     def _apply_sizes(self, splitter: QtWidgets.QSplitter, target: list[int],
-                     animate: bool, duration: int = 190, on_done=None) -> None:
+                     animate: bool, duration: int = style.MOTION["base"],
+                     on_done=None) -> None:
         """把 splitter 的尺寸切到目标值；``animate`` 时用缓动插值滑过去。
 
         动画期间每一帧都调 ``setSizes``，所以剖面会跟着重绘 —— 抽稀之后的图足够快，
@@ -1116,7 +1200,7 @@ class LayoutEngine:
         anim.setDuration(duration)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        anim.setEasingCurve(style.ease_out())
         anim.valueChanged.connect(_frame)
         anim.finished.connect(_finish)
         self.host._size_anims[id(splitter)] = anim
@@ -1190,8 +1274,13 @@ class LayoutEngine:
             self.host.slice_split.setStretchFactor(k, 1)
         if self.host.panels:
             # 显式给一次等分尺寸：不依赖之后某个时机才发生的布局遍历，
-            # 免得"先空一帧再出现"看着像闪一下
-            self.host.slice_split.setSizes([1] * len(self.host.panels))
+            # 免得"先空一帧再出现"看着像闪一下。
+            #
+            # **必须按实际像素算**，不能给 ``[1] * n`` 这种比例值：QSplitter 拿到
+            # 一个远小于可用宽度的总量时，是"保留原有偏差、只把增量平均分摊"，
+            # 于是面板刚插进来时按 sizeHint 排出来的那点偏差会被一直留着 ——
+            # 三块里第三块总是窄一截，刷新键之外没有任何时机再去纠正它。
+            self._equalize_slice_panels()
         self.host._sync_empty_hint()
 
     def _sync_empty_hint(self) -> None:

@@ -7,7 +7,15 @@ echo  SeisView 打包（文件夹模式，双击即用）
 echo ============================================
 echo.
 
-echo [1/3] 检查 PyInstaller ...
+echo [1/4] 同步版本资源 ...
+python make_version_info.py
+if errorlevel 1 (
+    echo      生成 assets\version_info.txt 失败。
+    pause
+    exit /b 1
+)
+
+echo [2/4] 检查 PyInstaller ...
 python -c "import PyInstaller" 2>nul
 if errorlevel 1 (
     echo      未安装，正在安装 ...
@@ -19,10 +27,10 @@ if errorlevel 1 (
     )
 )
 
-echo [2/3] 生成图标 ...
+echo [3/4] 生成图标 ...
 python make_icon.py
 
-echo [3/3] 开始打包（第一次会慢一些，几分钟）...
+echo [4/4] 开始打包（第一次会慢一些，几分钟）...
 python -m PyInstaller seisview.spec --noconfirm --clean
 if errorlevel 1 (
     echo.

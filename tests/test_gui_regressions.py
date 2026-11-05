@@ -189,6 +189,232 @@ class GuiRegressionTest(unittest.TestCase):
         QtTest.QTest.qWait(80)
         self.assertLessEqual(max(sp.sizes()) - min(sp.sizes()), 2)
 
+    def test_compare_panels_stay_equal_with_long_names(self):
+        """长文件名 + 窄窗口：三块剖面必须等宽，且最右那块不能被标题顶住。
+
+        真实数据名常带方法名与参数（``..._snm_wd1e-4_field``）。普通 QLabel 的
+        ``minimumSizeHint`` 就是整段文字的宽度，于是标题越长、面板的宽度下限越高；
+        三块并排时可用宽度一旦不够，QSplitter 就按"最小宽度比例"分配 —— 表现为
+        最右那块最宽、拖不窄，刷新键调等分也没反应。
+        """
+        names = ["marchenko_2022_orig",
+                 "marchenko_2022_snm_wd1e-4",
+                 "marchenko_2022_snm_wd1e-4_field"]
+        for ds, name in zip(self.win.datasets, names):
+            ds.vol.name = name
+        self.win._refresh_all()
+        # 关掉"窗口跟着排版变大"，把工作区压到三块并排明显不够宽的程度
+        self.win._follow_layout = False
+        self.win.resize(1180, 720)
+        QtTest.QTest.qWait(200)
+
+        sp = self.win.slice_split
+        self.assertEqual(sp.count(), 3)
+        # 标题只应影响"想多宽"，不该决定"最少多宽"（此前每块 400~550px）
+        for panel in self.win.panels:
+            self.assertLessEqual(panel.minimumSizeHint().width(), 200)
+            self.assertLessEqual(panel.title.minimumSizeHint().width(), 1)
+
+        # 导入第三份之后本来就该等宽，不该等用户点刷新键
+        self.assertLessEqual(max(sp.sizes()) - min(sp.sizes()), 2)
+
+        # 刷新键：手动拖歪后必须拉平
+        total = sum(sp.sizes())
+        sp.setSizes([total - 200, 100, 100])
+        QtTest.QTest.qWait(40)
+        self.win.reset_panel_layout()
+        QtTest.QTest.qWait(120)
+        self.assertLessEqual(max(sp.sizes()) - min(sp.sizes()), 2)
+
+        # 最右一块必须能被拖窄（曾被标题顶在 550px 左右）
+        total = sum(sp.sizes())
+        sp.setSizes([(total - 150) // 2, (total - 150) // 2, 150])
+        QtTest.QTest.qWait(60)
+        self.assertLessEqual(sp.sizes()[-1], 200)
+
+    def test_hover_hud_floats_in_image_corner(self):
+        """坐标读数是浮在图像右下角的 HUD：不进标题行、不越界、不拦鼠标、离开即收。"""
+        self.win._solo("slice")
+        QtTest.QTest.qWait(260)
+        panel = self.win.panels[0]
+        self.assertIs(panel.hover.parent(), panel.view)      # 挂在图上而不是标题行
+        self.assertFalse(panel.header.isAncestorOf(panel.hover))
+        self.assertTrue(panel.hover.testAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+
+        self.win._on_hover(0, 12, 40)
+        QtTest.QTest.qWait(50)
+        self.assertTrue(panel.hover.isVisible())
+        self.assertIn("\n", panel.hover.text())              # 两行：索引 + 物理量
+        area = panel.view.image_rect()
+        geo = panel.hover.geometry()
+        self.assertTrue(area.contains(geo), f"HUD {geo} 越出图像区 {area}")
+        # 读数变长也不会改变面板宽度（它不参与布局）
+        panel.set_hover("R 99999  999999.9 m\nT 99999  99.999 s")
+        QtTest.QTest.qWait(30)
+        self.assertTrue(area.contains(panel.hover.geometry()))
+
+        panel.view.hover_left.emit()
+        QtTest.QTest.qWait(30)
+        self.assertFalse(panel.hover.isVisible())
+        self.assertEqual(panel.hover.text(), "—")
+
+    def test_reset_button_spins_once(self):
+        """刷新键只转一圈、不循环；转动期间禁用，结束后恢复。"""
+        btn = self.win.capsule.reset_btn
+        self.win.reset_panel_layout()
+        QtTest.QTest.qWait(40)
+        self.assertIsNotNone(self.win._reset_anim)
+        self.assertFalse(btn.isEnabled())            # 防连点：两次会撞两轮布局动画
+        QtTest.QTest.qWait(500)
+        self.assertIsNone(self.win._reset_anim)
+        self.assertTrue(btn.isEnabled())
+
+    def test_open_file_asks_intent_when_data_loaded(self):
+        """已有数据时「打开文件」必须问"对比还是替换"，不能静默替换。
+
+        曾经这条路径直接 ``open_source(reset=True)``：用户以为只是"再打开一个看看"，
+        正在看的数据就被换掉了，没有任何提示。现在与拖放共用 ``_import_one``。
+        """
+        import tempfile
+        from seisview.loaders import VariableInfo
+
+        self.win.clear_data()
+        QtTest.QTest.qWait(150)
+        self.win._install_primary(_volume(1.0, seed=1), "", "base")
+        QtTest.QTest.qWait(150)
+        self.assertEqual(len(self.win.datasets), 1)
+
+        fd, path = tempfile.mkstemp(suffix=".npy")
+        os.close(fd)
+        shown: dict = {}
+
+        class _FakeIntent:                     # 替身：记录被问到，并给出选择
+            def __init__(self, *args, **kwargs):
+                shown["args"] = args
+                shown["allow_compare"] = kwargs.get("allow_compare")
+                self.choice = _FakeIntent.choice
+
+            def exec(self) -> int:
+                shown["asked"] = True
+                return 0
+
+        orig_dlg = mw.ImportIntentDialog
+        orig_list = mw.DatasetService.list_variables
+        orig_build = mw.DatasetService.build_variable_vol
+        try:
+            info = VariableInfo(key="k", shape=(4, 6, 24), dtype="<f4", nbytes=2304)
+            mw.DatasetService.list_variables = lambda self, p: [info]
+            mw.DatasetService.build_variable_vol = \
+                lambda self, p, key, i=None: _volume(2.0, seed=7)
+            mw.ImportIntentDialog = _FakeIntent
+
+            # 选"对比" → 追加成第二份
+            _FakeIntent.choice = "compare"
+            self.win._import_paths([path])
+            QtTest.QTest.qWait(200)
+            self.assertTrue(shown.get("asked"), "导入时没有询问对比还是替换")
+            self.assertTrue(shown.get("allow_compare"))
+            self.assertEqual(len(self.win.datasets), 2)
+
+            # 选"取消" → 什么都不变
+            shown.clear()
+            _FakeIntent.choice = None
+            self.win._import_paths([path])
+            QtTest.QTest.qWait(150)
+            self.assertTrue(shown.get("asked"))
+            self.assertEqual(len(self.win.datasets), 2)
+        finally:
+            mw.ImportIntentDialog = orig_dlg
+            mw.DatasetService.list_variables = orig_list
+            mw.DatasetService.build_variable_vol = orig_build
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def test_compare_accepts_lower_dimension_section(self):
+        """三维可以和它的二维剖面对比：两块并排，二维那面固定不随扫掠变化。"""
+        self.win.clear_data()
+        QtTest.QTest.qWait(120)
+        self.win._install_primary(
+            mw.SeisVolume("vol", np.zeros((6, 8, 32), np.float32)), "", "vol")
+        QtTest.QTest.qWait(150)
+        self.win._append_dataset(
+            mw.SeisVolume("sec", np.zeros((1, 8, 32), np.float32)), "", "sec")
+        QtTest.QTest.qWait(250)
+
+        self.assertEqual(len(self.win.datasets), 2)
+        plan = self.win.compare_plan()
+        self.assertEqual(plan.modes, ("shot",))          # 只有共炮点能并排
+        self.assertEqual(plan.comparable_modes, ("shot",))
+        self.assertEqual(self.win.reference_index, 0)    # 基准是三维那份
+        self.assertEqual(self.win.render_slots(), (0, 1))
+        self.assertFalse(self.win.panel_holders[1].isHidden())
+        self.assertIn("固定", self.win.panels[1].title.full_text())
+
+        # 扫掠：三维那块换片，二维那块的数据保持不变、炮号被钳在 0
+        before = np.array(self.win._processed_image(1)[0], copy=True)
+        self.win._on_slice_index(3)
+        QtTest.QTest.qWait(120)
+        self.assertEqual(self.win.datasets[1].pos["shot"], 0)
+        self.assertTrue(np.array_equal(
+            before, np.array(self.win._processed_image(1)[0], copy=True)))
+
+    def test_trace_only_compare_hides_slice_panel(self):
+        """二维 + 单道：一维数据只叠在波形里，不在剖面区占一块。"""
+        self.win.clear_data()
+        QtTest.QTest.qWait(120)
+        self.win._install_primary(
+            mw.SeisVolume("sec", np.zeros((1, 8, 32), np.float32)), "", "sec")
+        QtTest.QTest.qWait(150)
+        self.win._append_dataset(
+            mw.SeisVolume("tr", np.zeros((1, 1, 32), np.float32)), "", "tr")
+        QtTest.QTest.qWait(250)
+
+        self.assertEqual(len(self.win.datasets), 2)
+        self.assertEqual(self.win.render_slots(), (0,))   # 只有二维出剖面
+        self.assertFalse(self.win.panel_holders[0].isHidden())
+        self.assertTrue(self.win.panel_holders[1].isHidden())
+        self.assertEqual(self.win.layout_engine._available_panels(),
+                         {"slice", "trace"})              # 没有三维
+        traces, _peaks, _sr = self.win._traces()
+        self.assertEqual(len(traces), 2)                  # 两条道都进波形面板
+
+    def test_three_way_mixed_compare(self):
+        """3D + 2D + 1D 三份混合：一块三维、两块剖面、波形叠三条。"""
+        self.win.clear_data()
+        QtTest.QTest.qWait(120)
+        self.win._install_primary(
+            mw.SeisVolume("vol", np.zeros((6, 8, 32), np.float32)), "", "vol")
+        QtTest.QTest.qWait(150)
+        self.win._append_dataset(
+            mw.SeisVolume("sec", np.zeros((1, 8, 32), np.float32)), "", "sec")
+        QtTest.QTest.qWait(150)
+        self.win._append_dataset(
+            mw.SeisVolume("tr", np.zeros((1, 1, 32), np.float32)), "", "tr")
+        QtTest.QTest.qWait(250)
+
+        self.assertEqual(len(self.win.datasets), 3)
+        plan = self.win.compare_plan()
+        self.assertEqual(plan.modes, ("shot",))       # 不退化成"三面全开"
+        self.assertEqual(self.win.render_slots(), (0, 1))
+        self.assertEqual([not h.isHidden() for h in self.win.panel_holders],
+                         [True, True, False])         # 一维不占剖面区
+        self.assertEqual(len(self.win._traces()[0]), 3)
+        # 三维面板仍然可用：最高维是三维
+        self.assertEqual(self.win.layout_engine._available_panels(),
+                         {"slice", "trace", "right"})
+        self.assertEqual(self.win.reference_index, 0)
+
+    def test_screen_styles_are_dual_encoded(self):
+        """屏幕曲线不能只靠颜色区分数据源：三份数据的线型必须互不相同。"""
+        styles = mw.view2d.screen_line_styles(3)
+        self.assertEqual(len(styles), 3)
+        self.assertEqual(len({pair[1] for pair in styles}), 3)
+        self.assertEqual(styles[0][1], "solid")      # 第一份永远是实线
+        self.assertEqual(len(mw.view2d.screen_line_styles(1)), 1)
+
     # ---------------------------------------------------------------- B3
     def test_sidebar_collapse_keeps_workspace_size(self):
         # 窗口要足够宽，收起侧边栏后总宽度仍高于最小尺寸，才能验证“工作区像素不变”

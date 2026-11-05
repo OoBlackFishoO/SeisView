@@ -1,7 +1,8 @@
-"""v0.4.0 发布守卫：空维度、坏文件、NaN、路径安全、缓存与打包配置。"""
+"""发布守卫：空维度、坏文件、NaN、路径安全、缓存、版本与打包配置。"""
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from collections import OrderedDict
@@ -194,19 +195,25 @@ class ReleaseGuardTest(unittest.TestCase):
             _close(win)
 
     # ------------------------------------------------------------ 对比替换守卫
-    def test_compare_replace_requires_same_shape(self) -> None:
+    def test_compare_replace_respects_dimension_compat(self) -> None:
+        """替换后整组仍要能对比：换维度可以（退化为只叠波形），采样点数不同不行。"""
         win = make_window()
         errors = _silence_errors(win)
         try:
-            install(win, synthetic_volume())
+            install(win, synthetic_volume())          # 6 × 8 × 32
             win._append_dataset(synthetic_volume(seed=2), "", "v2")
             QtTest.QTest.qWait(200)
             shapes = [d.vol.shape for d in win.datasets]
-            one_d = SeisVolume("1d", np.zeros((1, 1, 32), dtype=np.float32))
-            ok = win.dataset_service.replace_active(one_d, "", "one")
-            self.assertFalse(ok)
+
+            # 时间轴点数不同 → 换完之后连波形都叠不了 → 拒绝，数据原样保留
+            bad = SeisVolume("1d", np.zeros((1, 1, 99), dtype=np.float32))
+            self.assertFalse(win.dataset_service.replace_active(bad, "", "bad"))
             self.assertEqual([d.vol.shape for d in win.datasets], shapes)
             self.assertTrue(errors)
+
+            # 同采样点数的低维数据 → 允许（对比退化成只叠单道波形）
+            one_d = SeisVolume("1d", np.zeros((1, 1, 32), dtype=np.float32))
+            self.assertTrue(win.dataset_service.replace_active(one_d, "", "one"))
         finally:
             _close(win)
 
@@ -308,15 +315,51 @@ class ReleaseGuardTest(unittest.TestCase):
         self.assertEqual(spec.count('"pyqtgraph.exporters"'), 1)
         self.assertIn('(SPLASH_IMG, "assets")', spec)
 
-        self.assertEqual(__version__, "0.4.0")
-        info = (root / "assets" / "version_info.txt").read_text("utf-8")
-        self.assertIn("filevers=(0, 4, 0, 0)", info)
-        self.assertIn('StringStruct("FileVersion", "0.4.0")', info)
-        self.assertIn('StringStruct("ProductVersion", "0.4.0")', info)
-
         req = (root / "requirements.txt").read_text("utf-8")
         self.assertIn("pyqtgraph>=0.14", req)
         self.assertIn("segyio>=1.9.14", req)
+        # 每条依赖都要有上界：没有上界就等于"装到哪个大版本看运气"
+        for line in req.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            self.assertIn("<", line, f"依赖缺少上界：{line}")
+
+        lock = (root / "requirements.lock.txt").read_text("utf-8")
+        for name in ("numpy", "scipy", "PySide6", "shiboken6", "pyqtgraph",
+                     "PyOpenGL", "segyio"):
+            self.assertIn(f"{name}==", lock, f"锁文件缺少 {name}")
+
+    def test_version_info_is_generated_from_single_source(self) -> None:
+        """版本号只写在 seisview/__init__.py；version_info.txt 必须与生成结果一致。"""
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import make_version_info
+
+        on_disk = (root / "assets" / "version_info.txt").read_text("utf-8")
+        generated = make_version_info.render()
+        self.assertEqual(
+            on_disk, generated,
+            "assets/version_info.txt 与模板生成结果不一致：跑一下 make_version_info.py")
+
+        v = __version__
+        tup = ", ".join(str(n) for n in make_version_info.version_tuple(v))
+        self.assertIn(f"filevers=({tup})", generated)
+        self.assertIn(f"prodvers=({tup})", generated)
+        self.assertIn(f'StringStruct("FileVersion", "{v}")', generated)
+        self.assertIn(f'StringStruct("ProductVersion", "{v}")', generated)
+
+    def test_version_tuple_handles_suffixes(self) -> None:
+        """发版时可能写 0.5.0-rc1 这种，四位整数元组不能因此炸掉。"""
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        import make_version_info
+
+        self.assertEqual(make_version_info.version_tuple("1.2.3"), (1, 2, 3, 0))
+        self.assertEqual(make_version_info.version_tuple("0.5.0-rc1"), (0, 5, 0, 0))
+        self.assertEqual(make_version_info.version_tuple("2"), (2, 0, 0, 0))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,11 @@
-numpy>=1.24
-scipy>=1.10
-PySide6>=6.5
-pyqtgraph>=0.14
-PyOpenGL>=3.1
-segyio>=1.9.14
+# SeisView 运行时依赖
+#
+# 全部给上界：这个工程依赖的是"大版本内 API 稳定"的假设，而 numpy 2.x / PySide6 7
+# 这种大版本跳跃会直接改 API —— 之前没有 CI 兜底，装到哪个版本全看运气。
+# 要**完全复现**验证过的组合，用 requirements.lock.txt。
+numpy>=1.24,<3
+scipy>=1.10,<2
+PySide6>=6.5,<7
+pyqtgraph>=0.14,<1
+PyOpenGL>=3.1,<4
+segyio>=1.9.14,<2
