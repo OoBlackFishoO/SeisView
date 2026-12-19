@@ -52,4 +52,3 @@ class WorkspaceState:
     is_1d: bool = False
     detached: dict = field(default_factory=dict)
     drag_vis: set[str] = field(default_factory=set)
-    preview_dock: set[str] = field(default_factory=set)

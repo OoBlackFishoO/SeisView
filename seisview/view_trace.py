@@ -29,7 +29,7 @@ class TraceView(QtWidgets.QWidget):
         self.plot = pg.PlotWidget(background=style.GL_BG)
         self.plot.setMenuEnabled(False)
         self.plot.showGrid(x=True, y=True, alpha=0.14)
-        self.plot.setMinimumHeight(120)
+        self.plot.setMinimumHeight(70)
         vb = self.plot.getViewBox()
         vb.setDefaultPadding(0.02)
         self.plot.setLabel("bottom", "时间 T (s)", color=style.TEXT_DIM)

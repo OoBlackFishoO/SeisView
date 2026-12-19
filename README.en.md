@@ -4,9 +4,18 @@
 
 SeisView is a desktop visualization and conversion tool for seismic data. It provides linked 3D volume, 2D slice and single-trace waveform views, multi-dataset comparison, and export of publication-ready figures and data files.
 
-![SeisView main window](assets/主界面v0.5.0.png)
+![Side-by-side comparison](assets/workspace-compare.png)
 
-![Example data loaded](assets/载入示例后的界面v0.5.0.png)
+## Workspace preview
+
+These controls are available in the current source build. The published v0.5.0 packages retain their original interface.
+
+1. Open the A/B demo from the start screen or select two or three files. Check the variables, axis order and scales together. The batch dialog uses milliseconds for the sampling interval and the sidebar uses seconds.
+2. Click a section to select a trace. Hover to inspect raw values. Use the sidebar to compare sources, edit scales for the active source or copy selected rows. Enter a zero-based slice index in the sidebar or drag the bottom track. The speed selector and loop switch sit beside Play. Drag panel headers to rearrange views, or reset the layout from the upper right. The settings gear opens [Default Layout](assets/workspace-layout.png), where you can save preferred arrangements and choose whether to show the 3D view on file import. Saving leaves the current workspace intact.
+3. Difference compares two raw sections. With three sections, choose **2 − 1, 3 − 1 or 3 − 2** using the sidebar numbers. Single traces only participate in waveform comparisons. Sections must match in grid, slice, position and spacing. Confirm the origins, trace order and amplitude units for each file pair. Scroll to zoom, drag with the left button to pan and double-click to reset. All three panels share a window. Switching between aligned pairs preserves the window and updates the statistics. The limit is eight million samples per section.
+4. Bookmarks store the main views, positions and display settings for the same ordered set of files and variables. Demo bookmarks last until exit.
+
+![Linked difference inspection](assets/workspace-difference.png)
 
 ---
 
@@ -19,7 +28,7 @@ SeisView is a desktop visualization and conversion tool for seismic data. It pro
 - **Display controls**: density image or wiggle-only rendering, color-scale mode, contrast, AGC and render decimation. Controls that do not apply to the current view are disabled.
 - **Sweep browsing**: the playhead or playback moves through slices continuously for inspecting lateral continuity.
 - **Workspace layout**: single-view and split-view modes with several preset layouts. Panels can be reordered, torn off into floating windows, or docked back.
-- **Export and conversion**: whole volumes, per-slice data, slice figures, wiggle slice figures and waveform figures. Figures are written as PNG / SVG with physical axis units, or as **MATLAB scripts (`.m` + `_data.mat`)** that rebuild an editable figure inside MATLAB.
+- **Export and conversion** supports whole volumes, individual slices, section figures, wiggle plots and waveforms. Combine shots from multiple sources into a single PNG or SVG.
 - **Diagnostics**: run logs and crash logs are written locally; error dialogs offer a button to open the log folder.
 
 ## Typical use cases
@@ -70,21 +79,29 @@ When a `.npy` / `.npz` / `.mat` file is opened for the first time, SeisView asks
 
 - The shot, receiver and time dimensions are taken from `FieldRecord`, the in-shot `TraceNumber` order and the samples.
 - When sources and receivers are at different positions, the receiver axis represents the in-shot trace number, and a time slice is a shot/trace index plane.
-- Missing traces are located by trace number and left empty; the load summary reports them.
-- Large files are read on demand; the complete dataset is not loaded into memory when the file is opened.
+- Reliable trace numbering preserves gaps as NaN. Review the summary when trace numbering is ambiguous.
+- Regular datasets with supported encodings load on demand. Other files may require a full read.
 
 ## Interface and controls
 
 | Area | Operation |
 | --- | --- |
-| Top bar | Open file, load sample, export / convert |
-| Left settings | Select variable, set sampling interval and trace spacing, switch slice direction, adjust display and comparison settings |
+| Welcome | Open data, compare A/B, load sample |
+| Top bar | Open file, recent files, clear data and export / convert when data is loaded |
+| Data | Select a source, inspect raw values or expand physical scales to edit the sampling interval and receiver and shot spacing |
+| Slice position | Choose a common-shot, common-receiver or time slice and enter a zero-based index |
+| Density plot | Change the color map and contrast. Expand amplitude limits and decimation for more options. AGC exposes a window selector and does not apply to time slices |
+| Waveform | Switch between off, overlay and wiggle only. Adjust trace count and gain when enabled. Normalize individual traces independently |
+| Comparison | Add or remove sources and toggle index synchronization. If the data card is collapsed, select the current source here |
+| Playback strip | Drag to seek, step, play or pause. Change speed during playback. Turn off looping to stop at the last slice |
 | 3D panel | Drag to rotate, wheel to zoom; click a face to switch to that slice |
 | Slice panel | Left-drag to pan, wheel to zoom, double-click to reset; click to select the target trace |
 | Waveform panel | Shows the current trace; overlays multiple datasets in comparison mode |
 | Panel header | Drag to move or tear off; the slice group header moves all panels, while the inner `⇄` grip only swaps dataset order |
 
-![Settings interface](assets/设置界面v0.4.0.png)
+With single traces only, slice, density and playback controls disappear until you add section data.
+
+![Expanded scales, gain and waveform controls](assets/workspace-controls.png)
 
 ## Export and conversion
 
@@ -94,29 +111,66 @@ The top-bar **Export / Convert** button (`Ctrl+E`) provides the following conten
 | --- | --- | --- |
 | Whole volume | `.npy` / `.npz` / `.mat` / SEG-Y / SU | All samples, shaped shot × receiver × time |
 | Per-slice | `.npy` / `.npz` / `.mat` | One file per slice along a selected direction; optional slice range |
-| Slice figure | PNG / SVG | White background, four-sided axes and a color bar |
-| Wiggle slice figure | PNG / SVG | Wiggle-only figure; all compared datasets overlaid |
-| Waveform figure | PNG / SVG | Current trace; all compared datasets included |
-| MATLAB script | `.m` + `_data.mat` | Rebuilds the figure as a native, editable MATLAB figure; color map, physical size, fonts and figure language follow the export settings, with automatic CJK font switching for Chinese captions |
+| Section figure | PNG / SVG | Current slice, separate figures by source or a multi-shot figure |
+| Wiggle section | PNG / SVG | Overlaid curves or a multi-shot figure |
+| Waveform | PNG / SVG | Current trace with optional source comparisons |
 
-Matrix exports contain only the data, without sampling metadata; missing traces are filled with 0. Figures are redrawn from the full-resolution slice or trace data (independent of on-screen decimation) and use the current color scale, contrast and AGC settings; they do not include the UI theme or window decoration.
+Exports pause playback and stage files before replacing their targets. Completed files remain after a batch cancellation. Matrix exports omit sampling metadata and preserve NaN for detected gaps. Figures are redrawn from the full-resolution slice or trace data (independent of on-screen decimation) and use the current color scale, contrast and AGC settings; they do not include the UI theme or window decoration.
+
+### Figure presets and preview
+
+Choose a density style independently of the output dimensions. Opening the dialog still inherits workspace colors and limits. Thumbnails use sampled shot gathers. Check the proof before exporting. Both built-in styles start with the color bar hidden. Enable it manually to keep it visible across style changes.
+
+| Style | Behavior |
+| --- | --- |
+| Paper | Grayscale, inward ticks and a top horizontal axis. Keeps the current layout. |
+| Residual analysis | C shows raw B − A. All panels share a palette and limits and bypass AGC. Optional residual enhancement gives C its own symmetric P98 range. [Example](assets/residual-example.png) |
+| My templates | Save, update, rename and delete local styles. The two most recently used appear beside the built-in styles. |
+
+Multi-panel figures use standalone letters such as (a) and (b). Clear C = B − A in the three-panel layout to select C manually. Residuals require matching shapes, shot indices, dt, dx and ds, with up to eight million samples per panel. Confirm origins, trace order and amplitude units separately.
+
+Draw multiple arrows and magnified insets on any density panel. Expand the proof to hide the settings. Drag arrow endpoints or move the entire line. Select a mark to edit color, stroke width and arrowhead size. Move the source and inset independently. Resize the sampled region with its corners, or drag inset corners to change magnification. Choose a rectangle, ellipse or circle and toggle the leader. Magnification ranges from 1.1× to 12×. The source region shrinks if needed to keep the inset inside its panel. [Example](assets/figure-annotations.png)
+
+Use the arrow keys to nudge a selection, Delete to remove it and Ctrl+Z or Ctrl+Y to undo or redo. Marks stay with their data and layout until the dialog closes. Batch export of separate images has no shared annotations. Templates save dimensions, typography, colors, automatic limit settings and axis styling. They exclude data, captions, manual limits, annotations and layout.
+
+Density plots open on the current view with Chinese labels, a top horizontal axis, inward ticks, a four-sided frame and no color bar. Common-shot sections measure distance from the midpoint of the receiver array using the receiver spacing. The vertical axis shows zero-based sample indices and can switch to seconds. [See a synthetic grayscale section](assets/section-example.png).
+
+Colors and amplitude limits (CLim) follow the main view by default. Drag the slider right to narrow the range and increase contrast. P95, P98 and P99 estimate percentiles of absolute amplitudes from display samples. Enter a positive half-width for symmetric limits or specify both endpoints. Active AGC still applies. Values beyond the limits take the endpoint colors without changing the data. Reset restores the workspace colors and limits.
+
+Press Ctrl+E. Select the figure type under Draw figures, or open Convert data to choose a whole volume or individual slices and [preview the raw values](assets/export-data.png).
+
+For section and wiggle plots, select **1 × 2, 1 × 3 or 2 × 2**. Pick a source and a zero-based shot index S for each panel. For example, choose A/12, B/3, C/12 and A/20. You can also reuse one source throughout. Single traces use the waveform view. Each panel uses its own scale and the selected coordinates. Density plots share amplitude limits by default. Export writes one file without changing the main view. Choose the single-panel layout to return to the active slice.
+
+Choose a double-column figure (180 × 130 mm, 300 DPI), a single-column figure (90 × 70 mm, 600 DPI) or a widescreen presentation (1920 × 1080 PNG). Multi-panel presets adjust font size and line width. For grayscale, follow a grayscale workspace or select grayscale for export only.
+
+Presets keep the title, axis labels, time selection and destination. Choose a separate export color map without changing the workspace. Advanced settings include fonts, ticks and curve styles. When exporting multiple sections, switching preview sources keeps the selected batch intact.
+
+Quick preview uses display samples and caps the longest side at 1200 px. Open the full-size preview for full sampling.
+
+![Figure presets and preview](assets/figure-studio.png)
+
+### Optional AI adjustments
+
+Select a preset and open [AI adjustments](assets/figure-assistant.png). Enter the full HTTPS URL of a Chat Completions endpoint, model name and any required API key. Loopback services can also use HTTP. The key is used only within the current export dialog.
+
+Describe a change such as “Keep the dimensions, use English labels and move the color bar to the bottom.” Request suggestions, review the changes and apply them. Undo is available until the next edit.
+
+Requesting suggestions sends your instruction and drawing parameters to the selected service and may incur charges. The app does not automatically send seismic samples, previews, paths or existing titles. The model can suggest supported figure settings only. Shot selection, rendering and file writing stay local. Manual controls work offline.
 
 ### Publication figure settings
 
 Figure export provides the following settings:
 
-- Physical size (mm) and resolution (DPI); defaults are 180 × 130 mm at 300 DPI.
+- A single density section defaults to 180 × 180 mm at 300 DPI. Automatic sizing adjusts the height for the selected layout. Choosing a preset or editing either dimension disables automatic sizing until you turn it back on.
 - Font, font size (14 pt by default) and line width (1 pt by default, adjustable in 0.1 pt steps).
 - Four-sided axes; ticks can point inward or outward; only major ticks are shown; tick numbers and axis titles can be placed on the top / bottom and left / right sides independently.
-- Separate major tick intervals for the horizontal and vertical axes: seconds for the time axis, meters for the distance axis, amplitude for the waveform axis; `0` means automatic. The first and last tick values can be forced on either axis.
+- Separate major tick intervals for the horizontal and vertical axes: seconds or sample indices for the time axis, meters for the distance axis, amplitude for the waveform axis; `0` means automatic. The first and last tick values can be forced on either axis.
 - Figure text in Chinese or English; axis titles can be customized or hidden; no title is added when the title field is empty.
 - Color bar on the right or bottom, with optional labels; transparent background.
-- For common-shot slices, the horizontal axis can show receiver positions or offset.
+- For common-shot slices, the horizontal axis can show centered distance, receiver positions or offset.
 - Wiggle and waveform figures support per-dataset curve colors and line styles, with a legend that can be shown or hidden.
 - The waveform figure can export a selected time range, adjustable in 0.1 s steps.
 - The export preview supports wheel zoom and drag-to-pan.
-
-![Export PNG settings](assets/导出png设置v0.5.0.png)
 
 ## Build the Windows application
 
@@ -133,6 +187,38 @@ dist\SeisView\SeisView.exe
 - OpenGL 4.x for the 3D view (if unavailable, slice and waveform views still work and a message is shown in the right panel)
 
 ## Changelog
+
+### v0.6.0rc7 (preview)
+
+- Residual panels share colors and limits by default. Separate contrast enhancement is optional.
+- Save multiple named local templates. Use 1 × 2 for comparisons and the widescreen size for slides.
+- Draw and edit arrows and magnified insets on single or multi-panel sections. Expand the preview for fine adjustments.
+
+### v0.6.0rc6 (preview)
+
+- Color bars are opt-in for all built-in figure styles. Sidebar groups keep a stable width and changes to display settings refresh only the affected views.
+- The 3D panel now opens at an oblique angle. Manual interaction and reset interrupt ongoing camera animations. Axis labels have a contrast background.
+- Run `SeisView.exe --desktop-check` on Windows for an interactive-window smoke test. It uses synthetic data, isolates settings, saves screenshots and a report to a fresh SeisView-check-* temporary directory, then exits automatically.
+
+### v0.6.0rc5 (preview)
+
+- Added four section styles, one reusable local template, standalone panel letters and single-section annotations.
+- Removed the sidebar flash and retained the previous proof while rendering. Dragging highlights the drop area and commits the layout on release.
+
+### v0.6.0rc4 (preview)
+
+- Fixed alternating row contrast in the [raw sample table](assets/workspace-values.png). The sidebar now shows section icons only when collapsed. Click an icon to jump to its section.
+- Added automatic sizing, centered distance and sample indices to section exports. Adjust amplitude limits independently of the workspace and share them across panels.
+
+### v0.6.0rc3 (preview)
+
+- Simplified the sidebar with expandable scale and rendering settings and a three-way waveform selector. Existing bookmarks still work.
+- Moved speed and loop controls next to Play. Synchronized playback now continues beyond the end of the shorter source.
+
+### v0.6.0rc2 (preview)
+
+- Reorganized figure export and data conversion. Added multi-shot figures, raw sample previews and optional AI adjustments with undo.
+- Removed MATLAB script export and retained MAT data import and export. Choose grayscale in the section color settings.
 
 ### v0.5.0
 

@@ -140,6 +140,23 @@ class SessionRoundtripTest(unittest.TestCase):
         win._import_paths([str(path)])
         QtWidgets.QApplication.processEvents()
 
+    def test_layout_import_preference_migrates_independently(self) -> None:
+        win = self._window()
+        try:
+            win._settings.setValue("ui/default3", "A")
+            win._load_ui_state()
+            self.assertTrue(win._show_3d_on_open)
+            win._show_3d_on_open = False
+            win._save_ui_state()
+            win._load_ui_state()
+            self.assertEqual(win._default3_key, "A")
+            self.assertFalse(win._show_3d_on_open)
+            self._load_into(win, self._make_file())
+            self.assertFalse(win._content_shown["right"])
+        finally:
+            win.close()
+            win.deleteLater()
+
     def test_session_survives_a_restart(self) -> None:
         path = self._make_file()
         win = self._window()

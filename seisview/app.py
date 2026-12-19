@@ -105,6 +105,13 @@ def _pyi_splash():
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
+    check = argv[1:] == ["--desktop-check"]
+    if check:
+        # Run in an isolated profile so the check cannot restore or alter a user's session.
+        import tempfile
+        folder = Path(tempfile.mkdtemp(prefix="SeisView-check-", dir=os.getenv("SEISVIEW_LOG_DIR")))
+        os.environ.update(SEISVIEW_NO_PERSIST="1", SEISVIEW_SETTINGS=str(folder/"settings.ini"),
+                          SEISVIEW_LOG_DIR=str(folder))
     # 日志与崩溃钩子要**最先装好**：后面任何一步崩了都得有现场可查
     from . import diagnostics
     diagnostics.setup()
@@ -155,7 +162,10 @@ def main(argv: list[str] | None = None) -> int:
     # 命令行里给了文件就直接打开；否则把上次那组数据摆回来。
     # 用 singleShot(0) 让主窗口先画出第一帧：恢复要把窗口标题/状态栏都改一遍，
     # 先让用户看到"窗口起来了"，再看到"数据在往里填"。
-    if len(argv) > 1:
+    if check:
+        from .desktop_check import run
+        QtCore.QTimer.singleShot(650, lambda: run(win, folder))
+    elif len(argv) > 1:
         win.open_path(argv[1])
     else:
         QtCore.QTimer.singleShot(0, win.restore_last_session)

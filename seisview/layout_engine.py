@@ -1,4 +1,4 @@
-"""分屏布局引擎：预设、splitter 树、尺寸分配、窗口自适应与摆法面板。
+"""分屏布局引擎：预设、splitter 树、尺寸分配与窗口自适应。
 
 方法从 MainWindow 机械迁入；宿主（MainWindow）仍是控件与窗口的持有者，
 这里只负责布局决策与执行。
@@ -87,27 +87,11 @@ class LayoutEngine:
             return self.host._thumb_order(pair_layout(tuple(vis))[0])
         return tuple(vis)
 
-    def _star_keys(self) -> set:
-        """哪些缩略图该亮 ★ —— 即"各组合**当前生效**的默认"（含内置）。
-
-        三块组只有一个生效项；两块组每个组合各有一个。
-        """
-        out = {self.host._default3_key or "B"}
-        for key, pair in KEY_PAIR.items():
-            saved = self.host._pair_defaults.get(key)
-            out.add(key if saved else pair_layout(pair)[0])
-        return out
-
-    def _is_builtin_default(self) -> bool:
-        """三块默认与三种两块默认**全都是内置**的（用来在提示行里写明"内置/自定义"）。"""
-        return (not self.host._default3_key and not self.host._default3_order
-                and not self.host._pair_defaults)
-
     def _sync_pair_order(self) -> None:
         """让 ``_pair_order`` 跟"当前可换序的那两块"对齐；换了组合就回到这一对的默认先后。
 
         默认先后就是需求里定的那三种（剖面+三维 → 左剖面右三维；单道+三维 → 上三维下单道；
-        剖面+单道 → 上剖面下单道），**但用户可以在摆法面板里点 ★ 改掉它**。所以"⇄"的翻转
+        剖面+单道 → 上剖面下单道），可在「默认布局」中修改。翻转
         只在这套组合内有效，换组合即回到该组合的默认。
         """
         want = self.host._free_pair()
@@ -286,6 +270,7 @@ class LayoutEngine:
         finally:
             self.host._suppress_window_resize = False
         self.host._animate_layout_change()
+        self.host._refresh_faces()
         vis = self.host._shown_list()
         self.host.status.setText(
             f"摆法 {key}：现在显示 " + "、".join(PANEL_LABELS[k] for k in vis) + "。")
@@ -296,9 +281,7 @@ class LayoutEngine:
         切换是**结构保证**的：B/BT 里单道固定在底/顶栏、A/AL 里三维固定在右/左列，所以块数
         变化只是把位置腾出来/收回去，不会让"单道跑到通栏以外"。
 
-        **变成三块时回到默认构图**（``_default3_key``，没配过就是内置的 B：主+侧+底、单道在
-        底栏）—— 这正是需求里说的"用胶囊开到三块时落到默认那一套"；想临时换一种，从摆法面板里
-        点那张缩略图即可。
+        变成三块时回到默认构图，临时调整可拖动面板标题。
         ``force_default=False`` 用于"拖出 / 收回一块"的路径：那只是几何让位，
         不该顺手把用户当前选的构图改掉。
 
@@ -572,6 +555,8 @@ class LayoutEngine:
             if self.host._content_shown.get("right"):
                 self.host._ensure_view3d()
         self.host._sync_layout_for_count()
+        if key == "right" and self.host._content_shown["right"]:
+            self.host._refresh_faces()
 
     def _focus_panel(self, key: str) -> None:
         """快捷键 1 / 2 / 3：只看某一块。"""
@@ -607,7 +592,7 @@ class LayoutEngine:
 
     # ---------------------------------------------------- 默认分屏（设置页）
     def layout_default_groups(self) -> list[dict]:
-        """设置页「默认分屏设置」要展示的四组：三块 + 三种两块组合。
+        """设置页「默认布局」要展示的四组：三块 + 三种两块组合。
 
         每组给出一到两个可选先后，``selected`` 标出当前生效的那一个。单块界面
         不需要摆法，所以这里只有四组。当前数据没显示的组合也照常列出，方便先配好。
@@ -619,7 +604,7 @@ class LayoutEngine:
                       for key in ("B", "A", "BT", "AL")]
         groups = [{
             "id": "three",
-            "title": "三块：剖面 + 单道 + 三维",
+            "title": "三视图",
             "options": three_opts,
             "selected": {"key": three_key,
                          "order": tuple(host._thumb_order(three_key))},
@@ -633,7 +618,7 @@ class LayoutEngine:
             builtin = tuple(pair_layout(pair)[2])
             chosen = tuple(host._pair_defaults.get(key) or builtin)
             opts = [{"key": key, "order": order,
-                     "label": " → ".join(PANEL_LABELS[k] for k in order)}
+                      "label": PANEL_LABELS[order[0]] + ("在左" if key == "SR" else "在上")}
                     for order in (builtin, tuple(reversed(builtin)))]
             groups.append({"id": gid, "title": title, "options": opts,
                            "selected": {"key": key, "order": chosen},
@@ -650,13 +635,11 @@ class LayoutEngine:
             elif key in KEY_PAIR:
                 self.host._pair_defaults[key] = order
         self.host._save_ui_state()
-        self.host.status.setText("默认分屏设置已保存。")
+        self.host.status.setText("默认布局已保存。重新导入或复位布局时生效。")
 
     def _on_restore_builtin_defaults(self) -> None:
         """「恢复内置默认布局」：清掉自定义的默认，回到内置的 B 与各组合规范先后。"""
-        self.host._default3_key = ""
-        self.host._default3_order = ()
-        self.host._pair_defaults = {}
+        self.host._reset_layout_defaults()
         self.host._save_ui_state()
         self.host.status.setText("已恢复内置默认布局。")
 
@@ -1051,10 +1034,7 @@ class LayoutEngine:
 
         self.host._window_target = (int(win_w), int(win_h))
 
-        # **拖动中不改窗口尺寸**：挤占会改变"实际可见集合"，而窗口尺寸又是跟着它算的
-        # —— 一改尺寸，工作区几何（以及判定区域）就跟着动，光标相对位置随之变化、意图
-        # 来回翻，看上去就是面板在莫名其妙地抖。拖动期间把窗口钉住，只让 splitter 在
-        # 窗口内部重新分配；松手后（`_drag` 已清空）再一次性丝滑变成最终尺寸。
+        # 从拿起到松手都保持窗口大小，避免落位区域跟着鼠标移动。
         if self.host._is_dragging_active():
             return (max(60, int(self.host.work_host.width())),
                     max(60, int(self.host.work_host.height())))
@@ -1069,14 +1049,8 @@ class LayoutEngine:
         return (max(60, int(win_w - left_w - cw)), max(60, int(win_h - ch)))
 
     def _is_dragging_active(self) -> bool:
-        """是否正处在一次真正的拖动中 —— 用来冻结窗口尺寸（见 :meth:`_fit_window_to_layout`）。
-
-        拿起那一刻 ``freeze`` 还是 ``False``：让"归位"能**改这一次**窗口尺寸；随后置 ``True``，
-        到松手前窗口尺寸恒定，挤占只在窗口内部发生（否则"挤占改变可见集合 → 窗口尺寸跟着算 →
-        几何/判定区域跟着动 → 意图翻转"，看上去就是面板在抖）。
-        """
         d = getattr(self.host, "_drag", None)
-        return bool(d and d.get("active") and d.get("freeze"))
+        return bool(d and d.get("active"))
 
     def _animate_layout_change(self) -> None:
         """换摆法 / 换先后时的"丝滑"过渡：让**总窗口**从旧尺寸滑到新尺寸。
@@ -1160,9 +1134,7 @@ class LayoutEngine:
                      on_done=None) -> None:
         """把 splitter 的尺寸切到目标值；``animate`` 时用缓动插值滑过去。
 
-        动画期间每一帧都调 ``setSizes``，所以剖面会跟着重绘 —— 抽稀之后的图足够快，
-        不存在卡顿。动画结束把最终尺寸**钉死**一次（同时跑 ``on_done``，用来恢复
-        展开后的 min/max 约束），避免最后一帧的取整误差留下一个悬空的把手。
+        跳过取整后相同的帧，结束时固定目标尺寸并恢复约束。
         """
         n = splitter.count()
         if n == 0:
@@ -1193,8 +1165,9 @@ class LayoutEngine:
         def _frame(v, sp=splitter, s=start, t=target):
             if not _qt_valid(sp):
                 return
-            sp.setSizes([int(round(a + (b - a) * float(v)))
-                         for a, b in zip(s, t)])
+            sizes = [round(a + (b - a) * float(v)) for a, b in zip(s, t)]
+            if sizes != sp.sizes():
+                sp.setSizes(sizes)
 
         anim = QtCore.QVariantAnimation(self.host)
         anim.setDuration(duration)
@@ -1350,21 +1323,12 @@ class LayoutEngine:
         ``_content_shown`` 是"开关"（面板被拖到独立窗口里仍然算开着），这里再看一层
         几何：被拖走的那块，它的槽位要让出来给别的面板。
 
-        拖动中还叠了两份**瞬时**状态（见 ``__init__``）：正在被拖的那块当作"不在窗口里"
-        （剩下几块立刻按预设铺满），落位命中的那块当作"已经停靠"（把槽位先占出来画预览）。
+        拖动中的面板暂时让位，落位提示不改变面板显隐。
         """
-        drag = self.host._drag_vis
-        dock = self.host._preview_dock
-        # 剖面是一个整体：只有整组被拉到独立窗口时才让出主窗口里的槽位
-        slice_on = (self.host._content_shown["slice"]
-                    and not self.host._is_detached(self.host.slice_wrap))
-        return {"slice": (slice_on or "slice" in dock) and "slice" not in drag,
-                "trace": ((self.host._content_shown["trace"]
-                           and not self.host._is_detached(self.host.trace_frame))
-                          or "trace" in dock) and "trace" not in drag,
-                "right": ((self.host._content_shown["right"]
-                           and not self.host._is_detached(self.host.right_frame))
-                          or "right" in dock) and "right" not in drag}
+        targets = {"slice": self.host.slice_wrap, "trace": self.host.trace_frame,
+                   "right": self.host.right_frame}
+        return {key: self.host._content_shown[key] and key not in self.host._drag_vis
+                and not self.host._is_detached(widget) for key, widget in targets.items()}
 
     def _freeze_content_width(self, width: int | None) -> None:
         """侧边栏动画期间把内容区宽度钉住：宽度不变 → 内部不重排，只做裁剪。

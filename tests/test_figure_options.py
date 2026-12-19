@@ -274,18 +274,18 @@ class FigureOptionsTest(unittest.TestCase):
         try:
             win._install_primary(synthetic_volume(), "", "v")
             QtTest.QTest.qWait(150)
-            ds = win.datasets[0]
-            ds.mode = "shot"
-            ds.pos["shot"], ds.pos["recv"] = 2, 5
-            win._update_slice_info()
-            self.assertIn("炮点 S = 2", win.slice_info.text())
+            win.datasets[0].pos["recv"] = 5
+            win._on_slice_index(2)
+            self.assertEqual(win.slice_slider.title.text(), "炮点 S")
+            self.assertEqual(win.slice_slider.editor.value(), 2)
             self.assertIn("目标道 S = 2  R = 5", win.slice_info.text())
-            ds.mode = "time"
-            ds.pos["time"] = 7
-            win._update_slice_info()
-            self.assertIn("时间 T = 7", win.slice_info.text())
+            win._on_mode("time")
+            win._on_slice_index(7)
+            self.assertEqual(win.slice_slider.title.text(), "时间 T")
+            self.assertEqual(win.slice_slider.editor.value(), 7)
             win.clear_data()
-            self.assertEqual(win.slice_info.text(), "当前：—")
+            self.assertEqual(win.slice_info.text(), "")
+            self.assertEqual(win.slice_slider.editor.value(), 0)
         finally:
             win.close()
             win.deleteLater()
@@ -314,9 +314,13 @@ class FigureOptionsTest(unittest.TestCase):
                     dlg._on_content()
                     dlg.combo_lang.setCurrentIndex(1)          # English
                     self.assertEqual(dlg.figure_options().language, "en")
+                    self.assertEqual(dlg.edit_xlabel.text(), "Lateral distance (m)")
+                    self.assertEqual(dlg.edit_ylabel.text(), "Time sample number")
+                    dlg.combo_xaxis.setCurrentIndex(0)
+                    dlg.combo_yaxis.setCurrentIndex(1)
                     plot = win.export_service.build_slice_plot(0, dlg)
                     try:
-                        self.assertEqual(plot.getAxis("bottom").labelText,
+                        self.assertEqual(plot.getAxis("top").labelText,
                                          "Receiver R (m)")
                         self.assertEqual(plot.getAxis("left").labelText,
                                          "Time T (s)")
@@ -388,10 +392,10 @@ class FigureOptionsTest(unittest.TestCase):
                 try:
                     dlg.content_ctl.set_value("slice_image")
                     dlg._on_content()
-                    self.assertEqual(dlg.edit_xlabel.text(), "检波器 R (m)")
+                    self.assertEqual(dlg.edit_xlabel.text(), "横向距离 (m)")
                     self.assertFalse(dlg.chk_cbar_label.isChecked())
                     dlg.combo_lang.setCurrentIndex(1)          # English
-                    self.assertEqual(dlg.edit_xlabel.text(), "Receiver R (m)")
+                    self.assertEqual(dlg.edit_xlabel.text(), "Lateral distance (m)")
                     dlg.edit_xlabel.setText("My X")
                     dlg.combo_lang.setCurrentIndex(0)          # 中文
                     self.assertEqual(dlg.edit_xlabel.text(), "My X")
@@ -440,11 +444,11 @@ class FigureOptionsTest(unittest.TestCase):
                     self.assertIsNone(opt.xlabel_override)      # 自动文字
                     plot = win.export_service.build_slice_plot(0, dlg)
                     try:
-                        self.assertEqual(plot.getAxis("bottom").labelText,
+                        self.assertEqual(plot.getAxis("top").labelText,
                                          "偏移距 (m)")
                         x0, x1 = plot.getViewBox().viewRange()[0]
                         shift = ds.pos["shot"] * ds.vol.ds
-                        width = ds.vol.nr * ds.vol.dx
+                        width = (ds.vol.nr - 1) * ds.vol.dx
                         self.assertAlmostEqual((x0 + x1) / 2, width / 2 - shift,
                                                delta=width * 0.05)
                     finally:
@@ -523,7 +527,7 @@ class FigureOptionsTest(unittest.TestCase):
                     dlg._on_content()
                     self.assertFalse(dlg.line_style_box.isHidden())
                     self.assertTrue(dlg.colorbar_box.isHidden())
-                    self.assertFalse(dlg.xaxis_box.isHidden())
+                    self.assertFalse(dlg.combo_xaxis.isHidden())
                     self.assertTrue(dlg.chk_legend.isChecked())
                     plot = win.export_service.build_wiggle_plot(dlg)
                     try:
@@ -707,6 +711,9 @@ class FigureOptionsTest(unittest.TestCase):
                     self.assertGreater(dlg.spin_xtick.value(), 0.0)
                     self.assertGreater(dlg.spin_ytick.value(), 0.0)
                     self.assertEqual(dlg.spin_xtick.singleStep(), 10.0)  # 米制 +10
+                    self.assertEqual(dlg.unit_ytick.text(), "点")
+                    self.assertEqual(dlg.spin_ytick.decimals(), 0)
+                    dlg.combo_yaxis.setCurrentIndex(1)
                     self.assertEqual(dlg.spin_ytick.singleStep(), 0.1)   # 秒制 +0.1
                     self.assertEqual(dlg.spin_xtick.specialValueText(), "自动")
                     self.assertEqual(dlg.unit_xtick.text(), "m")

@@ -78,14 +78,12 @@ class SeisVolume:
     def extent_of(self, mode: str) -> tuple[float, float, float, float]:
         """返回某一面的物理坐标范围 (x0, x1, y0, y1)。
 
-        横轴为空间轴，纵轴为时间轴（或第二个空间轴）。纵轴的正方向朝上，
-        由视图侧翻转 Y 轴来实现"时间向下增大"的地震惯例。
+        返回像素外边界，索引 i 的中心物理坐标为 i × spacing。
         """
-        if mode == "shot":  # 横 R，纵 T
-            return (0.0, self.nr * self.dx, 0.0, self.nt * self.dt)
-        if mode == "recv":  # 横 S，纵 T
-            return (0.0, self.ns * self.ds, 0.0, self.nt * self.dt)
-        return (0.0, self.nr * self.dx, 0.0, self.ns * self.ds)  # 横 R，纵 S
+        rows, cols = face_shape(self, mode)
+        x = self.ds if mode == "recv" else self.dx
+        y = self.ds if mode == "time" else self.dt
+        return (-x / 2, (cols - 0.5) * x, -y / 2, (rows - 0.5) * y)
 
     def axis_labels_of(self, mode: str, index: int) -> tuple[str, str, str]:
         """返回 (横轴名, 纵轴名, 标题后缀)。"""
@@ -104,9 +102,12 @@ class SeisVolume:
         return {"shot": self.ns, "recv": self.nr, "time": self.nt}[mode]
 
     def take_slice(self, mode: str, index: int) -> np.ndarray:
+        return np.ascontiguousarray(self.slice_view(mode, index))
+
+    def slice_view(self, mode: str, index: int) -> np.ndarray:
         """取出一个二维面，**行 = 纵轴、列 = 横轴**。
 
-        返回的数组已保证 C 连续，避免后续跨步访问反复拖慢渲染。
+        返回视图，供抽稀后再复制。
         """
         index = int(np.clip(index, 0, max(0, self.slice_index_range(mode) - 1)))
         if mode == "shot":
@@ -115,7 +116,7 @@ class SeisVolume:
             arr = self.data[:, index, :].T         # (S, T) → (T, S)
         else:
             arr = self.data[:, :, index]           # (S, R)
-        return np.ascontiguousarray(arr)
+        return arr
 
     def take_face(self, mode: str, index: int) -> np.ndarray:
         """取出三维视图中使用的面，**行 = 局部 x（横）、列 = 局部 y（纵）**。
@@ -198,11 +199,10 @@ def display_face(vol: SeisVolume, mode: str, index: int, *,
                  agc_window: int | None = None) -> np.ndarray:
     """**二维剖面与三维贴图共用的唯一显示数组入口。**
 
-    固定顺序：取片 ``take_slice`` → 抽稀 → AGC（仅 shot/recv）→ 返回。
+    先选取需要显示的道，按原始时间采样做 AGC，最后抽稀时间轴。
     行 = 纵轴、列 = 横轴，与二维面板完全一致；三维贴图只需再转置/翻转。
 
-    ``max_side`` 同时限制行与列（0 / None = 不抽稀）。二维剖面和三维贴图必须
-    传同一个值，否则同一片在同一参数下会得到不同的 AGC 统计口径。
+    max_side 同时限制行与列（0 / None = 不抽稀）。
 
     ``mode == "time"``（时间切片）没有时间轴，AGC 在这里**统一挡掉** ——
     不再由界面各自判断。滑动窗口必须是非负奇数（0/1 = 整道归一化）。
@@ -213,12 +213,21 @@ def display_face(vol: SeisVolume, mode: str, index: int, *,
             f"AGC 窗口至少 {AGC_MIN_WINDOW} 点，收到 {agc_window}"
         assert agc_window % 2 == 1, f"AGC 滑动窗口必须是奇数，收到 {agc_window}"
 
-    img = vol.take_slice(mode, index)
-    if max_side:
-        img = decimate(img, max_cols=int(max_side), max_rows=int(max_side))
-    if agc_window is not None and mode != "time":
-        img = agc(img, int(agc_window), axis=0)
-    return img
+    img = vol.slice_view(mode, index)
+    if agc_window is None or mode == "time":
+        if max_side:
+            return decimate(img, max_cols=int(max_side), max_rows=int(max_side))
+        return np.ascontiguousarray(img)
+    rows, cols = img.shape
+    sr = max(1, -(-rows // max_side)) if max_side else 1
+    sc = max(1, -(-cols // max_side)) if max_side else 1
+    selected = img[:, ::sc]
+    # Bound temporary AGC buffers on long records.
+    chunk = max(1, 1_000_000 // max(1, rows))
+    out = np.empty((len(range(0, rows, sr)), selected.shape[1]), dtype=np.float32)
+    for j in range(0, selected.shape[1], chunk):
+        out[:, j:j+chunk] = agc(selected[:, j:j+chunk], int(agc_window), axis=0)[::sr]
+    return out
 
 
 # -------------------------------------------------------------------- 色标
@@ -278,6 +287,13 @@ def shared_clim(arrays, mode: str = "auto", value: float = 1.0,
     if not parts:
         return (-1.0, 1.0)
     return compute_clim(np.concatenate(parts), mode, value, sigma)
+
+
+def residual_limits(delta):
+    """Symmetric around zero even when the residual has a nonzero median."""
+    low, high = shared_clim([delta], "p98")
+    half = (high - low) / 2
+    return -half, half
 
 
 def stats(arr: np.ndarray) -> dict:

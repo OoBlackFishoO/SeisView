@@ -122,17 +122,26 @@ class VariableChoiceTest(unittest.TestCase):
         self.assertEqual(len(self.win.datasets), 2)
         self.assertEqual(self.win.datasets[1].key, "second")
 
-    def test_batch_import_asks_only_for_the_first(self) -> None:
-        """一次拖多个文件：只在第一个文件上问，后面的自动用第一个变量。"""
+    def test_batch_import_reviews_all_variables_once(self) -> None:
+        """一次审阅多个文件，跳过标量，允许各文件独立选择。"""
         a = self._npz("a.npz", x=np.zeros((4, 6, 32), np.float32),
                       y=np.ones((4, 6, 32), np.float32))
         b = self._npz("b.npz", x=np.zeros((4, 6, 32), np.float32),
                       y=np.ones((4, 6, 32), np.float32))
-        _FakeChoice.picks = "x"
+        from unittest.mock import patch
+        from seisview.batch_import import BatchImport
 
-        self.win._import_paths([str(a), str(b)])
+        def review(dialog):
+            self.assertEqual(len(dialog.rows), 2)
+            dialog.remember.setChecked(False)
+            dialog.rows[1].variable.setCurrentIndex(1)
+            return 1
 
-        self.assertEqual(_FakeChoice.constructed, 1, "第二个文件不该再问")
+        with patch.object(BatchImport, "exec", review):
+            self.win._import_paths([str(a), str(b)])
+
+        self.assertEqual(_FakeChoice.constructed, 0)
+        self.assertEqual([d.key for d in self.win.datasets], ["x", "y"])
         self.assertEqual(len(self.win.datasets), 2)
 
     # ------------------------------------------------------------ 单变量

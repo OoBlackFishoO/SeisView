@@ -26,6 +26,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import math
 import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -315,8 +316,16 @@ class SliceView(pg.PlotWidget):
         rgba = render.to_rgba(img, cmap, clim)
         self._img.setImage(rgba, autoLevels=False, levels=None)
         self._img.setVisible(show_image)
+        # The preview may skip samples. Give pixel centres their true spacing
+        # even when the input length isn't divisible by the stride.
         x0, x1, y0, y1 = extent
-        self._img.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
+        nr, nc = self._full
+        dx, dy = (x1 - x0) / nc, (y1 - y0) / nr
+        sx, sy = -(-nc // cols), -(-nr // rows)
+        x0 -= (sx - 1) * dx / 2
+        y0 -= (sy - 1) * dy / 2
+        self._sample_extent = (x0, x0 + cols * dx * sx, y0, y0 + rows * dy * sy)
+        self._img.setRect(QtCore.QRectF(x0, y0, cols * dx * sx, rows * dy * sy))
 
         if not same_geom:
             self._fit_range()
@@ -387,17 +396,24 @@ class SliceView(pg.PlotWidget):
         多数据对比时会有多组 —— 每组用自己的颜色/线型，叠在同一张剖面上，
         和单道波形面板的叠加方式保持一致。
         """
-        for item in self._wiggles:
-            self.removeItem(item)
-        self._wiggles.clear()
-        if want <= 0 or not sets:
-            return
-        for img, clim, scale, style_pair in sets:
-            pen = line_pen(style_pair, 1.2)
-            for xs, ys in render.wiggle_curves(img, self._extent, clim, want, gain, scale):
-                item = pg.PlotDataItem(xs, ys, pen=pen)
+        # One path per style. NaN separators break connections between traces.
+        visible = sets if want > 0 and sets else []
+        while len(self._wiggles) > len(visible):
+            self.removeItem(self._wiggles.pop())
+        for j, (img, clim, scale, style_pair) in enumerate(visible):
+            curves = render.wiggle_curves(img, self._sample_extent, clim, want, gain, scale)
+            if len(self._wiggles) <= j:
+                item = pg.PlotDataItem()
                 self.addItem(item, ignoreBounds=True)
                 self._wiggles.append(item)
+            size = img.shape[0] + 1
+            x = np.full((len(curves), size), np.nan)
+            y = np.empty_like(x)
+            y[:, -1] = np.nan
+            for i, (xs, ys) in enumerate(curves):
+                x[i, :-1], y[i, :-1] = xs, ys
+            self._wiggles[j].setData(x.ravel(), y.ravel(), connect="finite",
+                                     pen=line_pen(style_pair, 1.2))
 
     # ------------------------------------------------------------ 交互
     def _to_cell(self, view_pos: QtCore.QPointF) -> tuple[int, int] | None:
@@ -618,8 +634,7 @@ class SlicePanel(QtWidgets.QFrame):
         head.addWidget(self.swatch)
         self.title = _TitleLabel()
         self.title.setObjectName("PanelTitle")
-        head.addWidget(self.title)
-        head.addStretch(1)
+        head.addWidget(self.title, 1)
         lay.addWidget(self.header)
 
         self.view = SliceView()
@@ -647,10 +662,9 @@ class SlicePanel(QtWidgets.QFrame):
                   line_style: tuple[str, str] | None = None) -> None:
         self.title.setText(text)
         self.title.setVisible(bool(show) and bool(text))
-        if color:
-            self.title.setStyleSheet(f"color: rgb({color[0]}, {color[1]}, {color[2]});")
-        else:
-            self.title.setStyleSheet("")
+        css = f"color: rgb({color[0]}, {color[1]}, {color[2]});" if color else ""
+        if self.title.styleSheet() != css:
+            self.title.setStyleSheet(css)
         if line_style is None:
             self.swatch.setVisible(False)
         else:
@@ -782,7 +796,8 @@ class _PaperAxis(pg.AxisItem):
     """
 
     def __init__(self, orientation: str, *args, label_gap: int = 0,
-                 force_edges: bool = False, **kwargs):
+                 force_edges: bool = False, samples: bool = False, **kwargs):
+        self._samples = samples
         self._label_gap = max(0, int(label_gap))
         self._force_edges = bool(force_edges)
         super().__init__(orientation, *args, **kwargs)
@@ -806,6 +821,14 @@ class _PaperAxis(pg.AxisItem):
     def tickValues(self, minVal, maxVal, size):
         """补上轴两端的刻度值；已经落在端点上的不重复添加。"""
         levels = super().tickValues(minVal, maxVal, size)
+        if self._samples and levels:
+            # 时间采样轴只有整数点。默认略过左上角的 0，避免与顶部负距离重叠。
+            end = max(0, math.floor(max(minVal, maxVal)))
+            if self._force_edges:
+                minVal, maxVal = 0, end
+            elif end > 1:
+                return [(step, [v for v in values if v > 0 and float(v).is_integer()])
+                        for step, values in levels]
         if not self._force_edges or not levels:
             return levels
         lo, hi = sorted((float(minVal), float(maxVal)))
@@ -869,7 +892,7 @@ def _figure_plot(options: ExportFigureOptions, px_w: int,
     """建一个论文图专用的 PlotWidget：四边坐标轴、只保留主刻度。"""
     gap = max(4, int(round(1.5 / 25.4 * options.dpi)))
     axes = {side: _PaperAxis(
-                side, label_gap=gap,
+                side, label_gap=gap, samples=options.sample_axis and side in ("left", "right"),
                 force_edges=(options.x_edge_ticks if side in ("bottom", "top")
                              else options.y_edge_ticks))
             for side in ("left", "right", "top", "bottom")}
@@ -1004,7 +1027,8 @@ def _figure_axes(plot: pg.PlotWidget, xlabel: str, ylabel: str,
             axis = plot.getAxis(side)
             axis.setTextPen(pg.mkPen(_FIG_INK))
             axis.setPen(axis_pen)
-            axis.setStyle(tickLength=tick_len, tickTextOffset=tick_gap,
+            axis.setStyle(tickLength=tick_len if side in number_sides else 0, tickTextOffset=tick_gap,
+                          tickAlpha=255,
                           maxTickLevel=0, maxTextLevel=0,
                           showValues=side in number_sides,
                           hideOverlappingLabels=allow)
@@ -1416,7 +1440,7 @@ def _show_offscreen(plot: pg.PlotWidget) -> None:
         return
     plot.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     plot.show()
-    QtWidgets.QApplication.processEvents()
+    QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
 
 def _image_exporter(plot: pg.PlotWidget, options: ExportFigureOptions):

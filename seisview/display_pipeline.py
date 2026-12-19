@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from .app_state import DisplaySettings
-from .volume import (SeisVolume, compute_clim, display_face, shared_clim,
+from .volume import (SeisVolume, compare_plan, compute_clim, display_face, shared_clim,
                      stats as compute_stats)
 
 _EMPTY_STATS = {"min": 0.0, "max": 0.0, "mean": 0.0, "rms": 0.0}
@@ -28,6 +28,7 @@ class DisplayPipeline:
         self.shared_base_cache: tuple[float, float] | None = None
         self.face_clim_cache: dict[tuple, tuple[float, float]] = {}
         self.stats: dict[str, float] = dict(_EMPTY_STATS)
+        self.has_valid_stats = False
 
     # ------------------------------------------------------------ 生命周期
     def reset(self) -> None:
@@ -36,6 +37,7 @@ class DisplayPipeline:
         self.clims = []
         self.active_clim = (-1.0, 1.0)
         self.stats = dict(_EMPTY_STATS)
+        self.has_valid_stats = False
         self.invalidate_slices()
 
     def invalidate_slices(self) -> None:
@@ -119,12 +121,15 @@ class DisplayPipeline:
                     else self.base_clims[0])
         else:
             imgs, agc_any = [], False
-            for k in range(len(datasets)):
+            plan = compare_plan([d.vol for d in datasets])
+            for k, ds in enumerate(datasets):
+                if k not in plan.render.get(ds.mode, ()):
+                    continue
                 img, agc_on = self.processed_image(k, datasets, settings)
                 imgs.append(img)
                 agc_any = agc_any or agc_on
             base = shared_clim(
-                imgs,
+                imgs or [self.processed_image(0, datasets, settings)[0]],
                 "p98" if agc_any else settings.clim_mode,
                 settings.manual_halfwidth)
         self.shared_base_cache = base
@@ -153,22 +158,24 @@ class DisplayPipeline:
         return img, clim
 
     def clim_for_face(self, datasets, mode: str, settings: DisplaySettings,
-                      active: int, active_mode: str):
+                      active: int, active_mode: str, *, active_image=None):
         """三维里非当前面的色标；当前面直接复用二维面板的窗口。"""
         if datasets and mode == active_mode and active < len(self.clims):
             return self.clims[active]
         limit = settings.decimation
         agc_window = settings.agc_window_for(mode)
-        key = (mode,
+        key = (mode, limit,
                tuple(ds.pos[mode] for ds in datasets),
                agc_window, settings.clim_mode,
                float(settings.manual_halfwidth), float(settings.contrast))
         hit = self.face_clim_cache.get(key)
         if hit is not None:
             return hit
-        imgs = [display_face(ds.vol, mode, ds.pos[mode],
+        slots = compare_plan([d.vol for d in datasets]).render.get(mode, (active,))
+        imgs = [active_image if k == active and active_image is not None else
+                display_face(datasets[k].vol, mode, datasets[k].pos[mode],
                              max_side=limit, agc_window=agc_window)
-                for ds in datasets]
+                for k in slots]
         base = shared_clim(
             imgs,
             "p98" if agc_window is not None else settings.clim_mode,
@@ -200,8 +207,7 @@ class DisplayPipeline:
             t = np.arange(vol.nt) * vol.dt
             finite = amp[np.isfinite(amp)]
             peak = float(np.max(np.abs(finite))) if finite.size else 0.0
-            peak = peak or 1.0
-            traces.append((t, amp / (peak if settings.normalize_traces else 1.0),
+            traces.append((t, amp / (peak if settings.normalize_traces and peak else 1.0),
                            screen_styles[k % len(screen_styles)], labels[k]))
             peaks.append(peak)
             if k == active:
@@ -230,4 +236,6 @@ class DisplayPipeline:
 
     def set_stats(self, img: np.ndarray) -> None:
         # 统计量只对抽稀后的图做二次抽样，避免为了一行读数多跑一遍全量数据
-        self.stats = compute_stats(np.asarray(img[::4, ::4], dtype=np.float32))
+        sample = np.asarray(img[::4, ::4], dtype=np.float32)
+        self.has_valid_stats = bool(np.isfinite(sample).any())
+        self.stats = compute_stats(sample)

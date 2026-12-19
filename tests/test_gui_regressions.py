@@ -501,7 +501,7 @@ class GuiRegressionTest(unittest.TestCase):
     # ---------------------------------------------------------------- A6 / 导出
     def test_slice_export_uses_current_clim_settings(self):
         """导出剖面 PNG 必须复用屏幕当前的手动半宽 / 对比度窗口。"""
-        self.win.chk_pure.setChecked(False)
+        self.win.wave_mode.set_value("off")
         self.win.clim_combo.setCurrentIndex(
             self.win.clim_combo.findData("manual"))
         self.win.spin_manual.setValue(2.5)
@@ -543,7 +543,7 @@ class GuiRegressionTest(unittest.TestCase):
         orig_build = mw.view2d.build_slice_figure
         orig_export = mw.view2d.export_figure
         mw.view2d.build_slice_figure = fake_build
-        mw.view2d.export_figure = lambda *a, **kw: None
+        mw.view2d.export_figure = lambda plot, path, *a, **kw: Path(path).write_bytes(b"test figure")
         try:
             made = self.win._export_slice_figures(_Dlg(), lambda *_: None)
         finally:

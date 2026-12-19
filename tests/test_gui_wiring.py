@@ -29,9 +29,9 @@ CONTROLLERS = (
 _OWN_ATTRS = {
     "display_pipeline": {
         "raw_cache", "panel_cache", "shared_base_cache", "face_clim_cache",
-        "base_clims", "clims", "active_clim", "stats", "host",
+        "base_clims", "clims", "active_clim", "stats", "has_valid_stats", "host",
     },
-    "sidebar": {"_jump_guard_until", "_jump_token", "_left_anim", "host"},
+    "sidebar": {"_jump_guard_until", "_anchor_revision", "_jump_token", "_left_anim", "host"},
 }
 
 
@@ -171,7 +171,7 @@ class GuiWiringTest(unittest.TestCase):
         drag = {
             "target": target, "size": stamp,
             "offset": QtCore.QPoint(0, 0),
-            "pinned_holder": None, "ghost": None, "layer": None,
+            "pinned_holder": None, "layer": None,
         }
         outside = self.win.frameGeometry().bottomRight() + QtCore.QPoint(60, 60)
 
@@ -282,10 +282,10 @@ class GuiWiringTest(unittest.TestCase):
         install(self.win, synthetic_volume())
         self.win._append_dataset(synthetic_volume(seed=2), "", "v2")
         QtTest.QTest.qWait(150)
-        self.win.chk_pure.setChecked(True)
+        self.win.wave_mode._group.button(2).click()
         QtTest.QTest.qWait(200)
 
-        self.assertTrue(self.win.chk_wiggle.isChecked())
+        self.assertTrue(self.win.wave_mode.value() != "off")
         self.assertEqual(len(self.win.panels), 2)
         for panel in self.win.panels:
             self.assertTrue(panel.isVisible())

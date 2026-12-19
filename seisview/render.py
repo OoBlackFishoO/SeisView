@@ -164,7 +164,7 @@ def wiggle_curves(img: np.ndarray, extent: tuple[float, float, float, float],
         return []
 
     idx = choose_wiggle_traces(cols, n_traces)
-    step = (x1 - x0) / max(1, cols - 1) if cols > 1 else (x1 - x0)
+    step = (x1 - x0) / cols
     # 每条波形允许的横向摆幅：不超过道间距，避免相互重叠成一团
     half = abs(step) * 0.45 * gain
 
@@ -175,10 +175,10 @@ def wiggle_curves(img: np.ndarray, extent: tuple[float, float, float, float],
         peak = max(abs(lo), abs(hi)) or 1.0
     peak = peak or 1.0
 
-    y = np.linspace(y0, y1, rows)
+    y = y0 + (np.arange(rows) + 0.5) * ((y1 - y0) / rows)
     curves: list[tuple[np.ndarray, np.ndarray]] = []
     for c in idx:
-        base = x0 + step * int(c)
+        base = x0 + step * (int(c) + 0.5)
         amp = img[:, int(c)].astype(np.float32) / peak
         curves.append((base + amp * half, y))
     return curves

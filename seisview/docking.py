@@ -80,7 +80,6 @@ class DockingController:
         if wrap is not None:
             wrap.show_drop_preview(None)   # 上一次拖动万一没收干净（松手事件丢了），兜一下
         self.host._preview_state = None         # 上一次拖动的预览状态不许影响这一次
-        self.host._preview_cap = None
         self.host._zone_frozen = None
         kind = self.host._drag_kind(target)
         # 剖面有两种手势：
@@ -94,9 +93,9 @@ class DockingController:
                       "size": target.size(), "slice_sizes": slice_sizes,
                       "window": win, "active": False, "group": group,
                       "reorder_only": reorder_only,
-                      "freeze": False, "blocked": False,
+                      "blocked": False,
                       "offset": None, "intent": None,
-                      "layer": None, "ghost": None}
+                      "layer": None}
         return False
 
     def _move_drag(self, pos: QtCore.QPoint) -> None:
@@ -122,18 +121,16 @@ class DockingController:
                     self.host.status.setText("工作区只剩这一块，不能拖出。")
                 return
             d["active"] = True
-            d["freeze"] = False       # 拿起这一次先不冻结窗口：让"归位"能改一次尺寸
+            self.host._stop_layout_anim()
             d["header"].setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
             self.host._zone_frozen = None  # 判定基准等"归位"落定后再冻结（见 _zone_side_at）
             if d["window"] is not None:
-                d["offset"] = pos - d["window"].frameGeometry().topLeft()
-                d["freeze"] = True
+                d["offset"] = d["press"] - d["window"].frameGeometry().topLeft()
             else:
-                d["offset"] = pos - d["target"].mapToGlobal(QtCore.QPoint(0, 0))
-                # 先抓快照（此时槽位还没变），再让它**立刻让位**（顺带按预设改一次窗口尺寸）
+                d["offset"] = d["press"] - d["target"].mapToGlobal(QtCore.QPoint(0, 0))
+                # 先抓快照（此时槽位还没变），再让它**立刻让位**
                 self.host._open_drag_layer(d)
                 self.host._enter_drag_layout(kind)
-                d["freeze"] = True    # 此后到松手前窗口尺寸恒定，挤占只在内部发生
 
         # 已经在独立窗口里的面板：拖动就是搬窗口；同时照样算落位（拖回主窗口就会收回）。
         # 以前这里直接 return，于是"拖回时没有亮线指引、落点也不生效"。
@@ -147,7 +144,7 @@ class DockingController:
         self.host._update_drop_hint(pos, d, exclude=d["target"])
 
     def _update_drop_hint(self, pos: QtCore.QPoint, d: dict, exclude) -> None:
-        """按光标位置算出"松手会发生什么"，并把工作区**预先挤占好**、画出落位预览。
+        """按光标位置算出"松手会发生什么"，仅画出落位预览。
 
         拖窗内面板与拖浮窗走的是**同一套**判定，所以看到什么、松手就是什么。
         """
@@ -169,17 +166,11 @@ class DockingController:
         return bool(d and d.get("reorder_only") and len(self.host.panels) > 1)
 
     def _enter_drag_layout(self, kind: str) -> None:
-        """面板一"离手"就**立刻让位**：当作它已经不在窗口里，剩下几块按预设铺满。
-
-        这就是需求里的"窗口内剩余界面自动按预设填充空间、不再保留占位"：原来那块原位
-        会留一个虚线占位框（GhostSlot），现在是它的槽位直接消失、邻居立刻吃掉。
-        """
+        """拖出整组时给剩余面板让位，组内换序时保持原有尺寸。"""
         if self.host._drag_is_reorder():
             return
         self.host._drag_vis.add(kind)
-        self.host._preview_dock.discard(kind)
         self.host._preview_state = None
-        self.host._preview_cap = None
         self.host._sync_layout_for_count(force_default=False)
 
     def _clear_drag_layout(self, relayout: bool = True) -> None:
@@ -191,159 +182,24 @@ class DockingController:
         if wrap is not None:
             wrap.show_drop_preview(None)       # **一定要收掉蓝色感应区**（否则会赖着不走）
         self.host._zone_frozen = None
-        if not (self.host._drag_vis or self.host._preview_dock):
+        if not self.host._drag_vis:
             return
         self.host._drag_vis.clear()
-        self.host._preview_dock.clear()
         self.host._preview_state = None
-        self.host._preview_cap = None
         if relayout:
             self.host._sync_layout_for_count(force_default=False)
 
     def _apply_drag_preview(self, kind: str, intent: dict | None) -> None:
-        """**实时挤占**：命中落位时，工作区先摆成"松手之后的样子"。
-
-        规则（对应需求里的分类讨论）：
-          * 被拖那块当作**已经停靠**，先按结果构图把树建好；
-          * "含被拖槽位的那根 splitter"强制成 **1/3 : 2/3**（被拖的那格占三分之一，按判定侧）；
-          * 另一根 splitter 恢复"让位态"里的实际尺寸 —— 于是插剖面时单道尺寸位置真的不动，
-            插单道 / 三维时其余两块作为整体只被压缩一个方向；
-          * 蓝色感应区 = 那块 1/3（由冻结的判定轴 / 区域直接算出，不依赖实时几何）。
-        没命中落位时退回"让位"状态（剩下几块铺满）。状态没变就直接返回 ——
-        拖动中每一帧都重排会卡。
-        """
-        wrap = getattr(self.host, "workspace", None)
-        if self.host._drag_is_reorder():
-            # 对比模式换数据顺序：**不让位**，只用面板上的高亮条提示目标块
-            if wrap is not None:
-                wrap.show_drop_preview(None)
-            other = intent.get("panel") if intent else None
-            for p in self.host.panels:
-                self.host._highlight_panel(p, p is other,
-                                      intent.get("zone") if other else None)
-            return
-        target = intent.get("target") if intent else None
-        side = intent.get("side") if intent else None
-        state = (kind, target, side)
+        """拖动时只移动落位提示。松手后再切换分割器，避免反复重建画布。"""
+        intent = intent or {}
+        other, zone = intent.get("panel"), intent.get("zone")
+        state = (kind, intent.get("target"), intent.get("side"), other, zone)
         if state == self.host._preview_state:
             return
         self.host._preview_state = state
-        # 挤占前先量下"让位态"各块的实际尺寸：命中落位时，不该动的那几块要按它恢复。
-        # 只量一次（首次命中时布局已落定，见 _zone_side_at），之后来回换侧都用这份 ——
-        # 否则每次换侧都从"正在挤压的中间态"再量一次，几轮下来尺寸会漂。
-        if target is None:
-            self.host._preview_cap = None
-        elif self.host._preview_cap is None:
-            self.host._preview_cap = {k: (h.width(), h.height())
-                                 for k, h in self.host._leaf_widgets().items()}
-        cap = self.host._preview_cap or {}
-        if target is None:
-            # 没命中落位（含"拖到某块剖面上换数据顺序"）：退回让位状态
-            self.host._preview_dock.discard(kind)
-            self.host._drag_vis.add(kind)
-            if wrap is not None:
-                wrap.show_drop_preview(None)
-        else:
-            preset, first = target
-            self.host._drag_vis.discard(kind)
-            self.host._preview_dock.add(kind)
-            self.host._content_shown[kind] = True
-            if GROUP_OF.get(preset, 0) >= 3:
-                self.host._layout_preset = preset
-            self.host._align_pair_order(first)
-        self.host._sync_layout_for_count(force_default=False)
-        if target is not None:
-            self.host._squeeze_drag_preview(kind, cap)
-        if wrap is not None:
-            wrap.show_drop_preview(self.host._preview_rect_for_drag(kind, intent))
-        other = intent.get("panel") if intent else None
-        for p in self.host.panels:
-            self.host._highlight_panel(p, p is other, intent.get("zone") if other else None)
-
-    def _squeeze_drag_preview(self, kind: str, cap: dict) -> None:
-        """占位预览的挤占（见 :meth:`_apply_drag_preview`）。
-
-        * 含被拖槽位的那根 splitter：按判定轴强制 1/3 : 2/3，被拖那格占三分之一；
-        * 另一根 splitter：保持"让位态"的实际尺寸（``cap`` 是挤占前量下来的各块宽高）。
-        """
-        tree = self.host._tree
-        leaf = self.host._leaf_widgets().get(kind)
-        if tree is None or leaf is None:
-            return
-        inner, root = tree.get("inner"), tree.get("root")
-        if inner is not None and leaf.parent() is inner:
-            s_drag, other = inner, root
-        else:
-            s_drag, other = root, inner
-        if s_drag is None:
-            return
-        # 先放开所有硬性最小尺寸：否则上一步按自然尺寸设下的"静止最小尺寸"会把挤压顶回去
-        # （实测插剖面时单道被顶得比"让位态"更高，看着就是单道在动）。拖动结束时的
-        # 正常重排会重新设回来。
-        self.host._relax_content_min()
-        total = self.host._splitter_span(s_drag)
-        n = s_drag.count()
-        # 只把 1/3 : 2/3 分给**看得见**的子块：两块构图的树里还挂着第三块（尺寸恒为 0），
-        # 按 child 数平均分会让那块收起的面板凭空占走 2/9 —— 那就是"收缩后冒出个空面板"。
-        shown = self.host._effective_shown()
-        vis_idx = [i for i in range(n) if self.host._child_visible(s_drag.widget(i), shown)]
-        idx = next((i for i in range(n) if s_drag.widget(i) is leaf), vis_idx[0])
-        third = total / 3.0
-        rest = (total - third) / max(1, len(vis_idx) - 1)
-        sizes = [(third if i == idx else rest) if i in vis_idx else 0.0
-                 for i in range(n)]
-        self.host._apply_sizes(s_drag, [int(round(v)) for v in sizes], True)
-        if other is not None:
-            self.host._apply_sizes(other, self.host._hold_sizes(other, cap, kind), True)
-
-    def _child_visible(self, widget, shown: dict) -> bool:
-        """子块是不是"看得见"的：叶子看显隐，内置 inner（分割器）视为可见。"""
-        if isinstance(widget, QtWidgets.QSplitter):
-            return True
-        k = self.host._key_of_widget(widget)
-        return bool(k is not None and shown.get(k))
-
-    def _splitter_span(self, sp) -> float:
-        """splitter 交给**子块**的总长度（沿它自己的轴，已扣掉把手宽度）。
-
-        Qt 的 ``sizes()`` 之和 = 控件长度 − 把手宽度 ×(n−1)，所以直接拿 work_host 的
-        宽/高当总量会多算几个把手，归一化后子块尺寸会差几像素（看着就是"单道动了"）。
-        """
-        horiz = sp.orientation() == QtCore.Qt.Orientation.Horizontal
-        extent = self.host.work_host.width() if horiz else self.host.work_host.height()
-        return max(1.0, float(extent) - float(sp.handleWidth()) * max(0, sp.count() - 1))
-
-    def _hold_sizes(self, sp, cap: dict, kind: str) -> list:
-        """``sp`` 每个子块保持它在"让位态"里的尺寸（沿它自己的轴）。
-
-        子块若是"内置 inner"（另一根 splitter），它其实是"剩下那几块"整体占的那块区域，
-        用"总量减去其它叶子的尺寸"补出来。
-        """
-        horiz = sp.orientation() == QtCore.Qt.Orientation.Horizontal
-        total = self.host._splitter_span(sp)
-        sizes, leaf_sum, filler = [], 0.0, False
-        for i in range(sp.count()):
-            k = self.host._key_of_widget(sp.widget(i))
-            if k is not None and k != kind:
-                v = float(cap.get(k, (0.0, 0.0))[0 if horiz else 1])
-                sizes.append(v)
-                leaf_sum += v
-            else:
-                sizes.append(None)
-                filler = True
-        if filler:
-            fill = max(1.0, total - leaf_sum)
-            return [int(round(fill if v is None else max(1.0, v))) for v in sizes]
-        return [int(round(max(1.0, v))) for v in sizes]
-
-    def _leaf_widgets(self) -> dict:
-        return {k: getattr(self.host, n) for k, n in self.host._LEAF_OF.items()}
-
-    def _key_of_widget(self, widget):
-        for k, n in self.host._LEAF_OF.items():
-            if getattr(self.host, n, None) is widget:
-                return k
-        return None
+        self.host.workspace.show_drop_preview(self._preview_rect_for_drag(kind, intent))
+        for panel in self.host.panels:
+            self.host._highlight_panel(panel, panel is other, zone if panel is other else None)
 
     def _preview_rect_for_drag(self, kind: str, intent: dict | None) -> tuple | None:
         """落位预览的相对矩形 = 那块 **1/3**（由冻结的判定轴与区域直接算出）。
@@ -393,7 +249,7 @@ class DockingController:
     def _visible_excluding(self, kind: str) -> list:
         """**基准**可见集合：几何上真的在窗口里的块，再排除被拖的那块。
 
-        不看拖动中的瞬时状态（``_drag_vis`` / ``_preview_dock``）—— 判定用的是"松手前
+        不看拖动中的瞬时状态（``_drag_vis``）—— 判定用的是"松手前
         窗口里有几幅图"，也就是需求里分类讨论的那两条。
         """
         out = []
@@ -452,8 +308,7 @@ class DockingController:
 
         判定基准**在拿起那一刻冻结一次**（``_zone_frozen``），且基准是"拿起、让位**落定之后**
         用户看到的场景" —— 布局还在过渡的那一小会儿先不判定（否则会拿过渡中的几何当基准）。
-        一旦冻住就不再变：拖动中布局在挤占，实时重算会让判定区域跟着动、意图来回翻，
-        看着就是面板在抖。
+        固定判定区域，避免指针停在边界时反复切换落位。
         """
         spec = self.host._zone_frozen
         if spec is None:
@@ -533,6 +388,7 @@ class DockingController:
                 holder.setFixedWidth(holder.width())
         target.setVisible(False)
         layer = DragLayer(snap)
+        layer.move(target.mapToGlobal(QtCore.QPoint()))
         layer.show()
         d["layer"] = layer
 
@@ -605,7 +461,7 @@ class DockingController:
         self.host._tear_off(d, pos)
 
     def _apply_intent(self, d: dict, intent: dict | None) -> None:
-        """按落位意图重排 —— 与拖动时**实时挤占**出来的样子完全同源，所见即所得。"""
+        """在松手时按预览方向应用布局。"""
         if not intent:
             return
         if "target" in intent:
@@ -631,10 +487,6 @@ class DockingController:
             except RuntimeError:                # pragma: no cover
                 pass
             d["pinned_holder"] = None
-        if d.get("ghost") is not None:
-            d["ghost"].setParent(None)
-            d["ghost"].deleteLater()
-            d["ghost"] = None
         if d.get("layer") is not None:
             d["layer"].hide()
             d["layer"].deleteLater()

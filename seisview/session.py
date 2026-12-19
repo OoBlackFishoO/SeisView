@@ -42,6 +42,8 @@ class Entry:
     name: str = ""
     mode: str = "shot"
     pos: dict = field(default_factory=lambda: {"shot": 0, "recv": 0, "time": 0})
+    scales: tuple = ()
+    fingerprint: str = ""
 
     def label(self) -> str:
         """菜单里显示的名字：文件名 + 变量名（同一文件多个变量时才加）。"""
@@ -61,6 +63,7 @@ class Entry:
 class Session:
     entries: list[Entry] = field(default_factory=list)
     active: int = 0
+    display: dict = field(default_factory=dict)
 
     def __bool__(self) -> bool:
         return bool(self.entries)
@@ -77,19 +80,25 @@ def _entry_from_dict(raw) -> Entry | None:
     mode = raw.get("mode")
     if mode not in SLICE_MODES:
         mode = "shot"
-    return Entry(path=path, key=key or "", name=name or "",
+    scales = raw.get("scales")
+    if not (isinstance(scales, list) and len(scales) == 3 and all(
+            type(v) in (int, float) and 0 < v <= 1e9 for v in scales)):
+        scales = []
+    return Entry(path=path, key=key or "", name=name or "", scales=tuple(scales),
+                 fingerprint=str(raw.get("fingerprint", "")),
                  mode=mode, pos=_clip_pos(raw.get("pos")))
 
 
 def _entry_to_dict(entry: Entry) -> dict:
     return {"path": entry.path, "key": entry.key, "name": entry.name,
-            "mode": entry.mode, "pos": _clip_pos(entry.pos)}
+            "mode": entry.mode, "pos": _clip_pos(entry.pos),
+            "scales": list(entry.scales), "fingerprint": entry.fingerprint}
 
 
 # ------------------------------------------------------------------ 会话
 def dump(session: Session) -> str:
     return json.dumps({"v": 1,
-                       "active": int(session.active),
+                       "active": int(session.active), "display": session.display,
                        "entries": [_entry_to_dict(e) for e in session.entries]},
                       ensure_ascii=False)
 
@@ -115,7 +124,8 @@ def parse(text: str | None) -> Session | None:
     except (TypeError, ValueError):
         active = 0
     active = max(0, min(active, len(entries) - 1))
-    return Session(entries=entries, active=active)
+    display = raw.get("display")
+    return Session(entries=entries, active=active, display=display if isinstance(display, dict) else {})
 
 
 def session_of(entries: list[Entry], active: int = 0) -> Session:

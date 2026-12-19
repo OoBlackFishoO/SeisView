@@ -46,7 +46,7 @@ _DEEPBLUE = {
     "ACCENT": "#38BDF8", "ACCENT_DIM": "#1E5C78", "ON_ACCENT": "#EAF7FF",
     "PRIMARY_HOVER": "#24708F",
     "OK": "#34D399", "WARN": "#FBBF24", "ERR": "#F87171",
-    "TEXT": "#E6EDF7", "TEXT_DIM": "#8A94A6", "TEXT_MUTE": "#5A6474",
+    "TEXT": "#E6EDF7", "TEXT_DIM": "#B1C2D5", "TEXT_MUTE": "#899BB2",
     "TEXT_OFF": "#3B4453",
     "BTN_HOVER": "#222B3C", "BTN_PRESSED": "#17202E",
     "DISABLED_BG": "#131A26", "DISABLED_BORDER": "#1C2434",
@@ -170,7 +170,7 @@ _SYSTEM_DARK = "midnight"
 # 白底 + 深色坐标轴是论文里最通用的样子，也是黑/红/蓝细线能看清的前提。
 # 这三个值**不随主题变** —— 导出图不该因为界面换皮而改变。
 PAPER_BG = "#FFFFFF"
-PAPER_INK = "#333333"
+PAPER_INK = "#111111"
 PAPER_GRID = "#DCE3EC"
 
 UI_FONT = "Segoe UI"
@@ -244,7 +244,7 @@ def set_theme(key: str, app=None) -> str:
     global _current_key
     _current_key = key if (key in THEMES or key == SYSTEM_KEY) else "deepblue"
     _install(resolve_key(_current_key))
-    if app is not None:
+    if app is not None and app.styleSheet() != QSS:
         app.setStyleSheet(QSS)
     return _current_resolved
 
@@ -272,6 +272,17 @@ QWidget {{
     font-family: "{UI_FONT}", "PingFang SC", "Microsoft YaHei", sans-serif;
     font-size: 12px;
 }}
+QLabel {{ background-color: transparent; }}
+QLabel#Version {{
+    color: {TEXT_DIM};
+    background: {CARD};
+    font-family: "{MONO_FONT}", Consolas, monospace;
+    font-size: 11px;
+    padding: 3px 7px;
+    border-radius: 4px;
+}}
+QLabel#SourceName {{ font-size: 13px; font-weight: 600; color: {TEXT}; }}
+QLabel#Welcome {{ color: {TEXT}; font-size: 23px; font-weight: 600; }}
 QToolTip {{
     background-color: {CARD};
     color: {TEXT};
@@ -299,11 +310,7 @@ QFrame#Panel[dropRight="true"] {{
     border-right: 3px solid {ACCENT};
     background-color: {CARD};
 }}
-/* 轨道图标跳转后，被跳到的那张设置卡片闪一下强调色边框（用于"指一下路"） */
-QFrame#Panel[flash="true"] {{
-    border: 1px solid {ACCENT};
-    background-color: {CARD};
-}}
+
 /* 没有数据时剖面区里的引导文字 */
 QLabel#EmptyHint {{
     color: {TEXT_MUTE};
@@ -311,11 +318,11 @@ QLabel#EmptyHint {{
     line-height: 170%;
 }}
 QLabel#SectionTitle {{
-    color: {TEXT_DIM};
-    font-size: 11px;
+    color: {TEXT};
+    font-size: 12px;
     font-weight: 600;
-    letter-spacing: 1px;
-    padding: 2px 0px;
+    letter-spacing: 0px;
+    padding: 1px 0px;
 }}
 QLabel#Title {{
     color: {TEXT};
@@ -330,18 +337,18 @@ QLabel#Value {{
 }}
 QLabel#Hint {{
     color: {TEXT_MUTE};
-    font-size: 11px;
+    font-size: 12px;
 }}
-/* 顶栏里那枚版本小签：等宽、低对比，一眼能认出是版本号但不抢标题 */
-QLabel#Version {{
-    font-family: "{MONO_FONT}", Consolas, monospace;
-    color: {TEXT_MUTE};
-    background: {CARD};
+QToolButton#Recent {{
+    background: transparent;
     border: 1px solid {LINE};
-    border-radius: 7px;
-    padding: 0px 6px;
-    font-size: 10px;
+    border-radius: 4px;
+    padding: 4px 12px 4px 6px;
+    color: {TEXT_DIM};
 }}
+QToolButton#Recent:hover {{ border-color: {LINE_HI}; color: {TEXT}; }}
+QFrame#Panel > .QWidget, QFrame#Panel > .QWidget > .QWidget,
+QStackedWidget#Comparison, QStackedWidget#Comparison > .QWidget {{ background: transparent; }}
 QLabel#Status {{
     font-family: "{MONO_FONT}", Consolas, monospace;
     color: {TEXT_DIM};
@@ -471,13 +478,6 @@ QFrame#Panel[floating="true"] {{
     border: 0px;
     border-radius: 0px;
 }}
-/* 拖动中留在原位的虚线占位 */
-QFrame#GhostSlot {{
-    background: transparent;
-    border: 1px dashed {LINE_HI};
-    border-radius: 6px;
-}}
-
 /* ---------------------------------------------------------- 悬浮图标胶囊 */
 /* 工作区右上角的面板开关：浮在内容之上，不占布局高度 */
 QFrame#Capsule {{
@@ -525,12 +525,6 @@ QFrame#EdgeHint {{
     border: 1px solid {ACCENT};
     border-radius: 3px;
 }}
-/* 胶囊右键弹出的「分屏方式 / 主视图」菜单 */
-QFrame#LayoutPicker {{
-    background-color: {CARD};
-    border: 1px solid {LINE_HI};
-    border-radius: 8px;
-}}
 QMenu {{
     background-color: {CARD};
     border: 1px solid {LINE_HI};
@@ -573,6 +567,15 @@ QComboBox::down-arrow {{
     border-top: 5px solid {TEXT_DIM};
     margin-right: 6px;
 }}
+WheelSafeComboBox::down-arrow {{ image: none; border: none; }}
+WheelSafeSpinBox::up-button, WheelSafeSpinBox::down-button,
+WheelSafeDoubleSpinBox::up-button, WheelSafeDoubleSpinBox::down-button {{
+    width: 15px;
+    background: transparent;
+    border: none;
+}}
+WheelSafeSpinBox::up-arrow, WheelSafeSpinBox::down-arrow,
+WheelSafeDoubleSpinBox::up-arrow, WheelSafeDoubleSpinBox::down-arrow {{ image: none; }}
 QComboBox QAbstractItemView {{
     background-color: {CARD};
     border: 1px solid {LINE_HI};
@@ -647,7 +650,7 @@ QSlider::handle:horizontal:hover {{
 }}
 
 /* ---------------------------------------------------------------- 勾选 */
-QCheckBox {{ spacing: 6px; color: {TEXT_DIM}; }}
+QCheckBox {{ background: transparent; spacing: 6px; color: {TEXT_DIM}; }}
 QCheckBox::indicator {{
     width: 13px; height: 13px;
     border: 1px solid {LINE_HI};
@@ -660,7 +663,8 @@ QCheckBox::indicator:checked {{
 }}
 
 /* ---------------------------------------------------------------- 表格 */
-QTableWidget {{
+QTableView {{
+    color: {TEXT};
     background-color: {PANEL};
     alternate-background-color: {TABLE_ALT};
     border: 1px solid {LINE};
@@ -669,7 +673,8 @@ QTableWidget {{
     selection-background-color: {ACCENT_DIM};
     selection-color: {ON_ACCENT};
 }}
-QTableWidget::item {{ padding: 3px 6px; }}
+QTableView::item {{ padding: 3px 6px; }}
+QTableView::item:selected {{ background-color: {ACCENT_DIM}; color: {ON_ACCENT}; }}
 QHeaderView::section {{
     background-color: {CARD};
     color: {TEXT_DIM};
@@ -690,6 +695,7 @@ QScrollBar::handle:vertical {{
     background: {LINE_HI}; border-radius: 5px; min-height: 24px;
 }}
 QScrollBar::handle:vertical:hover {{ background: {ACCENT_DIM}; }}
+QScrollBar#SettingsScroll::handle:vertical:disabled {{ background: transparent; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0px; }}
 QScrollBar::handle:horizontal {{
     background: {LINE_HI}; border-radius: 5px; min-width: 24px;

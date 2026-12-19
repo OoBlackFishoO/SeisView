@@ -7,29 +7,22 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import export as exporter
-from . import matlab_export, render, view2d
+from . import montage, view2d
 from .figure_options import (DEFAULT_LINE_STYLES, ExportFigureOptions,
                              FIGURE_TEXT, figure_labels as localize_figure)
+from .safe_write import staged
 from .volume import SLICE_LABELS
 from .widgets import ExportDialog, FigurePreviewDialog
 
 _LOG = logging.getLogger("seisview.export")
 
-
-def _remove_quietly(path) -> None:
-    """删掉写了一半的文件 —— 半截 PNG/SVG 比没有更糟：用户会以为导出成功了。"""
-    try:
-        p = Path(path)
-        if p.exists():
-            p.unlink()
-    except OSError:                       # 被占用 / 权限：删不掉也不能因此再抛一次
-        _LOG.warning("删不掉半成品文件：%s", path)
 
 
 def _failure_text(failures: list[tuple[str, BaseException]], made: int) -> str:
@@ -55,7 +48,10 @@ class ExportService:
         if not host.datasets:
             host.status.setText("请先打开数据或载入示例，再导出。")
             return
-        entries = [{"label": host._dataset_label(k), "vol": ds.vol, "pos": ds.pos}
+        host.tools.flush_seek()
+        playing = host._timer.isActive()
+        host._stop()
+        entries = [{"label": host._dataset_label(k), "vol": ds.vol, "pos": dict(ds.pos)}
                    for k, ds in enumerate(host.datasets)]
         active_ds = host.datasets[host.active]
         src = Path(active_ds.path) if active_ds.path else None
@@ -66,11 +62,26 @@ class ExportService:
                            mode=active_ds.mode,
                            source_path=str(src) if src else "",
                            parent=host)
+        initial = self._snapshot()
+        dlg.output_paths = lambda: self.output_paths(dlg)
+        dlg.snapshot = initial
+        dlg.source_paths = [ds.path for ds in host.datasets if ds.path]
         dlg.previewRequested.connect(lambda: self.show_preview(dlg))
-        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            host.status.setText("已取消导出。")
-            return
-        self.run(dlg)
+        dlg.studio.bind(self.preview_figure, host.render_slots())
+        dlg.content_ctl.set_value("slice_image" if host.active in host.render_slots() else "wave_image")
+        dlg._on_content()
+        try:
+            if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+                if playing:
+                    host._toggle_play()
+                host.status.setText("已取消导出。")
+                return
+            if self._snapshot() != initial:
+                host._error("导出已停止", "当前数据或显示参数已改变，请重新打开导出窗口。")
+                return
+            self.run(dlg)
+        finally:
+            dlg.deleteLater()
 
     def run(self, dlg) -> None:
         """带进度与取消地跑一次导出。"""
@@ -116,8 +127,8 @@ class ExportService:
             content = dlg.content()
             if content in ("slice_image", "wiggle_image", "wave_image"):
                 targets = 1
-                if content == "slice_image" and dlg.dataset_scope() == "all":
-                    targets = max(1, len(host.datasets))
+                if content == "slice_image" and dlg.dataset_scope() == "all" and not montage.selected(dlg):
+                    targets = len(self._slice_slots(dlg))
                 if targets <= 1:
                     # 单张图无法中途取消，隐藏无效的取消按钮
                     prog.setCancelButton(None)
@@ -132,10 +143,6 @@ class ExportService:
                     where = f" → {Path(made[0]).parent}" if made else "。"
                     host.status.setText(
                         f"已取消导出：已写出 {len(made)} / {targets} 张图{where}")
-                elif dlg.fmt() == "m":
-                    host.status.setText(
-                        f"已导出 MATLAB 脚本 → {made[0]}（数据在配套的 _data.mat，"
-                        "运行脚本即可重建图；取消末尾 savefig 注释可另存 .fig）")
                 elif content == "wave_image":
                     host.status.setText(f"已导出波形图 → {made[0]}")
                 elif content == "wiggle_image":
@@ -179,8 +186,48 @@ class ExportService:
             f"（{size / 1024 ** 2:.1f} MB）")
 
     # ------------------------------------------------------------ 逐剖面
-    def export_slices(self, dlg, progress, cancel) -> list[str]:
-        """逐剖面导出：按对话框选的数据源 / 方向 / 片层范围逐份写出。"""
+    def _snapshot(self):
+        h = self.host
+        return (h.active, h._display_settings(), tuple(
+            (id(d.vol), d.mode, tuple(d.pos.items()), d.vol.dt, d.vol.dx, d.vol.ds)
+            for d in h.datasets))
+
+    def _slice_slots(self, dlg):
+        slots = self.host.render_slots()
+        if not slots:
+            raise exporter.ExportError("当前没有可导出的二维剖面。")
+        if dlg.dataset_scope() == "all":
+            return slots
+        if self.host.active not in slots:
+            raise exporter.ExportError("当前数据没有二维剖面，请先选中要导出的面板。")
+        return (self.host.active,)
+
+    def _figure_paths(self, dlg):
+        base = Path(dlg.path())
+        slots = self._slice_slots(dlg)
+        for k in slots:
+            yield k, (base if len(slots) == 1 else
+                      base.with_name(f"{base.stem}_d{k + 1}{base.suffix or ExportDialog.SUFFIX[dlg.fmt()]}"))
+
+    def output_paths(self, dlg):
+        """Use the writer's selection and naming rules for conflict checks."""
+        if dlg.content() == "slices":
+            for ds, a, b, name in self._slice_jobs(dlg):
+                if b >= ds.vol.slice_index_range(dlg.slice_axis()):
+                    raise exporter.ExportError(f"{ds.vol.name} 的片层范围不足，请缩小导出范围。")
+                for i in range(a, b + 1):
+                    yield Path(dlg.path()) / exporter.slice_name(name, i, exporter.SUFFIX_OF[dlg.fmt()])
+            return
+        if montage.selected(dlg):
+            montage.validate(self.host, dlg)
+            yield Path(dlg.path())
+            return
+        paths = (self._figure_paths(dlg) if dlg.content() == "slice_image"
+                 else [(None, Path(dlg.path()))])
+        for _, path in paths:
+            yield path
+
+    def _slice_jobs(self, dlg):
         host = self.host
         scope_all = dlg.dataset_scope() == "all"
         sel = [k for k in range(len(host.datasets)) if scope_all or k == host.active]
@@ -199,6 +246,11 @@ class ExportService:
                 a, b = min(a, b), max(a, b)
             name = prefix if not multi else (f"{prefix}_d{k + 1}" if prefix else f"d{k + 1}")
             jobs.append((ds, a, b, name))
+        return jobs
+
+    def export_slices(self, dlg, progress, cancel) -> list[str]:
+        jobs = self._slice_jobs(dlg)
+        axis = dlg.slice_axis()
         counts = [max(0, b - a + 1) for _ds, a, b, _n in jobs]
         total = max(1, sum(counts))
 
@@ -243,40 +295,48 @@ class ExportService:
         fn = getattr(dlg, "line_styles", None)
         return list(fn()) if fn is not None else list(host.line_styles)
 
-    def build_slice_plot(self, k: int, dlg) -> view2d.pg.PlotWidget:
+    def build_slice_plot(self, k: int, dlg, *, quick=False) -> view2d.pg.PlotWidget:
         host = self.host
         ds = host.datasets[k]
         settings = host._display_settings()
-        options = self._options_of(dlg)
-        lang = options.language
-        img, clim = host._panel_image(k, full=True)
-        use_offset = bool(options.offset_axis and ds.mode == "shot")
-        xlabel, ylabel, cbar = self.figure_labels(ds.mode, lang, use_offset)
-        extent = ds.vol.extent_of(ds.mode)
-        if use_offset:
-            # 共炮点剖面：把横轴原点挪到当前炮点（偏移距 = R − S）。
-            shift = float(ds.pos["shot"]) * float(ds.vol.ds)
-            x0, x1, y0, y1 = extent
-            extent = (x0 - shift, x1 - shift, y0, y1)
+        options = self._render_options(dlg, quick)
+        img, clim = host._panel_image(k, full=not quick)
+        if hasattr(dlg, "levels"):
+            clim = dlg.levels.resolve(clim, lambda: (
+                host._panel_image(i, full=False)[0] for i in self._slice_slots(dlg)))
+        extent, xlabel, ylabel, cbar = options.section_axes(ds.vol, ds.mode, ds.pos["shot"])
         if options.xlabel_override is not None:
             xlabel = options.xlabel_override
         if options.ylabel_override is not None:
             ylabel = options.ylabel_override
         # 剖面图永远是密度图；纯 wiggle 走单独的「wiggle 剖面」导出。
-        return view2d.build_slice_figure(
-            img, extent, settings.cmap, clim,
-            xlabel, ylabel, invert_y=ds.vol.is_time_vertical(ds.mode),
+        plot = view2d.build_slice_figure(
+            img, extent, options.cmap or settings.cmap, clim,
+            xlabel, ylabel, invert_y=True,
             colorbar_label=cbar, grid=False,
             options=options, out_fmt=dlg.fmt(),
             title=self._figure_title(k, dlg, "slice"))
+        return plot
 
-    def build_wiggle_plot(self, dlg) -> view2d.pg.PlotWidget:
+    def _wiggle_source(self):
+        slots = self.host.render_slots()
+        if not slots:
+            raise exporter.ExportError("当前没有可叠加的剖面。")
+        k = self.host.active if self.host.active in slots else slots[0]
+        ds = self.host.datasets[k]
+        for j in slots:
+            other = self.host.datasets[j]
+            if other.mode != ds.mode or other.vol.extent_of(other.mode) != ds.vol.extent_of(ds.mode):
+                raise exporter.ExportError("剖面方向或采样范围不一致，无法共用波形坐标轴。请分别导出。")
+        return k
+
+    def build_wiggle_plot(self, dlg, *, quick=False) -> view2d.pg.PlotWidget:
         """纯 wiggle 剖面：对比模式下把所有数据源叠加在同一张图里。"""
         host = self.host
-        options = self._options_of(dlg)
+        options = self._render_options(dlg, quick)
         lang = options.language
         settings = host._display_settings()
-        active = host.datasets[max(0, min(host.active, len(host.datasets) - 1))]
+        active = host.datasets[self._wiggle_source()]
         use_offset = bool(options.offset_axis and active.mode == "shot")
         xlabel, ylabel, _ = self.figure_labels(active.mode, lang, use_offset)
         if options.xlabel_override is not None:
@@ -292,20 +352,20 @@ class ExportService:
         # 只叠**能出当前这个面**的数据源：对比组里可能混着低维数据（三维组里的
         # 二维剖面、二维组里的一条道），它们的切面尺寸与这张图对不上，硬叠会错位。
         slots = host.render_slots() or (host.active,)
-        sets = [self.figure_wiggle_set(k, line_styles=styles) for k in slots]
+        sets = [self.figure_wiggle_set(k, line_styles=styles, quick=quick) for k in slots]
         labels = [self._data_label(k, lang) for k in slots]
         return view2d.build_wiggle_figure(
             sets[0][0] if sets else np.zeros((1, 1), dtype=np.float32),
             extent, xlabel, ylabel, sets,
             n_traces=settings.wiggle_traces, gain=settings.wiggle_gain,
-            invert_y=active.vol.is_time_vertical(active.mode),
+            invert_y=True,
             labels=labels if len(sets) > 1 else None,
             options=options, out_fmt=dlg.fmt(),
             title=self._figure_title(host.active, dlg, "wiggle"))
 
-    def build_wave_plot(self, dlg) -> view2d.pg.PlotWidget:
+    def build_wave_plot(self, dlg, *, quick=False) -> view2d.pg.PlotWidget:
         host = self.host
-        options = self._options_of(dlg)
+        options = self._render_options(dlg, quick)
         lang = options.language
         text = FIGURE_TEXT.get(lang, FIGURE_TEXT["zh"])
         styles = self._styles_of(dlg, host) or list(DEFAULT_LINE_STYLES)
@@ -327,9 +387,13 @@ class ExportService:
 
     def export_figures(self, dlg, progress, cancel=None) -> list[str]:
         """导出论文用图（白底、物理坐标轴）：剖面图 / wiggle / 波形图。"""
-        if dlg.fmt() == "m":
-            # .m 也是"论文用图"的一种输出格式，只是把画图这一步交给 MATLAB
-            return self.export_matlab(dlg, progress, cancel)
+        if dlg.fmt() not in ("png", "svg"):
+            raise exporter.ExportError("图像仅支持 PNG 和 SVG。")
+        if montage.selected(dlg):
+            with staged(dlg.path()) as (path,):
+                montage.compose(self.host, dlg, dlg.figure_options(), path=path)
+            progress(1.0, "多图排版已完成")
+            return [dlg.path()]
         content = dlg.content()
         if content == "wave_image":
             return [self.export_wave_figure(dlg)]
@@ -340,31 +404,25 @@ class ExportService:
     def export_slice_figures(self, dlg, progress, cancel=None) -> list[str]:
         """把每份数据的当前剖面重画成一张密度图。"""
         host = self.host
-        scope_all = dlg.dataset_scope() == "all"
-        # 低维对比数据（二维组里的那道一维）切出来只有一列，不是"剖面图"，
-        # 不该跟着一起导。只导能出当前这个面的那几份。
-        drawable = set(host.render_slots()) or {host.active}
-        sel = [k for k in range(len(host.datasets))
-               if (scope_all and k in drawable) or k == host.active]
-        base = Path(dlg.path())
-        suffix = ExportDialog.SUFFIX[dlg.fmt()]
+        paths = list(self._figure_paths(dlg))
         options = self._options_of(dlg)
         made: list[str] = []
         failures: list[tuple[str, BaseException]] = []
-        count = max(1, len(sel))
-        for i, k in enumerate(sel):
+        count = len(paths)
+        for i, (k, out) in enumerate(paths):
             if cancel is not None and cancel():
                 break
             names = host._dataset_label(k)
-            out = (base if count == 1 else
-                   base.with_name(f"{base.stem}_d{k + 1}{base.suffix or suffix}"))
             plot = None
             try:
                 plot = self.build_slice_plot(k, dlg)
-                view2d.export_figure(plot, str(out), dlg.fmt(), options)
+                with staged(out) as (draft,):
+                    if hasattr(dlg, "studio") and dlg.studio.canvas.marks:
+                        montage.annotated_single(plot, dlg, options, draft)
+                    else:
+                        view2d.export_figure(plot, str(draft), dlg.fmt(), options)
                 made.append(str(out))
             except Exception as exc:          # 一张失败不该拖垮整批
-                _remove_quietly(out)
                 failures.append((names, exc))
                 _LOG.warning("剖面图导出失败：%s", names, exc_info=True)
             finally:
@@ -376,10 +434,10 @@ class ExportService:
         return made
 
     def figure_wiggle_set(self, k: int, shared: float | None = None,
-                          line_styles=None) -> tuple:
+                          line_styles=None, *, quick=False) -> tuple:
         """导出图里用的 wiggle 数据组（全分辨率 + 该数据的色标 + 线型）。"""
         host = self.host
-        img, clim = host._panel_image(k, full=True)
+        img, clim = host._panel_image(k, full=not quick)
         finite = np.abs(img[np.isfinite(img)]) if img.size else np.empty(0)
         scale = (float(shared) if shared
                  else (float(np.percentile(finite, 99)) if finite.size else 0.0))
@@ -391,9 +449,9 @@ class ExportService:
         plot = self.build_wave_plot(dlg)
         out = str(dlg.path())
         try:
-            view2d.export_figure(plot, out, dlg.fmt(), self._options_of(dlg))
+            with staged(out) as (draft,):
+                view2d.export_figure(plot, str(draft), dlg.fmt(), self._options_of(dlg))
         except Exception as exc:
-            _remove_quietly(out)              # 半截文件会让人误以为导出成功了
             _LOG.warning("波形图导出失败：%s", exc, exc_info=True)
             raise
         finally:
@@ -405,164 +463,52 @@ class ExportService:
         plot = self.build_wiggle_plot(dlg)
         out = str(dlg.path())
         try:
-            view2d.export_figure(plot, out, dlg.fmt(), self._options_of(dlg))
+            with staged(out) as (draft,):
+                view2d.export_figure(plot, str(draft), dlg.fmt(), self._options_of(dlg))
         except Exception as exc:
-            _remove_quietly(out)              # 半截文件会让人误以为导出成功了
             _LOG.warning("wiggle 剖面导出失败：%s", exc, exc_info=True)
             raise
         finally:
             plot.close()
         return out
 
-    # ------------------------------------------------------------ MATLAB 脚本
-    def export_matlab(self, dlg, progress=None, cancel=None) -> list[str]:
-        """导出 MATLAB 脚本（``.m`` + 配套的 ``_data.mat``）。
+    def _render_options(self, dlg, quick: bool) -> ExportFigureOptions:
+        options = self._options_of(dlg)
+        if not quick:
+            return options
+        # Bound interactive redraws even for 500 mm / 600 DPI print layouts.
+        dpi = min(options.dpi, int(1200 * 25.4 / max(options.width_mm, options.height_mm)))
+        return replace(options, dpi=dpi)
 
-        与 PNG / SVG 共用同一套「论文用图」设置（尺寸、字体、线宽、图注语言、
-        色标位置）—— 区别只在最后一步由 MATLAB 的 ``imagesc`` / ``plot`` 来画，
-        拿到手的是能继续编辑的 figure，而不是一张像素图。
-        """
-        host = self.host
+    def preview_figure(self, dlg, *, quick=False) -> QtGui.QImage:
+        """Quick proof uses display resolution. Full preview uses the export path."""
+        if hasattr(dlg, "snapshot") and self._snapshot() != dlg.snapshot:
+            raise exporter.ExportError("当前数据或显示参数已改变，请重新打开导出窗口。")
         content = dlg.content()
+        options = self._render_options(dlg, quick)
+        if montage.selected(dlg):
+            return montage.compose(self.host, dlg, options, quick=quick)
         if content == "wave_image":
-            return matlab_export.write(self.matlab_trace_spec(dlg), dlg.path())
-        if content == "wiggle_image":
-            return matlab_export.write(self.matlab_wiggle_spec(dlg), dlg.path())
-        # 剖面图：与 PNG 一样按「数据源」逐份导出
-        scope_all = dlg.dataset_scope() == "all"
-        drawable = set(host.render_slots()) or {host.active}
-        sel = [k for k in range(len(host.datasets))
-               if (scope_all and k in drawable) or k == host.active]
-        base = Path(dlg.path())
-        made: list[str] = []
-        failures: list[tuple[str, BaseException]] = []
-        count = max(1, len(sel))
-        for i, k in enumerate(sel):
-            if cancel is not None and cancel():
-                break
-            out = (base if count == 1 else
-                   base.with_name(f"{base.stem}_d{k + 1}{base.suffix or '.m'}"))
-            try:
-                made.extend(matlab_export.write(self.matlab_slice_spec(k, dlg), out))
-            except Exception as exc:
-                _remove_quietly(out)
-                _remove_quietly(Path(out).with_name(f"{Path(out).stem}_data.mat"))
-                failures.append((host._dataset_label(k), exc))
-                _LOG.warning("MATLAB 脚本导出失败：%s", out, exc_info=True)
-            if progress is not None:
-                progress((i + 1) / count, f"写第 {i + 1}/{count} 份 MATLAB 脚本")
-        if failures:
-            raise exporter.ExportError(_failure_text(failures, len(made) // 2))
-        return made
-
-    def matlab_slice_spec(self, k: int, dlg) -> matlab_export.MatlabSpec:
-        """剖面 → MATLAB 规格：坐标、数据、色带与轴标注，与 PNG 版逐项对齐。"""
-        host = self.host
-        ds = host.datasets[k]
-        settings = host._display_settings()
-        options = self._options_of(dlg)
-        img, clim = host._panel_image(k, full=True)
-        use_offset = bool(options.offset_axis and ds.mode == "shot")
-        xlabel, ylabel, cbar = self.figure_labels(ds.mode, options.language, use_offset)
-        if options.xlabel_override is not None:
-            xlabel = options.xlabel_override
-        if options.ylabel_override is not None:
-            ylabel = options.ylabel_override
-        x0, x1, y0, y1 = ds.vol.extent_of(ds.mode)
-        if use_offset:
-            shift = float(ds.pos["shot"]) * float(ds.vol.ds)
-            x0 -= shift
-            x1 -= shift
-        rows, cols = img.shape
-        return matlab_export.MatlabSpec(
-            kind="slice", options=options, xlabel=xlabel, ylabel=ylabel,
-            title=self._figure_title(k, dlg, "slice"),
-            x=np.linspace(x0, x1, cols) if cols > 1 else np.array([x0]),
-            y=np.linspace(y0, y1, rows) if rows > 1 else np.array([y0]),
-            data=img, clim=clim, colorbar_label=cbar,
-            # 色带用与屏幕/PNG 完全相同的那张 256 级 LUT，MATLAB 里颜色分毫不差
-            cmap=render.lut(settings.cmap, 256)[:, :3].astype(np.float64) / 255.0)
-
-    def matlab_wiggle_spec(self, dlg) -> matlab_export.MatlabSpec:
-        """wiggle 剖面 → MATLAB 规格：每条波形的折线坐标（与导出图逐点一致）。"""
-        host = self.host
-        options = self._options_of(dlg)
-        settings = host._display_settings()
-        active = host.datasets[max(0, min(host.active, len(host.datasets) - 1))]
-        use_offset = bool(options.offset_axis and active.mode == "shot")
-        xlabel, ylabel, _ = self.figure_labels(active.mode, options.language, use_offset)
-        if options.xlabel_override is not None:
-            xlabel = options.xlabel_override
-        if options.ylabel_override is not None:
-            ylabel = options.ylabel_override
-        x0, x1, y0, y1 = active.vol.extent_of(active.mode)
-        if use_offset:
-            shift = float(active.pos["shot"]) * float(active.vol.ds)
-            x0 -= shift
-            x1 -= shift
-        styles = self._styles_of(dlg, host) or list(DEFAULT_LINE_STYLES)
-        slots = host.render_slots() or (host.active,)
-        curves: list[tuple] = []
-        legend: list[tuple] = []
-        extent = (x0, x1, y0, y1)
-        for k in slots:
-            img, clim, scale, style = self.figure_wiggle_set(k, line_styles=styles)
-            color, dash = style
-            legend.append((color, dash, self._data_label(k, options.language)))
-            for cx, cy in render.wiggle_curves(
-                    img, extent, clim, n_traces=settings.wiggle_traces,
-                    gain=settings.wiggle_gain, scale=scale):
-                curves.append((cx, cy, color, dash))
-        return matlab_export.MatlabSpec(
-            kind="wiggle", options=options, xlabel=xlabel, ylabel=ylabel,
-            title=self._figure_title(host.active, dlg, "wiggle"),
-            x=np.array([x0, x1]),
-            y=(curves[0][1] if curves else np.array([y0, y1])),
-            curves=curves, legend_items=legend)
-
-    def matlab_trace_spec(self, dlg) -> matlab_export.MatlabSpec:
-        """单道波形 → MATLAB 规格：时间轴 + 各数据源的振幅列。"""
-        host = self.host
-        options = self._options_of(dlg)
-        text = FIGURE_TEXT.get(options.language, FIGURE_TEXT["zh"])
-        styles = self._styles_of(dlg, host) or list(DEFAULT_LINE_STYLES)
-        multi = len(host.datasets) > 1
-        xlabel = (options.xlabel_override if options.xlabel_override is not None
-                  else text["wave_x"])
-        ylabel = (options.ylabel_override if options.ylabel_override is not None
-                  else text["wave_y"])
-        traces = host._traces()[0]
-        # 防御：理论上对比组的时间轴同长（判定已保证），这里仍按最短的截齐
-        n = min((amp.size for _t, amp, _s, _n in traces), default=0)
-        amps: list[np.ndarray] = []
-        items: list[tuple] = []
-        t = np.arange(n, dtype=np.float64)
-        for k, (times, amp, _screen, name) in enumerate(traces):
-            t = np.asarray(times, dtype=np.float64)[:n]
-            amps.append(np.asarray(amp, dtype=np.float32)[:n])
-            color, dash = styles[k % len(styles)]
-            items.append((color, dash,
-                          self._data_label(k, options.language) if multi else name))
-        rng = getattr(dlg, "time_range", None)
-        return matlab_export.MatlabSpec(
-            kind="trace", options=options, xlabel=xlabel, ylabel=ylabel,
-            title=self._figure_title(host.active, dlg, "wave"),
-            t=t, trace_styles=items,
-            amps=(np.column_stack(amps) if amps else np.zeros((0, 0), np.float32)),
-            t_range=(tuple(rng()) if rng is not None and rng() else None))
-
-    def preview_figure(self, dlg) -> QtGui.QImage:
-        """按最终像素尺寸渲染当前图；不写文件，供导出前预览。"""
-        content = dlg.content()
-        if content == "wave_image":
-            plot = self.build_wave_plot(dlg)
+            plot = self.build_wave_plot(dlg, quick=quick)
         elif content == "wiggle_image":
-            plot = self.build_wiggle_plot(dlg)
+            plot = self.build_wiggle_plot(dlg, quick=quick)
         else:
-            plot = self.build_slice_plot(self.host.active, dlg)
-        image = view2d.render_figure_image(plot, self._options_of(dlg))
-        plot.close()
-        return image
+            slots = self._slice_slots(dlg)
+            selected = getattr(getattr(dlg, "studio", None), "source_index", None)
+            k = selected if selected in slots else self.host.active
+            plot = self.build_slice_plot(k if k in slots else slots[0], dlg, quick=quick)
+        try:
+            canvas = getattr(getattr(dlg, "studio", None), "canvas", None)
+            if not quick and canvas is not None and canvas.marks:
+                return montage.annotated_single(plot, dlg, options)
+            image = view2d.render_figure_image(plot, options)
+            if quick and content == "slice_image" and canvas is not None and canvas.context:
+                page = QtCore.QRectF(0, 0, *options.pixel_size())
+                montage.annotate(None, plot, page, dlg, options, 0, True)
+            return image
+        finally:
+            plot.close()
+            plot.deleteLater()
 
     def show_preview(self, dlg) -> None:
         try:

@@ -110,7 +110,6 @@ class VolumeView3D(gl.GLViewWidget):
 
         self._box: gl.GLBoxItem | None = None
         self._faces: dict[str, gl.GLImageItem] = {}
-        self._labels: list[gl.GLTextItem] = []
         self._press_pos: QtCore.QPoint | None = None
         # 自动取景：为 True 时面板尺寸一变就按记下的视角重算取景距离（用户转过/缩放过
         # 之后置 False，不再插手）。见 resizeEvent / _refit。
@@ -124,7 +123,6 @@ class VolumeView3D(gl.GLViewWidget):
     def set_volume(self, vol: SeisVolume) -> None:
         self.clear()
         self._faces.clear()
-        self._labels.clear()
         self._vol = vol
 
         self._counts = (vol.nr, vol.ns, vol.nt)
@@ -141,7 +139,6 @@ class VolumeView3D(gl.GLViewWidget):
             self.addItem(item)
             self._faces[mode] = item
 
-        self._add_axis_labels()
         self.reset_view()
 
     def _disp(self, axis: int, index: int) -> float:
@@ -154,52 +151,61 @@ class VolumeView3D(gl.GLViewWidget):
         n = max(1, self._counts[2] - 1)
         return self._lens[2] * (1.0 - float(index) / n)
 
-    def _add_axis_labels(self) -> None:
-        # GLTextItem 内部会做 QVector3D(*self.pos)，因此 pos 必须是三元组，
-        # 直接传 QVector3D 会在绘制时抛 TypeError。
+    def paintGL(self):
+        """Draw the three labels together after the textures, with a contrast backing."""
+        super().paintGL()
+        if self._vol is None or min(self.width(), self.height()) < 90:
+            return
         lx, ly, lz = self._lens
-        font = QtGui.QFont(style.UI_FONT, 9)
-        specs = [
-            ("检波器 R", (lx, -ly * 0.08, 0.0)),
-            ("炮点 S", (-lx * 0.08, ly, 0.0)),
-            ("时间 T ↓", (-lx * 0.08, -ly * 0.08, lz)),
-        ]
-        for text, pos in specs:
-            try:
-                item = gl.GLTextItem(text=text, pos=pos, color=style.TEXT_DIM,
-                                     font=font)
-            except Exception:
-                continue
-            self.addItem(item)
-            self._labels.append(item)
+        anchors = (("检波器 R", (lx, -.08*ly, 0.)),
+                   ("炮点 S", (-.08*lx, ly, 0.)),
+                   ("时间 T ↓", (-.08*lx, -.08*ly, lz)))
+        region = self.getViewport()
+        project = self.projectionMatrix(region, region) * self.viewMatrix()
+        p = QtGui.QPainter(self)
+        try:
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            p.setFont(QtGui.QFont(style.UI_FONT, 9))
+            metrics = p.fontMetrics()
+            bg = QtGui.QColor(style.PANEL)
+            bg.setAlpha(225)
+            p.setBrush(bg)
+            occupied = []
+            for label, xyz in anchors:
+                v = project.map(QtGui.QVector3D(*xyz))
+                if abs(v.z()) > 1 or abs(v.x()) > 1.15 or abs(v.y()) > 1.15:
+                    continue
+                w, h = metrics.horizontalAdvance(label)+10, metrics.height()+4
+                x = min(self.width()-w-2, max(2, round((1+v.x())*self.width()/2-w/2)))
+                y = min(self.height()-h-2, max(2, round((1-v.y())*self.height()/2-h/2)))
+                box = QtCore.QRect(x, y, w, h)
+                for prev in occupied:
+                    if box.intersects(prev):
+                        box.moveTop(prev.bottom()+2 if prev.center().y() < self.height()/2
+                                    else prev.top()-h-2)
+                occupied.append(box)
+                p.setPen(QtCore.Qt.PenStyle.NoPen)
+                p.drawRoundedRect(box, 4, 4)
+                p.setPen(QtGui.QColor(style.TEXT))
+                p.drawText(box, QtCore.Qt.AlignmentFlag.AlignCenter, label)
+        finally:
+            p.end()
 
     def clear_volume(self) -> None:
+        self._stop_camera()
         self.clear()
         self._faces.clear()
-        self._labels.clear()
         self._box = None
         self._vol = None
 
     def restyle(self) -> None:
-        """换主题：画布底色、外框线、轴标签颜色跟着走。
-
-        轴标签只能**重建**（``GLTextItem`` 没有改色接口），手上有数据卷时才重建 ——
-        没数据时标签本来就不存在，重建会去取不存在的 ``_lens``。
-        """
+        """同步更新三维画布和线框颜色。"""
         self.setBackgroundColor(style.GL_BG)
         if self._box is not None:
             try:
                 self._box.setColor(style.GL_BOX)
             except Exception:                        # pragma: no cover
                 pass
-        if self._vol is not None:
-            for item in list(self._labels):
-                try:
-                    self.removeItem(item)
-                except Exception:                    # pragma: no cover
-                    pass
-            self._labels.clear()
-            self._add_axis_labels()
         self.update()
 
     # ------------------------------------------------------------ 刷新
@@ -317,10 +323,18 @@ class VolumeView3D(gl.GLViewWidget):
             self._refit()
 
     def wheelEvent(self, ev) -> None:                 # noqa: N802 （Qt 接口名）
+        self._stop_camera()
         self._auto_fit = False                        # 用户自己缩放过了，别再动取景
         super().wheelEvent(ev)
 
+    def _stop_camera(self):
+        for anim in self._anims:
+            if isValid(anim):
+                anim.stop()
+        self._anims.clear()
+
     def reset_view(self) -> None:
+        self._stop_camera()
         if self._vol is None:
             return
         lx, ly, lz = self._lens
@@ -333,13 +347,7 @@ class VolumeView3D(gl.GLViewWidget):
         self.update()
 
     def focus_face(self, mode: str, animate: bool = True) -> None:
-        # 连续点两个面时先掐掉上一轮动画，否则两批动画会互相抢相机。
-        # 动画用了 DeleteWhenStopped，跑完 C++ 对象就没了，必须先用 isValid
-        # 校验，直接调 stop() 会抛 "Internal C++ object already deleted"。
-        for anim in self._anims:
-            if isValid(anim):
-                anim.stop()
-        self._anims = []
+        self._stop_camera()
         az, el = _FOCUS.get(mode, (40.0, 22.0))
         dist = self._fit_distance(az, el)
         self._auto_fit = True               # 换面就是重新取景，之后继续跟着面板尺寸走
@@ -436,6 +444,7 @@ class VolumeView3D(gl.GLViewWidget):
 
     # ------------------------------------------------------------ 鼠标
     def mousePressEvent(self, ev) -> None:
+        self._stop_camera()
         self._press_pos = ev.position().toPoint()
         self._auto_fit = False             # 用户自己开始转视角了 → 不再自动取景
         super().mousePressEvent(ev)

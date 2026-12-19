@@ -58,6 +58,8 @@ from typing import Callable
 
 import numpy as np
 
+from .safe_write import staged
+
 # 导出目标：显示名 → 后缀标识
 EXPORT_FORMATS = [
     ("NumPy 单文件 (.npy)", "npy"),
@@ -125,37 +127,28 @@ def export(path: str | os.PathLike, cube: np.ndarray, fmt: str, *,
         raise ExportError("立方体为空，没有可导出的数据。")
     path = str(path)
     try:
-        if fmt in MATRIX_KEYS:
-            _export_matrix(path, cube, fmt, progress, cancel)
-        elif fmt in SEISMIC_KEYS:
-            _write_seismic(path, cube, fmt, dt_us=dt_us or 1000,
-                           dx=dx, ds=ds, with_coords=with_coords,
-                           progress=progress, cancel=cancel)
-        else:
-            raise ExportError(f"不支持的导出格式：{fmt}")
+        with staged(path) as (draft,):
+            if fmt in MATRIX_KEYS:
+                _export_matrix(str(draft), cube, fmt, progress, cancel)
+            elif fmt in SEISMIC_KEYS:
+                _write_seismic(str(draft), cube, fmt, dt_us=1000 if dt_us is None else dt_us,
+                               dx=dx, ds=ds, with_coords=with_coords,
+                               progress=progress, cancel=cancel)
+            else:
+                raise ExportError(f"不支持的导出格式：{fmt}")
+            _tick(cancel)
     except _Cancelled:
-        _remove_quietly(path)
         raise ExportError("已取消导出。") from None
     except ExportError:
-        _remove_quietly(path)
         raise
     except MemoryError as exc:
-        _remove_quietly(path)
         raise ExportError(
             f"内存不足（立方体约 {cube.nbytes / 1024 ** 3:.1f} GB）。"
             "建议改用 .npy（支持流式写入），或先抽稀数据。") from exc
     except Exception as exc:
-        _remove_quietly(path)
         raise ExportError(f"{type(exc).__name__}: {exc}") from exc
     return path
 
-
-def _remove_quietly(path: str) -> None:
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
 
 
 def _tick(cancel: Cancel | None) -> None:
@@ -398,18 +391,15 @@ def export_slices(folder: str | os.PathLike, cube: np.ndarray, fmt: str, *,
             path = os.path.join(folder, fname)
             try:
                 arr = np.ascontiguousarray(take_slice(cube, mode, i), dtype=dtype)
-                _write_matrix_file(path, arr, fmt)
+                with staged(path) as (draft,):
+                    _write_matrix_file(str(draft), arr, fmt)
             except _Cancelled:
-                _remove_quietly(path)
                 raise
             except ExportError:
-                _remove_quietly(path)
                 raise
             except MemoryError as exc:
-                _remove_quietly(path)
                 raise ExportError(f"内存不足（单片约 {per_file / 1024 ** 2:.0f} MB）。") from exc
             except Exception as exc:
-                _remove_quietly(path)
                 raise ExportError(f"写「{fname}」失败：{type(exc).__name__}: {exc}") from exc
             made.append(path)
             if progress is not None:
@@ -493,6 +483,8 @@ def _write_seismic(path: str, cube: np.ndarray, fmt: str, *,
     su = fmt == "su"
     n_shot, n_r, n_t = cube.shape
     dt_us = int(dt_us)
+    if dt_us <= 0:
+        raise ExportError("采样间隔必须大于零。")
     if dt_us > 65535:
         raise ExportError(f"采样间隔 {dt_us} µs 超出道头 16 位上限（65535），无法写入。")
     if n_t > 65535:

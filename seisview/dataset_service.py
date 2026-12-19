@@ -47,9 +47,13 @@ class DatasetService:
             QtWidgets.QApplication.restoreOverrideCursor()
 
     def list_variables(self, path: str):
-        """扫描文件变量（带等待光标，供打开/拖放共用）。"""
-        with self._busy("正在扫描文件…"):
-            return loaders.list_variables(path)
+        """Keep metadata and header scans off the UI thread."""
+        try:
+            return tasks.run_offthread(lambda ctx: loaders.list_variables(path),
+                                       parent=self.host, label="正在扫描文件…")
+        except tasks.Cancelled:
+            self.host.status.setText("已取消扫描。")
+            return []
 
     def _source_snapshot(self) -> tuple:
         """保存「数据」卡片当前的来源状态，失败时恢复。"""
@@ -63,6 +67,7 @@ class DatasetService:
         host.src_path = path
         host.file_label.setText(label)
         host.table.fill(infos)
+        host.tools.source_visibility()
         host.btn_load.setEnabled(load_enabled)
         host.src_info.setText(info)
 
@@ -129,6 +134,7 @@ class DatasetService:
         host.status.setText(f"已识别 {len(infos)} 个变量。")
         # 先把要载入的变量定下来（多个变量时才问），再去确认轴序：
         # 这样一次导入只读一次盘，不会出现"先读了第一个、又换一个重读"。
+        host.tools.remember_source(path, infos)
         info = self.pick_variable(path, infos)
         if info is None:
             host.status.setText("已取消载入。")
@@ -194,28 +200,37 @@ class DatasetService:
         """一维/标量变量：直接把数值列表显示出来（不进体数据）。"""
         host = self.host
         try:
-            with self._busy("正在读取数值…"):
-                arr = loaders.load_array(path, key)
-        except LoadError as exc:
+            arr = tasks.run_offthread(lambda ctx: loaders.load_array(path, key), parent=host)
+        except tasks.Cancelled:
+            return False
+        except (LoadError, OSError) as exc:
             host._error("读取失败", str(exc))
             return False
         ArrayViewDialog(f"{Path(path).name}  ▸  {key}", arr, host).exec()
         host.status.setText(f"已查看 {key} 的数值。")
         return True
 
-    def build_trace_vol(self, path: str, key: str, info=None) -> SeisVolume | None:
+    def build_trace_vol(self, path: str, key: str, info=None, silent=False) -> SeisVolume | None:
         """把一维/标量变量读成 ``(1, 1, T)`` 的单道体数据（只读，不装配）。"""
         host = self.host
         try:
-            with self._busy("正在读取变量…"):
-                arr = np.asarray(loaders.load_array(path, key)).ravel()
+            arr = tasks.run_offthread(lambda ctx: np.asarray(loaders.load_array(path, key)).ravel(),
+                                      parent=host, label="正在读取单道…")
+        except tasks.Cancelled:
+            return None
         except LoadError as exc:
+            if silent:
+                return None
             host._error("读取失败", str(exc))
             return None
         except Exception as exc:                        # pragma: no cover
+            if silent:
+                return None
             host._error("读取失败", f"{type(exc).__name__}: {exc}")
             return None
         if arr.size == 0:
+            if silent:
+                return None
             host._error("数据为空", f"变量 {key} 里没有数值。")
             return None
         extra = loaders.load_meta(path, key)
@@ -264,7 +279,7 @@ class DatasetService:
         if info is None:
             return None
         if len(info.shape) <= 1:
-            return None
+            return self.build_trace_vol(path, key, info, silent=silent)
         if len(info.shape) > 3:
             host._error("暂不支持", f"变量 {key} 是 {len(info.shape)} 维，无法载入。")
             return None
@@ -284,7 +299,7 @@ class DatasetService:
             initial = loaders.get_axis_memory(fingerprint)
             if not initial or len(initial) != len(info.shape):
                 initial = None          # 空列表 / 轴数对不上，都算"没记过"
-            if silent:
+            if silent or (initial and host._import_busy):
                 # 静默模式（启动恢复）：有记住的轴序就直接用，没有就跳过这一份
                 if initial is None:
                     return None
@@ -349,7 +364,7 @@ class DatasetService:
         try:
             with self._busy("正在准备示例数据…"):
                 vol = build_sample_volume()
-            self.install_primary(vol, "", "示例")
+            self.install_primary(vol, "", "示例", show_3d=host._show_3d_on_open)
             host.src_info.setText(
                 f"示例数据　{vol.ns} 炮 × {vol.nr} 检波点 × {vol.nt} 采样\n"
                 f"dt {vol.dt * 1000:g} ms")
@@ -396,7 +411,8 @@ class DatasetService:
                  "time": vol.ns * vol.nr}
         return max(areas, key=lambda m: areas[m])
 
-    def install_primary(self, vol: SeisVolume, path: str, key: str) -> bool:
+    def install_primary(self, vol: SeisVolume, path: str, key: str,
+                        *, show_3d: bool | None = None) -> bool:
         """替换整个数据集为这一份数据。"""
         host = self.host
         if min(vol.shape) <= 0:
@@ -405,6 +421,8 @@ class DatasetService:
             return False
         first_load = not host.datasets
         prev_shape = tuple(host.datasets[0].vol.shape) if host.datasets else None
+        if path:
+            vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
         ds.mode = self.default_mode(vol)
         host.datasets = [ds]
@@ -416,7 +434,9 @@ class DatasetService:
         if first_load or prev_shape != tuple(vol.shape):
             host._user_size = None
         # 刚载入：按数据维度给一次默认排版
-        self.default_view_for(vol)
+        if show_3d is None:
+            show_3d = host._show_3d_on_open if path else True
+        self.default_view_for(vol, show_3d=show_3d)
         host._is_2d = bool(vol.is_single_shot)
         host._is_1d = bool(vol.is_single_trace)
         # 首次载入不做窗口尺寸动画：空窗口 → 有数据是一次性跳变
@@ -446,6 +466,8 @@ class DatasetService:
         if not plan.ok:
             host._error("无法对比", compare_refusal(vols))
             return False
+        if path:
+            vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
         ds.mode = host.datasets[0].mode
         ds.pos = dict(host.datasets[0].pos)
@@ -479,6 +501,8 @@ class DatasetService:
                             "替换后这份数据与其余数据无法对比。\n"
                             + compare_refusal(others + [vol]))
                 return False
+        if path:
+            vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
         same = tuple(vol.shape) == tuple(old.vol.shape)
         if same:
@@ -490,7 +514,7 @@ class DatasetService:
             ds.mode = self.default_mode(vol)
             # 维度/形状变了：旧窗口尺寸不再代表这份数据的自然比例，排版也按新维度重置
             host._user_size = None
-            self.default_view_for(vol)
+            self.default_view_for(vol, show_3d=host._show_3d_on_open if path else True)
         host.datasets[k] = ds
         host._is_2d = bool(vol.is_single_shot)
         host._is_1d = bool(vol.is_single_trace)
@@ -502,6 +526,8 @@ class DatasetService:
         """数据集合发生变化后统一收尾。"""
         host = self.host
         host._stop()
+        host.tools.pending = None
+        host.tools.seek_timer.stop()
         host.setUpdatesEnabled(False)
         try:
             # 兼容性判定放在最前：切片模式键、面板可见性、三维归属都依赖它
@@ -518,15 +544,20 @@ class DatasetService:
             host._sync_panel_chips()           # 剖面块数圆点跟着**可见块数**走
             self.sync_dimensional_defaults()
             host.btn_export.setEnabled(True)
-            host.btn_clear.setEnabled(True)
+            host.btn_clear.show()
+            host.btn_export.show()
             host._remember_session()           # 数据变了就更新"上次的会话"
             host.trace_view.clear()
             if host._content_shown.get("right"):
                 host._ensure_view3d()          # 三维数据/面板要显示时才建 GL 控件
             if host.view3d is not None:
                 host.view3d.set_volume(host.reference_vol)   # 三维永远跟最高维那份
-                host.view3d.focus_face(host.mode, animate=False)
+            # 单道视图的读数靠左，避开右上角浮动按钮。
+            host.trace_head.setStretch(host.trace_head.indexOf(host.trace_info) - 1, int(bool(plan.modes)))
+            host.trace_head.setStretch(host.trace_head.count() - 1, 0 if plan.modes else 1)
             host._sync_gated_controls()
+            host._sync_left_empty_hint()
+            host._sync_rail()
             host._refresh_all()
             host._update_face_info()
             summary = host.vol.meta.get("summary")     # SEG-Y/SU 带自己的载入摘要
@@ -552,11 +583,11 @@ class DatasetService:
             # 尺寸落定后强制同步画完最终布局与面板内容，避免先看到一帧中间状态
             host.repaint()
 
-    def default_view_for(self, vol: SeisVolume | None) -> None:
+    def default_view_for(self, vol: SeisVolume | None, *, show_3d: bool = True) -> None:
         """按数据维度给一次默认排版。
 
         * 一维（单道）：只留单道波形；
-        * 二维（单炮）：剖面 + 单道，三维不显示；
+        * 三维：根据导入偏好决定是否同时打开三维面板。
         * 三维：三块全开。
         """
         host = self.host
@@ -565,7 +596,7 @@ class DatasetService:
         elif vol is not None and vol.is_single_shot:
             host._content_shown = {"slice": True, "trace": True, "right": False}
         else:
-            host._content_shown = {"slice": True, "trace": True, "right": True}
+            host._content_shown = {"slice": True, "trace": True, "right": show_3d}
         host._layout_preset = host._default3_key or "B"
         host._pair_order = list(host._free_pair())
         host._three_auto_closed = False
@@ -583,8 +614,14 @@ class DatasetService:
             return
         top = max(ranks)
         one_d = top == 0
+        was_trace_only = host._is_1d
+        host._is_1d = one_d
         two_d = top <= 1
+        if was_trace_only and not one_d:
+            host._content_shown.update(slice=True, trace=True)
+            host._sync_layout_for_count()
         if one_d:
+            host._is_2d = True
             shown = {"slice": False, "trace": True, "right": False}
             if dict(host._content_shown) != shown:
                 host._content_shown = shown

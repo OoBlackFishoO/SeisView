@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from itertools import islice
 import math
 import os
 from pathlib import Path
@@ -13,11 +14,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import export as exporter
 from . import icons, render, style, view2d
+from .figure_studio import FigureStudio
+from .export_workspace import ExportNav, ShotSheet, DataReceipt, DataFormats, FigureLevels
 from .figure_options import (DEFAULT_LINE_STYLES, FIGURE_TEXT, FONT_FAMILIES,
-                             LINE_COLORS, LINE_STYLES, ExportFigureOptions,
-                             figure_labels)
+                             LINE_COLORS, LINE_STYLES, ExportFigureOptions)
 from .loaders import VariableInfo, guess_roles, role_options
-from .volume import ROLE_LABELS, ROLE_RECV, ROLE_SHOT, ROLE_TIME
+from .volume import ROLE_LABELS, ROLE_RECV, ROLE_SHOT, ROLE_TIME, SLICE_LABELS
 
 
 # ============================================================ 滚轮安全控件
@@ -32,6 +34,41 @@ class _NoWheelMixin:
 
     def wheelEvent(self, ev) -> None:                        # noqa: N802 (Qt 命名)
         ev.ignore()
+
+
+class DisclosureButton(QtWidgets.QPushButton):
+    """与分组标题共用折叠箭头，不依赖系统字体。"""
+
+    def __init__(self, title):
+        super().__init__(title)
+        self.setObjectName("Toggle")
+        self.setCheckable(True)
+        self.setIconSize(QtCore.QSize(12, 12))
+        self.toggled.connect(self.restyle)
+        self.restyle()
+
+    def restyle(self):
+        ink = style.ON_ACCENT if self.isChecked() else style.TEXT_DIM
+        self.setIcon(QtGui.QIcon(icons.chevron(12, ink, down=self.isChecked())))
+
+
+class MarkedCheckBox(QtWidgets.QCheckBox):
+    """为主题中的纯色选框补上勾号，避免只能靠颜色判断。"""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        opt = QtWidgets.QStyleOptionButton()
+        self.initStyleOption(opt)
+        rect = self.style().subElementRect(QtWidgets.QStyle.SubElement.SE_CheckBoxIndicator, opt, self)
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.translate(rect.center())
+        ink = "#101621" if QtGui.QColor(style.ACCENT).lightnessF() > .57 else "#ffffff"
+        painter.setPen(QtGui.QPen(QtGui.QColor(ink), 1.6))
+        painter.drawPolyline([QtCore.QPoint(-4, 0), QtCore.QPoint(-1, 3), QtCore.QPoint(4, -3)])
+        painter.end()
 
 
 class WheelSafeComboBox(_NoWheelMixin, QtWidgets.QComboBox):
@@ -49,12 +86,42 @@ class WheelSafeComboBox(_NoWheelMixin, QtWidgets.QComboBox):
         w = max(self.minimumWidth(), 72)
         return QtCore.QSize(min(base.width(), w), base.height())
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QtGui.QPainter(self)
+        ink = style.TEXT_DIM if self.isEnabled() else style.TEXT_OFF
+        painter.drawPixmap(self.width()-18, (self.height()-12)//2, icons.chevron(12, ink))
+        painter.end()
 
-class WheelSafeSpinBox(_NoWheelMixin, QtWidgets.QSpinBox):
+
+class _SpinArrows:
+    """Keep the step controls readable on both dark and light palettes."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        opt = QtWidgets.QStyleOptionSpinBox()
+        self.initStyleOption(opt)
+        if self.buttonSymbols() == QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons:
+            return
+        painter = QtGui.QPainter(self)
+        sc = QtWidgets.QStyle.SubControl
+        for sub in (sc.SC_SpinBoxUp, sc.SC_SpinBoxDown):
+            rect = self.style().subControlRect(
+                QtWidgets.QStyle.ComplexControl.CC_SpinBox, opt, sub, self)
+            painter.save()
+            painter.translate(rect.center())
+            if sub == sc.SC_SpinBoxUp:
+                painter.rotate(180)
+            painter.drawPixmap(-5, -5, icons.chevron(10))
+            painter.restore()
+        painter.end()
+
+
+class WheelSafeSpinBox(_SpinArrows, _NoWheelMixin, QtWidgets.QSpinBox):
     """整数框：滚轮不改值。"""
 
 
-class WheelSafeDoubleSpinBox(_NoWheelMixin, QtWidgets.QDoubleSpinBox):
+class WheelSafeDoubleSpinBox(_SpinArrows, _NoWheelMixin, QtWidgets.QDoubleSpinBox):
     """浮点框：滚轮不改值。"""
 
 
@@ -201,7 +268,7 @@ class SegmentedControl(QtWidgets.QWidget):
 class SliderRow(QtWidgets.QWidget):
     """标题 + 滑杆（可选精细输入框）。
 
-    ``spin=True`` 时在滑杆**左侧**给一个可键入的数字框：滑杆拖不准，尤其
+    ``spin=True`` 时提供可键入的数字框，inline 模式将标题、滑杆和数字放在同一行：滑杆拖不准，尤其
     对比度、波形幅度这类要精确复现的设定，有个能敲数值的地方顺手得多。
     两者双向同步，改动任一边都会发 ``valueChanged``。
     """
@@ -213,7 +280,7 @@ class SliderRow(QtWidgets.QWidget):
     LOG_POSITIONS = 1000
 
     def __init__(self, title: str, parent=None, *, spin: bool = False,
-                 suffix: str = "", log: bool = False):
+                 suffix: str = "", log: bool = False, inline: bool = False):
         super().__init__(parent)
         self._log = bool(log)
         self._lo, self._hi = 0, 0
@@ -221,23 +288,24 @@ class SliderRow(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(3)
 
-        head = QtWidgets.QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
         self.title = QtWidgets.QLabel(title)
         self.title.setObjectName("Hint")
         self.readout = ValueLabel("0")
         self.readout.setFont(style.mono_font(9))
-        head.addWidget(self.title)
-        head.addStretch(1)
-        # 有精细输入框时不再单占一行读数：两个同值的数字只会显得啰嗦
-        if not spin:
-            head.addWidget(self.readout)
-        lay.addLayout(head)
+        if not inline:
+            head = QtWidgets.QHBoxLayout()
+            head.addWidget(self.title)
+            head.addStretch(1)
+            if not spin:
+                head.addWidget(self.readout)
+            lay.addLayout(head)
 
         self._suffix = suffix
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
+        if inline:
+            row.addWidget(self.title)
         self.editor: WheelSafeSpinBox | None = None
         if spin:
             self.editor = WheelSafeSpinBox()
@@ -246,12 +314,15 @@ class SliderRow(QtWidgets.QWidget):
             self.editor.setFixedWidth(70)
             self.editor.setKeyboardTracking(False)   # 回车/失焦才提交，免得边敲边重绘
             self.editor.valueChanged.connect(self._on_editor)
-            row.addWidget(self.editor)
+            if not inline:
+                row.addWidget(self.editor)
         self.slider = WheelSafeSlider(QtCore.Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.slider.valueChanged.connect(self._on_change)
         self.slider.sliderReleased.connect(lambda: self.released.emit(self.value()))
         row.addWidget(self.slider, 1)
+        if inline:
+            row.addWidget(self.editor or self.readout)
         lay.addLayout(row)
         self._sync_editor(0)
 
@@ -466,7 +537,7 @@ class ColormapCombo(WheelSafeComboBox):
         strip = render.lut(key, 64)[None, :, :]
         img = QtGui.QImage(strip.tobytes(), 64, 1, 64 * 4,
                            QtGui.QImage.Format.Format_RGBA8888).copy()
-        return QtGui.QIcon(QtGui.QPixmap.fromImage(img))
+        return QtGui.QIcon(QtGui.QPixmap.fromImage(img).scaled(64, 10))
 
     def cmap(self) -> str:
         return self.currentData() or "gray"
@@ -753,6 +824,28 @@ class ChevronButton(QtWidgets.QToolButton):
 
 
 # ==================================================================== 数组数值
+class _SampleModel(QtCore.QAbstractTableModel):
+    """Avoid allocating one or more Qt objects per sample."""
+
+    def __init__(self, values, parent):
+        super().__init__(parent)
+        self.values = values
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self.values)
+
+    def columnCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else 2
+
+    def headerData(self, section, orientation, role):
+        if role == QtCore.Qt.ItemDataRole.DisplayRole and orientation == QtCore.Qt.Orientation.Horizontal:
+            return ("序号", "原始数值")[section]
+
+    def data(self, index, role):
+        if index.isValid() and role == QtCore.Qt.ItemDataRole.DisplayRole:
+            return str(index.row()) if not index.column() else str(self.values[index.row()])
+
+
 class ArrayViewDialog(QtWidgets.QDialog):
     """查看一维（或标量）数组：既能读具体数值，也能看波形。
 
@@ -760,7 +853,6 @@ class ArrayViewDialog(QtWidgets.QDialog):
     有时要"波形长什么样"，所以上面给一张曲线、下面给一张数值表。
     """
 
-    MAX_ROWS = 50000
 
     def __init__(self, title: str, arr, parent=None):
         super().__init__(parent)
@@ -786,8 +878,8 @@ class ArrayViewDialog(QtWidgets.QDialog):
         if self._values.size >= 2:
             root.addWidget(self._make_plot(), 2)
 
-        self.table = QtWidgets.QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(("序号", "数值"))
+        self.table = QtWidgets.QTableView()
+        self.table.setModel(_SampleModel(self._values, self.table))
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
@@ -795,16 +887,9 @@ class ArrayViewDialog(QtWidgets.QDialog):
         self.table.setShowGrid(False)
         self.table.setFont(style.mono_font(9))
         hh = self.table.horizontalHeader()
+        hh.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
         hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        self._fill_table()
-
-        n = self._values.size
-        if n > self.MAX_ROWS:
-            note = QtWidgets.QLabel(f"仅显示前 {self.MAX_ROWS} 个数值")
-            note.setObjectName("Hint")
-            note.setWordWrap(True)
-            root.addWidget(note)
         root.addWidget(self.table, 1)
 
         row = QtWidgets.QHBoxLayout()
@@ -813,9 +898,10 @@ class ArrayViewDialog(QtWidgets.QDialog):
         self.status = QtWidgets.QLabel("")
         self.status.setObjectName("Hint")
         row.addWidget(self.status, 1)
-        btn_copy = QtWidgets.QPushButton("复制全部")
+        btn_copy = QtWidgets.QPushButton("复制选中行")
         btn_copy.setObjectName("Primary")
-        btn_copy.clicked.connect(self._copy_all)
+        btn_copy.clicked.connect(self._copy_selection)
+        btn_copy.setShortcut(QtGui.QKeySequence.StandardKey.Copy)
         btn_close = QtWidgets.QPushButton("关闭")
         btn_close.clicked.connect(self.accept)
         row.addWidget(btn_copy)
@@ -858,37 +944,25 @@ class ArrayViewDialog(QtWidgets.QDialog):
                          f"均值 {float(np.mean(finite)):.6g}")
         return text
 
-    def _fill_table(self) -> None:
-        n = min(self._values.size, self.MAX_ROWS)
-        self.table.setRowCount(n)
-        for i in range(n):
-            idx = QtWidgets.QTableWidgetItem(str(i))
-            val = QtWidgets.QTableWidgetItem(self._fmt(self._values[i]))
-            val.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight
-                                 | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(i, 0, idx)
-            self.table.setItem(i, 1, val)
-
-    @staticmethod
-    def _fmt(v) -> str:
-        if isinstance(v, (np.floating, float)):
-            return f"{float(v):.6g}"
-        return str(v)
-
-    def _copy_all(self) -> None:
-        lines = []
-        for v in self._values:
-            if isinstance(v, (np.floating, float)):
-                lines.append(repr(float(v)))       # 完整精度
-            else:
-                lines.append(str(v))
+    def _copy_selection(self) -> None:
+        ranges = self.table.selectionModel().selection()
+        selected = sorted((r.top(), r.bottom() + 1) for r in ranges)
+        if not selected:
+            self.status.setText("请先选择要复制的行。")
+            return
+        if sum(hi - lo for lo, hi in selected) > 200_000:
+            self.status.setText("请分段复制，每次最多 20 万行。")
+            return
+        lines = [str(v.item()) for lo, hi in selected for v in self._values[lo:hi]]
         QtWidgets.QApplication.clipboard().setText("\n".join(lines))
-        self.status.setText(f"已复制 {len(lines)} 个数值到剪贴板")
+        self.status.setText(f"已复制 {len(lines)} 个数值")
 
 
 # ==================================================================== 导出线型
 class LineStyleEditor(QtWidgets.QWidget):
-    """导出用波形线型：按数据顺序选颜色与线型（只影响 PNG / SVG）。"""
+    """导出用波形线型，按数据顺序选择颜色与线型。"""
+
+    changed = QtCore.Signal()
 
     def __init__(self, count: int = 1, styles=None, parent=None):
         super().__init__(parent)
@@ -941,10 +1015,11 @@ class LineStyleEditor(QtWidgets.QWidget):
         if count is not None:
             self.set_count(count)
         self._refresh_swatches()
+        self.changed.emit()
 
     def set_count(self, count: int) -> None:
         for i, (holder, *_rest) in enumerate(self._rows):
-            holder.setEnabled(i < max(1, int(count)))
+            holder.setVisible(i < max(1, int(count)))
 
     def _refresh_swatches(self) -> None:
         for i, (_holder, combo_color, combo_style, swatch) in enumerate(self._rows):
@@ -954,6 +1029,7 @@ class LineStyleEditor(QtWidgets.QWidget):
 
     def _on_change(self, _index: int) -> None:
         self._refresh_swatches()
+        self.changed.emit()
 
     def reset(self) -> None:
         self.set_styles(DEFAULT_LINE_STYLES)
@@ -1064,30 +1140,10 @@ def _nice_tick(span: float) -> float:
 
 
 class ExportDialog(QtWidgets.QDialog):
-    """导出 / 转换：一个对话框里按「导出内容」分层组织四种动作。
-
-    四种内容的性质差别很大，所以先用分段控件选「导出什么」，下面再给对应的设置：
-
-    * **整卷数据** —— 写出整卷 (S,R,T) 矩阵（.npy / .npz / .mat），或合成一套最小
-      但正确的道头写成 SEG-Y / SU；
-    * **逐剖面** —— 沿一个方向切开，每片一个文件；**可选片层范围**（起点 / 终点），
-      还能一键切到「只导出当前显示的剖面」；对比模式下可一次导出全部数据源；
-    * **剖面图** —— 把当前剖面**重画**成一张论文用图（白底、坐标轴按 dt/dx/ds 标出
-      秒 / 米、带色条），PNG 或 SVG；永远是密度图，不受屏幕"仅显示波形"影响；
-    * **wiggle 剖面** —— 设置同剖面图，但只画波形曲线（不带密度图与色条）；
-      对比模式下所有数据源叠加成一张图，线型单独设置；
-    * **波形图** —— 同理，把当前单道波形重画成论文用图。
-
-    「剖面图 / wiggle 剖面 / 波形图」还有第三种输出格式：**MATLAB 脚本 (.m)**。
-    它不是另一种图，而是同一张图的另一种"落地方式"—— 写一个能直接运行的
-    ``.m`` 和配套的 ``.mat``，在 MATLAB 里重建出可继续编辑的 figure。
-
-    入口只保留这一个（顶栏按钮 / Ctrl+E）：自定义导出、部分片层、剖面/波形图片导出
-    都在这里分层，不再散落到多处。
-    """
+    """Unified image composition and data conversion workspace."""
 
     CONTENT_MODES = [("整卷数据", "volume"), ("逐剖面", "slices"),
-                     ("剖面图", "slice_image"), ("wiggle 剖面", "wiggle_image"),
+                     ("剖面图", "slice_image"), ("波形剖面", "wiggle_image"),
                      ("波形图", "wave_image")]
     FORMATS = {
         "volume": [("NumPy 单文件 (.npy)", "npy"), ("NumPy 容器 (.npz)", "npz"),
@@ -1095,16 +1151,13 @@ class ExportDialog(QtWidgets.QDialog):
                    ("Seismic Unix (.su)", "su")],
         "slices": [("NumPy 单文件 (.npy)", "npy"), ("NumPy 容器 (.npz)", "npz"),
                    ("MATLAB (.mat)", "mat")],
-        "slice_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
-                        ("MATLAB 脚本 (.m)", "m")],
-        "wiggle_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
-                         ("MATLAB 脚本 (.m)", "m")],
-        "wave_image": [("PNG 位图 (.png)", "png"), ("SVG 矢量 (.svg)", "svg"),
-                       ("MATLAB 脚本 (.m)", "m")],
+        "slice_image": [("PNG 位图", "png"), ("SVG 矢量图", "svg")],
+        "wiggle_image": [("PNG 位图", "png"), ("SVG 矢量图", "svg")],
+        "wave_image": [("PNG 位图", "png"), ("SVG 矢量图", "svg")],
     }
     IMAGE_MODES = ("slice_image", "wiggle_image", "wave_image")
     SUFFIX = {"npy": ".npy", "npz": ".npz", "mat": ".mat", "sgy": ".sgy",
-              "su": ".su", "png": ".png", "svg": ".svg", "m": ".m"}
+              "su": ".su", "png": ".png", "svg": ".svg"}
 
     previewRequested = QtCore.Signal()
 
@@ -1124,8 +1177,13 @@ class ExportDialog(QtWidgets.QDialog):
         self._export_stem = (default_stem if default_stem.endswith("_export")
                              else f"{default_stem}_export")
         self._source_path = str(source_path or "")
+        self._folder_mode = False
+        self._formats_by_task = {}
+        self._scopes = {}
+        self._last_task = ""
+        self._slices_initialized = False
         self._line_styles = list(line_styles or DEFAULT_LINE_STYLES)
-        self._mode = mode                # 当前剖面方向：决定自动轴标题
+        self._mode = self._workspace_mode = mode
         self._auto_axes = ("", "")       # 上一次自动生成的 (横轴, 纵轴)
         self._tick_edited = {"x": False, "y": False}
         self._tick_state = None
@@ -1135,22 +1193,19 @@ class ExportDialog(QtWidgets.QDialog):
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
 
-        head = QtWidgets.QLabel(f"导出数据　{self._vol.name}")
-        head.setObjectName("Title")
-        head.setWordWrap(True)
-        root.addWidget(head)
-
-        # ---- 导出内容：三种动作在这里分层
-        self.content_ctl = SegmentedControl(
-            [(key, name) for name, key in self.CONTENT_MODES])
-        self.content_ctl.set_value("volume")
+        head = ElidedLabel(self._vol.name)
+        head.setToolTip(self._vol.name)
+        head.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        head.setObjectName("SourceName")
+        self.content_ctl = ExportNav(head)
         self.content_ctl.changed.connect(self._on_content)
         root.addWidget(self.content_ctl)
 
         # ---- 设置区：内容较长时只让中间滚动，标题 / 内容类型 / 底部按钮固定
-        self.body = QtWidgets.QWidget()
+        self.body = QtWidgets.QFrame()
+        self.body.setObjectName("Panel")
         self.body_lay = QtWidgets.QVBoxLayout(self.body)
-        self.body_lay.setContentsMargins(0, 0, 0, 0)
+        self.body_lay.setContentsMargins(12, 12, 12, 12)
         self.body_lay.setSpacing(10)
         self.scroll = QtWidgets.QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1159,7 +1214,10 @@ class ExportDialog(QtWidgets.QDialog):
             QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setMinimumHeight(0)
         self.scroll.setWidget(self.body)
-        root.addWidget(self.scroll, 1)
+        self.workspace = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.LeftToRight)
+        self.workspace.setSpacing(16)
+        self.workspace.addWidget(self.scroll)
+        root.addLayout(self.workspace, 1)
 
         # ---- 数据源（只有对比模式、且内容不是整卷时才出现）
         self.scope_row = QtWidgets.QWidget()
@@ -1176,17 +1234,12 @@ class ExportDialog(QtWidgets.QDialog):
         srow.addWidget(self.combo_scope, 1)
         self.body_lay.addWidget(self.scope_row)
 
-        # ---- 格式
-        row = QtWidgets.QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
         self.lab_fmt = QtWidgets.QLabel("目标格式")
         self.lab_fmt.setObjectName("Hint")
         self.combo_fmt = WheelSafeComboBox()
         self.combo_fmt.currentIndexChanged.connect(self._on_format)
-        row.addWidget(self.lab_fmt)
-        row.addWidget(self.combo_fmt, 1)
-        self.body_lay.addLayout(row)
+        self.formats = DataFormats(self.combo_fmt)
+        self.body_lay.addWidget(self.formats)
 
         # ---- 路径
         row = QtWidgets.QHBoxLayout()
@@ -1195,20 +1248,23 @@ class ExportDialog(QtWidgets.QDialog):
         self.lab_path = QtWidgets.QLabel("保存到")
         self.lab_path.setObjectName("Hint")
         self.path_edit = QtWidgets.QLineEdit()
-        self.path_edit.setMinimumWidth(300)
+        self.path_edit.setMinimumWidth(180)
         btn_browse = QtWidgets.QPushButton("浏览…")
         btn_browse.setObjectName("Ghost")
         btn_browse.clicked.connect(self._browse)
         row.addWidget(self.lab_path)
         row.addWidget(self.path_edit, 1)
         row.addWidget(btn_browse)
-        self.body_lay.addLayout(row)
+        row.addSpacing(6)
+        row.addWidget(self.lab_fmt)
+        row.addWidget(self.combo_fmt)
+        self.combo_fmt.setMinimumWidth(126)
+        destination = row
 
         # ---- 规模 / 提示
         self.scale_label = QtWidgets.QLabel("")
         self.scale_label.setObjectName("Hint")
         self.scale_label.setWordWrap(True)
-        self.body_lay.addWidget(self.scale_label)
 
         # ---- 逐剖面设置块
         self.slices_body = QtWidgets.QFrame()
@@ -1272,8 +1328,18 @@ class ExportDialog(QtWidgets.QDialog):
         self.body_lay.addWidget(self.slices_body)
 
         # ---- 出图设置（剖面图 / 波形图）
-        self.figure_body = QtWidgets.QGroupBox("出图设置")
-        fgrid = QtWidgets.QGridLayout(self.figure_body)
+        self.figure_body = QtWidgets.QWidget()
+        common = QtWidgets.QVBoxLayout(self.figure_body)
+        common.setContentsMargins(0, 0, 0, 0)
+        common.setSpacing(12)
+        divider = QtWidgets.QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(f"background:{style.LINE};")
+        common.addWidget(divider)
+        common.addWidget(SectionLabel("画面与坐标"))
+        self.advanced = QtWidgets.QWidget()
+        fgrid = QtWidgets.QGridLayout(self.advanced)
+        fgrid.setContentsMargins(0, 0, 0, 0)
         fgrid.setHorizontalSpacing(10)
         fgrid.setVerticalSpacing(6)
 
@@ -1301,11 +1367,18 @@ class ExportDialog(QtWidgets.QDialog):
                         ("分辨率", self.spin_dpi)):
             lab = QtWidgets.QLabel(name)
             lab.setObjectName("Hint")
+            if w is self.spin_w_mm:
+                lab.setText("图像宽度")
+                lab.setFixedWidth(48)
             size_row.addWidget(lab)
             size_row.addWidget(w)
             size_row.addSpacing(8)
         size_row.addStretch(1)
-        fgrid.addLayout(size_row, 0, 0, 1, 6)
+        self.auto_frame = MarkedCheckBox("自动图幅")
+        self.auto_frame.setChecked(True)
+        self.auto_frame.setToolTip("按排版调整图像高度，使每幅剖面接近正方形。手动修改宽高后关闭。")
+        size_row.addWidget(self.auto_frame)
+        common.addLayout(size_row)
 
         self.combo_font = WheelSafeComboBox()
         for name in FONT_FAMILIES:
@@ -1345,18 +1418,33 @@ class ExportDialog(QtWidgets.QDialog):
         cbl = QtWidgets.QHBoxLayout(self.colorbar_box)
         cbl.setContentsMargins(0, 0, 0, 0)
         cbl.setSpacing(8)
-        self.chk_colorbar = QtWidgets.QCheckBox("色标")
-        self.chk_colorbar.setChecked(True)
+        self.combo_cmap = ColormapCombo()
+        self.combo_cmap.insertItem(0, "跟随主视图", "screen")
+        self.combo_cmap.setCurrentIndex(0)
+        if hasattr(parent, "cmap_combo"):
+            self.combo_cmap.setItemIcon(0, self.combo_cmap._gradient_icon(parent.cmap_combo.cmap()))
+        self.combo_cmap.setAccessibleName("导出配色")
+        cmap_label = QtWidgets.QLabel("剖面配色")
+        cmap_label.setObjectName("Hint")
+        cmap_label.setFixedWidth(48)
+        cbl.addWidget(cmap_label)
+        cbl.addWidget(self.combo_cmap, 1)
+        self.chk_colorbar = MarkedCheckBox("色标")
         self.combo_cbar_pos = WheelSafeComboBox()
         self.combo_cbar_pos.addItem("右侧", "right")
         self.combo_cbar_pos.addItem("底部", "bottom")
-        self.chk_cbar_label = QtWidgets.QCheckBox("色标文字")
+        self.chk_cbar_label = MarkedCheckBox("色标文字")
         self.chk_cbar_label.setChecked(False)      # 论文插图通常只留刻度数字
         cbl.addWidget(self.chk_colorbar)
         cbl.addWidget(self.combo_cbar_pos)
         cbl.addWidget(self.chk_cbar_label)
-        cbl.addStretch(1)
-        fgrid.addWidget(self.colorbar_box, 2, 0, 1, 6)
+        self.combo_cbar_pos.hide()
+        self.chk_cbar_label.hide()
+        self.chk_colorbar.toggled.connect(self._sync_bar_controls)
+        common.addWidget(self.colorbar_box)
+        self.levels = FigureLevels(WheelSafeComboBox, WheelSafeSlider)
+        self.levels.reset.clicked.connect(lambda: self.combo_cmap.setCurrentIndex(0))
+        common.addWidget(self.levels)
 
         self.chk_transparent = QtWidgets.QCheckBox("透明背景")
         self.title_edit = QtWidgets.QLineEdit()
@@ -1374,37 +1462,40 @@ class ExportDialog(QtWidgets.QDialog):
         row3.addWidget(lab_lang)
         row3.addWidget(self.combo_lang)
         row3.addWidget(self.title_edit, 1)
-        fgrid.addLayout(row3, 3, 0, 1, 6)
+        common.addLayout(row3)
 
         # 坐标轴标题：默认按图注语言自动填；改字即自定义，清空即隐藏该轴标题。
         self.axis_label_row = QtWidgets.QWidget()
         arow = QtWidgets.QHBoxLayout(self.axis_label_row)
         arow.setContentsMargins(0, 0, 0, 0)
         arow.setSpacing(6)
-        self.xaxis_box = QtWidgets.QWidget()
-        xrow = QtWidgets.QHBoxLayout(self.xaxis_box)
-        xrow.setContentsMargins(0, 0, 0, 0)
-        xrow.setSpacing(6)
-        lab_axis = QtWidgets.QLabel("横轴")
-        lab_axis.setObjectName("Hint")
         self.combo_xaxis = WheelSafeComboBox()
-        self.combo_xaxis.addItem("检波器", False)
-        self.combo_xaxis.addItem("偏移距", True)
-        self.combo_xaxis.setMaximumWidth(92)
-        self.combo_xaxis.currentIndexChanged.connect(self._sync_axis_labels)
-        xrow.addWidget(lab_axis)
-        xrow.addWidget(self.combo_xaxis)
-        arow.addWidget(self.xaxis_box)
+        self.combo_xaxis.addItem("检波器", "receiver")
+        self.combo_xaxis.addItem("偏移距", "offset")
+        self.combo_xaxis.addItem("居中距离", "center")
+        self.combo_xaxis.setToolTip("居中距离以检波器排列的几何中点为零。偏移距以当前炮点为零。")
+        self.combo_yaxis = WheelSafeComboBox()
+        self.combo_yaxis.addItem("采样点", "samples")
+        self.combo_yaxis.addItem("时间 (s)", "seconds")
+        self.combo_yaxis.setToolTip("采样点按原始时间轴从 0 编号，切换单位会重新计算坐标与刻度。")
         self.edit_xlabel = QtWidgets.QLineEdit()
         self.edit_ylabel = QtWidgets.QLineEdit()
-        for name, edit in (("横轴标注", self.edit_xlabel),
-                           ("纵轴标注", self.edit_ylabel)):
+        for name, combo, edit in (("横轴", self.combo_xaxis, self.edit_xlabel),
+                                  ("纵轴", self.combo_yaxis, self.edit_ylabel)):
             lab = QtWidgets.QLabel(name)
             lab.setObjectName("Hint")
-            edit.setPlaceholderText("清空则不显示该轴标题")
+            combo.setAccessibleName(name + "坐标")
+            combo.setMaximumWidth(94)
+            edit.setAccessibleName(name + "标注")
+            edit.setPlaceholderText("留空隐藏标题")
             arow.addWidget(lab)
+            arow.addWidget(combo)
             arow.addWidget(edit, 1)
-        fgrid.addWidget(self.axis_label_row, 4, 0, 1, 6)
+        self.combo_xaxis.currentIndexChanged.connect(self._sync_axis_labels)
+        self.combo_yaxis.currentIndexChanged.connect(self._vertical_changed)
+        self._axis_kind = None
+        self._positions = {}
+        common.addWidget(self.axis_label_row)
         self.combo_lang.currentIndexChanged.connect(self._sync_axis_labels)
 
         # 刻度数字 / 轴标题可以分别换边（不再固定下方 + 左侧）
@@ -1479,7 +1570,7 @@ class ExportDialog(QtWidgets.QDialog):
             tick_row.addWidget(spin)
             tick_row.addWidget(unit_lab)
             tick_row.addWidget(chk_edge)
-            tick_row.addSpacing(14)
+            tick_row.addSpacing(3)
             setattr(self, attr, spin)
             setattr(self, unit, unit_lab)
             setattr(self, edge_attr, chk_edge)
@@ -1515,16 +1606,21 @@ class ExportDialog(QtWidgets.QDialog):
         trow.addWidget(self.spin_t1)
         trow.addWidget(self.btn_time_all)
         trow.addStretch(1)
-        fgrid.addWidget(self.time_body, 8, 0, 1, 6)
+        common.addWidget(self.time_body)
 
-        prev_row = QtWidgets.QHBoxLayout()
-        prev_row.setContentsMargins(0, 0, 0, 0)
-        prev_row.addStretch(1)
-        self.btn_preview = QtWidgets.QPushButton("预览…")
+        self.btn_advanced = QtWidgets.QPushButton("高级设置")
+        self.btn_advanced.setIcon(QtGui.QIcon(icons.chevron(14, down=False)))
+        self.btn_advanced.setObjectName("Ghost")
+        self.btn_advanced.setCheckable(True)
+        self.btn_advanced.setAutoDefault(False)
+        self.btn_advanced.toggled.connect(self._toggle_advanced)
+        common.addWidget(self.btn_advanced)
+        common.addWidget(self.advanced)
+        self.advanced.hide()
+        self.btn_preview = QtWidgets.QPushButton("原尺寸预览")
         self.btn_preview.setObjectName("Ghost")
+        self.btn_preview.setAutoDefault(False)
         self.btn_preview.clicked.connect(self.previewRequested.emit)
-        prev_row.addWidget(self.btn_preview)
-        fgrid.addLayout(prev_row, 9, 0, 1, 6)
         self.body_lay.addWidget(self.figure_body)
 
         # ---- 导出线型（波形图 / 纯 wiggle 剖面）
@@ -1538,7 +1634,7 @@ class ExportDialog(QtWidgets.QDialog):
         self.chk_legend.setToolTip("多份数据叠加时，显示每条曲线对应的数据")
         lsl.addWidget(self.chk_legend)
         lsl.addWidget(self.line_style_editor)
-        self.body_lay.addWidget(self.line_style_box)
+        fgrid.addWidget(self.line_style_box, 8, 0, 1, 6)
 
         # ---- SEG-Y / SU 专用参数
         # 排版按"哪些是必填、哪些勾了才要填"分成两层：
@@ -1631,9 +1727,45 @@ class ExportDialog(QtWidgets.QDialog):
         btns.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btns.accepted.connect(self._validate)
         btns.rejected.connect(self.reject)
-        root.addWidget(btns)
+        destination.addSpacing(8)
+        destination.addWidget(btns)
+        root.addLayout(destination)
+        self._ok.setMinimumWidth(94)
 
+        self.sheet = ShotSheet(self, WheelSafeComboBox, WheelSafeSpinBox)
+        self.sheet.changed.connect(self._on_layout)
+        self.studio = FigureStudio(self, WheelSafeComboBox)
+        self.levels.adjust.valueChanged.connect(self.studio.schedule)
+        self.sheet.edited.connect(self.studio.schedule)
+        self.body_lay.insertWidget(0, self.sheet.controls)
+        self.body_lay.insertWidget(0, self.sheet)
+        self.receipt = DataReceipt()
+        self.workspace.addWidget(self.receipt, 1)
+        self.body_lay.insertWidget(0, self.studio.presets)
+        self.workspace.addWidget(self.studio.panel, 1)
         self._on_content()
+
+    def _sync_bar_controls(self):
+        visible = self.chk_colorbar.isChecked() and not self.sheet.enhanced()
+        self.combo_cbar_pos.setVisible(visible)
+        self.chk_cbar_label.setVisible(visible)
+
+    def _on_layout(self):
+        self._mode = "shot" if self.sheet.active() else self._workspace_mode
+        self.studio.fit_sheet()
+        self._on_format()
+
+    def _toggle_advanced(self, opened):
+        self.advanced.setVisible(opened)
+        self.btn_advanced.setIcon(QtGui.QIcon(icons.chevron(14, down=opened)))
+        self.btn_advanced.setText("收起高级设置" if opened else "高级设置")
+        if opened:
+            QtCore.QTimer.singleShot(0, self, self._show_advanced)
+
+    def _show_advanced(self):
+        if self.advanced.isVisible():
+            y = self.btn_advanced.mapTo(self.body, QtCore.QPoint()).y()
+            self.scroll.verticalScrollBar().setValue(y)
 
     # ---------------------------------------------------------------- 取值
     def content(self) -> str:
@@ -1697,6 +1829,34 @@ class ExportDialog(QtWidgets.QDialog):
                 spans.append(float(vol.nt) * float(vol.dt))
         return max(spans, default=1.0)
 
+    def _coordinates(self):
+        density = self.content() == "slice_image"
+        shot = self._mode == "shot" and self.content() in ("slice_image", "wiggle_image")
+        return dict(offset_axis=shot and self.combo_xaxis.currentData() == "offset",
+                    centered_axis=density and shot and self.combo_xaxis.currentData() == "center",
+                    sample_axis=density and self._mode in ("shot", "recv")
+                    and self.combo_yaxis.currentData() == "samples")
+
+    def _vertical_changed(self):
+        self._sync_axis_labels()
+        self._tick_edited["y"] = False
+        self._sync_tick_units()
+
+    def _switch_axes(self, content):
+        # 各种图分开记住横轴样式，单道曲线仍从底部读时间。
+        if content == self._axis_kind or not self.is_image():
+            return
+        fields = self.combo_xaxis, self.combo_xnums, self.combo_xlabel_side
+        if self._axis_kind:
+            self._positions[self._axis_kind] = tuple(w.currentIndex() for w in fields)
+        self._axis_kind = content
+        density = content == "slice_image"
+        default = (2, 1, 1) if density else (0, 0, 0)
+        for control, idx in zip(fields, self._positions.get(content, default)):
+            with QtCore.QSignalBlocker(control):
+                control.setCurrentIndex(idx)
+        self.combo_xaxis.model().item(2).setEnabled(density)
+
     def _sync_tick_units(self) -> None:
         """按当前内容 / 剖面方向更新刻度间隔的单位（s 或 m）。"""
         content = self.content()
@@ -1705,6 +1865,8 @@ class ExportDialog(QtWidgets.QDialog):
         elif content in ("slice_image", "wiggle_image"):
             xunit = "m"
             yunit = "s" if self._mode in ("shot", "recv") else "m"
+            if self._coordinates()["sample_axis"]:
+                yunit = "点"
         else:
             xunit = yunit = ""
         for lab, unit in ((self.unit_xtick, xunit), (self.unit_ytick, yunit)):
@@ -1712,7 +1874,9 @@ class ExportDialog(QtWidgets.QDialog):
             lab.setVisible(bool(unit))
         # 米制轴点一下加 10 m；秒制轴保留 0.1 s 的细调步进。
         self.spin_xtick.setSingleStep(10.0 if xunit == "m" else 0.1)
-        self.spin_ytick.setSingleStep(10.0 if yunit == "m" else 0.1)
+        with QtCore.QSignalBlocker(self.spin_ytick):
+            self.spin_ytick.setDecimals(0 if yunit == "点" else 4)
+        self.spin_ytick.setSingleStep(10.0 if yunit in ("m", "点") else 0.1)
         self._sync_tick_defaults()
 
     def _sync_tick_defaults(self) -> None:
@@ -1720,14 +1884,17 @@ class ExportDialog(QtWidgets.QDialog):
         if not hasattr(self, "spin_xtick") or not self.is_image():
             return
         x_span, y_span = self._tick_spans()
-        state = (self.content(), self._mode)
+        state = (self.content(), self._mode, self.sheet.active())
         if state != self._tick_state:
             self._tick_state = state
             self._tick_edited = {"x": False, "y": False}
         if not self._tick_edited["x"]:
-            self._set_tick_value(self.spin_xtick, _nice_tick(x_span))
+            self._set_tick_value(self.spin_xtick, 0 if self.sheet.active() else _nice_tick(x_span))
         if not self._tick_edited["y"]:
-            self._set_tick_value(self.spin_ytick, _nice_tick(y_span))
+            step = _nice_tick(y_span)
+            if self._coordinates()["sample_axis"]:
+                step = max(1, step)
+            self._set_tick_value(self.spin_ytick, 0 if self.sheet.active() else step)
 
     @staticmethod
     def _set_tick_value(spin, value: float) -> None:
@@ -1746,7 +1913,7 @@ class ExportDialog(QtWidgets.QDialog):
             if content in ("slice_image", "wiggle_image"):
                 x0, x1, y0, y1 = (float(v) for v in
                                   self._vol.extent_of(self._mode))
-                return abs(x1 - x0), abs(y1 - y0)
+                return abs(x1 - x0), self._vol.nt if self._coordinates()["sample_axis"] else abs(y1 - y0)
         except Exception:                        # pragma: no cover
             pass
         return 0.0, 0.0
@@ -1784,11 +1951,9 @@ class ExportDialog(QtWidgets.QDialog):
         if self.content() == "wave_image":
             text = FIGURE_TEXT.get(lang, FIGURE_TEXT["zh"])
             return text["wave_x"], text["wave_y"]
-        offset = (self.content() in ("slice_image", "wiggle_image")
-                  and self._mode == "shot"
-                  and bool(self.combo_xaxis.currentData()))
-        labels = figure_labels(self._mode, lang, offset)
-        return labels[0], labels[1]
+        options = ExportFigureOptions(language=lang, **self._coordinates())
+        _, x, y, _ = options.section_axes(self._vol, self._mode, 0)
+        return x, y
 
     def _sync_axis_labels(self, *_args) -> None:
         """语言或内容变化时，未被用户改过的轴标题跟着自动文字走。"""
@@ -1829,9 +1994,6 @@ class ExportDialog(QtWidgets.QDialog):
         auto = self._auto_axis_text()
         x_text = self.edit_xlabel.text()
         y_text = self.edit_ylabel.text()
-        offset = (self.content() in ("slice_image", "wiggle_image")
-                  and self._mode == "shot"
-                  and bool(self.combo_xaxis.currentData()))
         return ExportFigureOptions(
             width_mm=float(self.spin_w_mm.value()),
             height_mm=float(self.spin_h_mm.value()),
@@ -1839,6 +2001,7 @@ class ExportDialog(QtWidgets.QDialog):
             font_family=self.combo_font.currentData() or "Arial",
             font_pt=float(self.spin_font_pt.value()),
             line_width_pt=float(self.spin_line_pt.value()),
+            cmap=None if self.combo_cmap.currentIndex() == 0 else self.combo_cmap.cmap(),
             colorbar=bool(self.chk_colorbar.isChecked()),
             colorbar_pos=self.combo_cbar_pos.currentData() or "right",
             colorbar_label=bool(self.chk_cbar_label.isChecked()),
@@ -1848,7 +2011,7 @@ class ExportDialog(QtWidgets.QDialog):
             y_tick_major=float(self.spin_ytick.value()),
             x_edge_ticks=bool(self.chk_xedge.isChecked()),
             y_edge_ticks=bool(self.chk_yedge.isChecked()),
-            offset_axis=offset,
+            **self._coordinates(),
             x_numbers_side=self.combo_xnums.currentData() or "bottom",
             y_numbers_side=self.combo_ynums.currentData() or "left",
             xlabel_side=self.combo_xlabel_side.currentData() or "bottom",
@@ -1865,7 +2028,7 @@ class ExportDialog(QtWidgets.QDialog):
     def _scope_all(self) -> bool:
         # 只用"条目数"判断而不是 isVisible()：弹出前（或离屏测试时）面板还没显示，
         # isVisible() 一律为 False，会把"全部对比数据"误判成"当前数据"。
-        return (self.content() in ("slices", "slice_image")
+        return (not self.sheet.active() and self.content() in ("slices", "slice_image")
                 and len(self._entries) > 1
                 and self.combo_scope.currentData() == "all")
 
@@ -1908,35 +2071,60 @@ class ExportDialog(QtWidgets.QDialog):
     def _on_content(self, _key: str = "") -> None:
         """切换导出内容：重建格式清单、显隐对应设置块。"""
         content = self.content()
+        self._mode = "shot" if self.sheet.active() else self._workspace_mode
+        self.studio.fit_sheet()
+        if self._last_task:
+            self._formats_by_task[self._last_task] = self.fmt()
+            self._scopes[self._last_task] = self.combo_scope.currentIndex()
+        task = "figure" if self.is_image() else content
+        self._last_task = task
+        previous = self._formats_by_task.get(task, self.combo_fmt.currentData())
+        with QtCore.QSignalBlocker(self.combo_scope):
+            self.combo_scope.setCurrentIndex(self._scopes.get(task, 0))
         self.combo_fmt.blockSignals(True)
         self.combo_fmt.clear()
         for name, key in self.FORMATS[content]:
             self.combo_fmt.addItem(name, key)
-        self.combo_fmt.setCurrentIndex(0)
+        self.combo_fmt.setCurrentIndex(max(0, self.combo_fmt.findData(previous)))
         self.combo_fmt.blockSignals(False)
         if content == "slices":
-            self._sync_range(reset=True)
+            self._sync_range(reset=not self._slices_initialized)
+            self._slices_initialized = True
+        self.scroll.verticalScrollBar().setValue(0)
         self._on_format()
 
     def _on_format(self, _index: int | None = None) -> None:
         content = self.content()
         seis = content == "volume" and self.fmt() in exporter.SEISMIC_KEYS
+        self.receipt.setVisible(not self.is_image())
+        self._ok.setText(("导出 " if self.is_image() else "转换为 ") +
+                         ("SEG-Y" if self.fmt() == "sgy" else self.fmt().upper()))
+        self.lab_fmt.setVisible(self.is_image())
+        self.combo_fmt.setVisible(self.is_image())
+        self.formats.sync(self)
+        self.sheet.sync()
+        self._sync_bar_controls()
         self.seis_box.setVisible(seis)
         self.slices_body.setVisible(content == "slices")
         self.figure_body.setVisible(self.is_image())
         self.line_style_box.setVisible(content in ("wiggle_image", "wave_image"))
         self.colorbar_box.setVisible(content == "slice_image")
+        self.levels.setVisible(content == "slice_image")
+        self.auto_frame.setVisible(content == "slice_image")
         self.time_body.setVisible(content == "wave_image")
         self.axis_label_row.setVisible(self.is_image())
-        self.xaxis_box.setVisible(content in ("slice_image", "wiggle_image")
-                                  and self._mode == "shot")
+        self._switch_axes(content)
+        self.combo_xaxis.setVisible(content in ("slice_image", "wiggle_image") and self._mode == "shot")
+        self.combo_yaxis.setVisible(content == "slice_image" and self._mode in ("shot", "recv"))
         if self.is_image():
             self._sync_axis_labels()
         self._sync_tick_units()
         self.line_style_editor.set_count(max(1, len(self._entries)))
         self.scope_row.setVisible(
-            content in ("slices", "slice_image") and len(self._entries) > 1)
+            content in ("slices", "slice_image") and not self.sheet.active() and len(self._entries) > 1)
         self.error.setText("")
+        self._refresh_path()
+        self.studio.sync()
         self._refresh_texts()
 
     def _on_axis(self) -> None:
@@ -1961,33 +2149,24 @@ class ExportDialog(QtWidgets.QDialog):
         self._refresh_texts()
 
     def _refresh_texts(self) -> None:
-        self._refresh_path()
         self._refresh_scale_label()
         self._refresh_slice_texts()
         self._sync_tick_defaults()
-        self._refit_height()
+        if not self.is_image():
+            self.receipt.update_plan(self)
+        self.scale_label.setVisible(self.is_image())
 
     def _refresh_path(self) -> None:
-        """路径栏的语义随内容变：逐剖面填**文件夹**，其余填**文件**。
-
-        标签文字**不跟着变** —— 「保存到」和「保存到文件夹」宽度不同，一改就会把
-        右边的输入框挤得左右跳。文件夹这件事写在下方设置块里。
-        """
+        """Keep the typed filename while switching between files and slice folders."""
+        folder = self.content() == "slices"
         cur = self.path()
-        all_suffix = set(self.SUFFIX.values())
-        if self.content() == "slices":
-            p = Path(cur) if cur else Path(self._dir)
-            if p.suffix.lower() in all_suffix:          # 原来是文件 → 退到它所在的目录
-                p = p.parent
-            self.path_edit.setText(str(p))
-            return
-        suffix = self.SUFFIX[self.fmt()]
-        p = Path(cur) if cur else None
-        if p is not None and p.suffix.lower() in all_suffix:
-            p = p.with_suffix(suffix)
-        else:
-            base = p if (p is not None and str(p)) else Path(self._dir)
-            p = base / (self._export_stem + suffix)
+        p = Path(cur) if cur else Path(self._dir)
+        if cur and not self._folder_mode and p.name:
+            self._export_stem = p.stem if p.suffix.lower() in self.SUFFIX.values() else p.name
+            p = p.parent
+        self._folder_mode = folder
+        if not folder:
+            p = p / (self._export_stem + self.SUFFIX[self.fmt()])
         self.path_edit.setText(str(p))
 
     def _refresh_scale_label(self) -> None:
@@ -1998,7 +2177,13 @@ class ExportDialog(QtWidgets.QDialog):
             total = exporter.slice_count(self._vol.data, axis)
             rows, cols = exporter.slice_shape(self._vol.data, axis)
             n = self.entry_count() if self._scope_all() else 1
-            if self.chk_current.isChecked():
+            if n > 1:
+                a, b = self.slice_range()
+                count = 1 if self.current_only() else abs(b - a) + 1
+                scope = "各自当前片层" if self.current_only() else f"每份 {count} 片"
+                self.scale_label.setText(
+                    f"{n} 份数据    ·    {scope}    ·    {n * count} 个 {self.fmt().upper()} 文件")
+            elif self.chk_current.isChecked():
                 self.scale_label.setText(
                     f"沿「{exporter.SLICE_LABEL_OF.get(axis, axis)}」各数据源当前第 "
                     f"{self._current_index(axis)} 片（共 {total} 片），"
@@ -2007,21 +2192,23 @@ class ExportDialog(QtWidgets.QDialog):
                 a, b = self.slice_range()
                 self.scale_label.setText(
                     exporter.describe_slices(self._vol.data, axis, self.fmt(), a, b))
-        elif content == "slice_image":
-            n = self.entry_count() if self._scope_all() else 1
-            rows, cols = exporter.slice_shape(self._vol.data, self._mode)
-            self.scale_label.setText(
-                f"约 {rows} × {cols} 采样点，共 {n} 个文件")
-        elif content == "wiggle_image":
-            rows, cols = exporter.slice_shape(self._vol.data, self._mode)
-            self.scale_label.setText(
-                f"约 {rows} × {cols} 采样点，共 1 个文件")
-        elif content == "wave_image":
-            span = self.time_range()
-            when = (f"时间 {span[0]:g} – {span[1]:g} s"
-                    if span is not None
-                    else f"全部时间 0 – {self._time_max():g} s")
-            self.scale_label.setText(f"{when}，共 1 个文件")
+        elif self.is_image():
+            slots = self.studio.slots if self.studio.render else tuple(range(self.entry_count()))
+            count = len(slots) if self._scope_all() else 1
+            if self.sheet.active():
+                rows, cols = self.sheet.shape()
+                detail = f"{rows} × {cols}  共炮点拼图"
+            elif content == "wave_image":
+                span = self.time_range() or (0, self._time_max())
+                detail = f"{self.entry_count()} 条波形    ·    {span[0]:g} – {span[1]:g} s"
+            elif content == "wiggle_image":
+                detail = f"{len(slots)} 幅剖面叠加"
+            elif self._scope_all():
+                detail = f"{count} 幅剖面分别导出"
+            else:
+                detail = f"{SLICE_LABELS[self._mode]} {self._current_index(self._mode)}"
+            output = f"{count} 个 {self.fmt().upper()} 文件"
+            self.scale_label.setText(f"{detail}    ·    {output}")
         else:
             self.scale_label.setText(exporter.describe(self._vol.data, self.fmt()))
 
@@ -2035,6 +2222,14 @@ class ExportDialog(QtWidgets.QDialog):
             exporter.check_name(self.name_prefix())
         except exporter.ExportError as exc:
             self.slice_preview.setText(f"⚠ {exc}")
+            return
+        if self._scope_all() and hasattr(self, "output_paths"):
+            try:
+                names = [p.name for p in islice(self.output_paths(), 3)]
+            except exporter.ExportError as exc:
+                self.slice_preview.setText(str(exc))
+                return
+            self.slice_preview.setText("例：" + "、".join(names[:2]) + ("…" if len(names) > 2 else ""))
             return
         if self.chk_current.isChecked():
             self.slice_preview.setText(
@@ -2052,43 +2247,33 @@ class ExportDialog(QtWidgets.QDialog):
         """对话框高度不超过可用屏幕；低于 200 时仍保留基本可读性。"""
         return max(200, min(int(pref), int(avail)))
 
-    def _refit_height(self) -> None:
-        """按当前宽度重算高度，并把上限压到可用屏幕高度内。
-
-        中间设置区在 ``QScrollArea`` 里，超出部分由滚动条消化；
-        构造期（还没显示）不调，让 Qt 先按 sizeHint 定首次尺寸。
-        """
-        if not self.isVisible() or self.layout() is None:
-            return
-        lay = self.layout()
-        lay.activate()
-        self.body_lay.activate()
-        w = self.width()
-        # 固定部分（标题 / 内容类型 / 错误 / 按钮）的估算：
-        # 外层 sizeHint 减去滚动区本身的 sizeHint，剩下的是固定行。
-        # 中间内容用 body 布局按当前可用宽度量高，再一起夹到屏幕高度内。
-        fixed = max(0, lay.sizeHint().height() - self.scroll.sizeHint().height())
-        body_w = max(300, self.scroll.viewport().width())
-        body_h = self.body_lay.heightForWidth(body_w)
-        if body_h <= 0:
-            body_h = self.body.sizeHint().height()
-        pref = fixed + body_h
-        if pref <= 0:                               # 极端情况下退回 sizeHint
-            pref = self.sizeHint().height()
-        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
-        avail = screen.availableGeometry().height() - 60 if screen else pref
-        self.resize(w, self._bounded_height(pref, avail))
-
-    def showEvent(self, ev) -> None:                # noqa: N802 （Qt 接口名）
-        """弹出时先按「重算高度」的算法定一次尺寸。
-
-        Qt 首次显示用的是 sizeHint，跟 heightForWidth 差十几个像素；不先统一，
-        用户第一次动某个选项时窗口会突然跳一下。
-        """
+    def showEvent(self, ev):
         super().showEvent(ev)
         if not self._fitted:
             self._fitted = True
-            self._refit_height()
+            bounds = self.screen().availableGeometry().adjusted(12, 30, -12, -20)
+            stacked = bounds.width() < 1200
+            if stacked:
+                self.workspace.setDirection(QtWidgets.QBoxLayout.Direction.BottomToTop)
+                self.studio.panel.setMinimumHeight(min(280, max(185, bounds.height()//3)))
+                self.studio.normal_height = 315
+                self.studio.panel.setMaximumHeight(315)
+                self.body_lay.insertWidget(self.body_lay.count()-1, self.receipt)
+                self.receipt.samples.setMinimumHeight(150)
+                self.workspace.setStretch(0, 1)
+            else:
+                self.scroll.setFixedWidth(596)
+            center = self.geometry().center()
+            self.resize(min(bounds.width(), 1320), min(bounds.height(), 800))
+            self.move(max(bounds.left(), min(bounds.right()-self.width(), center.x()-self.width()//2)),
+                      max(bounds.top(), min(bounds.bottom()-self.height(), center.y()-self.height()//2)))
+        self.studio.schedule()
+
+    def hideEvent(self, ev):
+        self.studio.timer.stop()
+        if self.studio.assistant is not None:
+            self.studio.assistant.key.clear()
+        super().hideEvent(ev)
 
     def _browse(self) -> None:
         if self.content() == "slices":                  # 逐剖面导出选的是文件夹
@@ -2109,7 +2294,6 @@ class ExportDialog(QtWidgets.QDialog):
     def _fail(self, message: str) -> None:
         """报错：显示文字并让对话框把这段高度撑开（不然红字会被挤掉）。"""
         self.error.setText(message)
-        self._refit_height()
 
     def summary(self) -> str:
         """把「这次导出到底要干什么」汇总成几行，给确认框用。"""
@@ -2119,37 +2303,23 @@ class ExportDialog(QtWidgets.QDialog):
         scope = "全部对比数据" if self._scope_all() else "当前数据"
 
         if content in self.IMAGE_MODES:
-            if content == "wave_image":
-                lines.append("画面：当前单道波形")
-            else:
-                axis = self.slice_axis()
-                idx = self._current_index(axis)
-                lines.append(f"画面：当前剖面（沿「{exporter.SLICE_LABEL_OF.get(axis, axis)}」"
-                             f"第 {idx} 片）")
+            opt = self.figure_options()
+            lines.append(self.scale_label.text())
+            if self.sheet.active():
+                for n, (k, s) in enumerate(self.sheet.cells()):
+                    lines.append(f"{chr(65+n)}    数据 {k+1}    S = {s}    {self._entries[k]['vol'].name}")
+                if self.sheet.residual():
+                    lines.append("C    B − A（原始振幅）" + ("   独立 P98" if self.sheet.enhanced() else "   共用色限"))
+            lines.append(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
             lines.append(f"保存到：{self.path()}")
             return "\n".join(lines)
 
         if content == "slices":
             axis = self.slice_axis()
-            total = exporter.slice_count(self._vol.data, axis)
-            rows, cols = exporter.slice_shape(self._vol.data, axis)
-            name_axis = exporter.SLICE_LABEL_OF.get(axis, axis)
-            lines.append(f"数据源：{scope}")
-            if self.chk_current.isChecked():
-                idx = self._current_index(axis)
-                lines.append(f"内容：逐剖面导出 —— 每份数据当前第 {idx} 片"
-                             f"（沿「{name_axis}」，每片 {rows} × {cols}）")
-                heads = [exporter.slice_name(self.name_prefix(), idx, self.SUFFIX[fmt])]
-            else:
-                a, b = self.slice_range()
-                a2, b2 = min(a, b), max(a, b)
-                lines.append(f"内容：逐剖面导出 第 {a2} ~ {b2} 片"
-                             f"（共 {b2 - a2 + 1} / {total} 片，沿「{name_axis}」，"
-                             f"每片 {rows} × {cols}）")
-                heads = [exporter.slice_name(self.name_prefix(), i, self.SUFFIX[fmt])
-                         for i in range(a2, min(a2 + 2, b2 + 1))]
+            lines.append(f"数据源：{scope} · {exporter.SLICE_LABEL_OF.get(axis, axis)}")
+            lines.append(self.scale_label.text())
             lines.append(f"文件夹：{self.path()}")
-            lines.append("文件名：" + "、".join(heads) + ("…" if len(heads) < 2 else ""))
+            lines.append(self.slice_preview.text())
             return "\n".join(lines)
 
         n_shot, n_r, n_t = (int(v) for v in self._vol.shape)
@@ -2170,15 +2340,28 @@ class ExportDialog(QtWidgets.QDialog):
         覆盖原本是单独一个弹窗，两个框连着弹更容易点错，所以并成一次。
         """
         content = self.content()
-        exists = (content != "slices") and Path(self.path()).exists()
         body = self.summary()
-        if content == "slices":
-            body += "\n\n目标文件夹里的同名文件会被覆盖。"
-        elif exists:
-            body += f"\n\n⚠ {Path(self.path()).name} 已存在，会被覆盖。"
+        try:
+            paths = list(self.output_paths()) if hasattr(self, "output_paths") else (
+                [] if content == "slices" else [Path(self.path())])
+            sources = {Path(s).resolve() for s in getattr(self, "source_paths", [self._source_path]) if s}
+            resolved = {p.resolve() for p in paths}
+            if resolved & sources or len(resolved) != len(paths):
+                self._fail("展开后的文件名与输入数据或其他输出重名，请更改文件名。")
+                return False
+            existing = [p.name for p in paths if p.exists()]
+        except (OSError, RuntimeError, exporter.ExportError) as exc:
+            self._fail(str(exc))
+            return False
+        exists = bool(existing)
+        if len(paths) > 1:
+            body += f"\n输出 {len(paths)} 个文件，首个为 {paths[0].name}，末个为 {paths[-1].name}。"
+        if exists:
+            body += f"\n\n将覆盖 {len(existing)} 个已有文件，包括 " + "、".join(existing[:3])
         box = QtWidgets.QMessageBox(self)
         box.setWindowTitle("确认导出")
         box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         box.setText(body)
         ok = box.addButton("覆盖" if exists else "导出",
                            QtWidgets.QMessageBox.ButtonRole.AcceptRole)
@@ -2211,6 +2394,12 @@ class ExportDialog(QtWidgets.QDialog):
 
     def _validate(self) -> None:
         content, path = self.content(), self.path()
+        if content == "slice_image":
+            try:
+                self.levels.manual_limits()
+            except ValueError as exc:
+                self._fail(str(exc))
+                return
         if content == "slices":
             if not path:
                 self._fail("请先指定导出文件夹。")
@@ -2270,7 +2459,7 @@ class PanelCapsule(QtWidgets.QFrame):
     * 三个图标都是**纯开关** —— 点一下只会"显示↔收起"，含义与当前状态无关；
       "只看这一块"由快捷键 1/2/3、Tab 承担；
     * 「⇄」交换可换序的两块；刷新键 = 复位布局／找回所有面板；
-    * 摆法默认值在「窗口设置 → 默认分屏设置」里配，不再占用胶囊；
+    * 摆法默认值在「窗口设置 → 默认布局」里配，不再占用胶囊；
     * 「剖面」图标下方用 1–3 个圆点表示"现在有几块、哪几块被拉出成了独立窗口"。
       不写数字——数字会被读成"这块属于数据 2"，而它其实要表达"有 2 块"。
     """
@@ -2374,7 +2563,7 @@ class PanelCapsule(QtWidgets.QFrame):
 # ============================================== 分屏摆法：规格 / 缩略图 / 选择面板
 # 摆法只用三块：剖面(slice) / 单道波形(trace) / 三维(right)，顺序固定按维度 1→2→3。
 KIND_ORDER = ("slice", "trace", "right")
-KIND_SHORT = {"slice": "剖", "trace": "道", "right": "三"}
+KIND_SHORT = {"slice": "剖面", "trace": "单道", "right": "3D"}
 
 # 一共七个**具体**摆法，按"要几块界面"分两组。三块的四个各自钉住一块：
 #   B（默认）  单道波形**永远在底部通栏**，上面两块左右并排
@@ -2388,7 +2577,7 @@ KIND_SHORT = {"slice": "剖", "trace": "道", "right": "三"}
 #   剖面+单道 → 上下（上剖面 下单道）
 LAYOUT_KEYS = ("B", "A", "BT", "AL", "SR", "TR", "ST")
 LAYOUT_GROUP = {"B": 3, "A": 3, "BT": 3, "AL": 3, "SR": 2, "TR": 2, "ST": 2}
-LAYOUT_TITLE = {"B": "主 + 侧 + 底", "A": "左叠右",
+LAYOUT_TITLE = {"B": "单道在下", "A": "三维在右",
                 "BT": "单道在上", "AL": "三维在左",
                 "SR": "剖面 ｜ 三维", "TR": "三维 ／ 单道", "ST": "剖面 ／ 单道"}
 # 两块摆法：pair（排过序）→ (摆法键, 方向, 默认先后)
@@ -2440,93 +2629,33 @@ def layout_rects(key: str, order) -> list:
     return [(f1, (0.0, 0.0, 1.0, 0.72)), (f2, (0.0, 0.72, 1.0, 0.28))]   # 两块上下
 
 
-class LayoutThumb(QtWidgets.QWidget):
-    """一张摆法缩略图：按 :func:`layout_rects` 画小方块，可换序的第一块用强调色。
+class LayoutThumb(QtWidgets.QAbstractButton):
+    """One keyboard-accessible layout option in the default layout settings."""
 
-    左上角另有一枚**星标**（可点）：亮起 = 这一张是该组合"当前生效的默认布局"。
-    星标热区与"点缩略图切摆法"分得很开 —— 点星标只设默认，不切摆法（见
-    :meth:`mouseReleaseEvent`），免得一次误点把画面切走。
-    """
-
-    clicked = QtCore.Signal()
-    defaultToggled = QtCore.Signal(str)     # 带 key：点星标（= 把这张设为默认）
-
-    # 星标的位置与热区（左上角，避开右上角那枚"当前"药丸）
-    STAR_RECT = QtCore.QRectF(6.0, 4.0, 15.0, 15.0)
-
-    def __init__(self, key: str, parent=None, *, default_only: bool = False,
-                 size: tuple[int, int] = (116, 74),
-                 show_active_pill: bool = True):
+    def __init__(self, key, label, parent=None):
         super().__init__(parent)
         self.key = key
         self.order = ("slice", "right")
-        self.active = False
-        self.default = False                # 是不是"当前生效的默认"
-        self.default_only = bool(default_only)
-        self.show_active_pill = bool(show_active_pill)
-        self._hover = False
-        self.setFixedSize(*size)
+        self.default = False
+        self.setAccessibleName(label)
+        self.setToolTip(label)
+        self.setFixedSize(112, 74)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self._sync_tooltip()
 
-    def _sync_tooltip(self) -> None:
-        if self.default_only:
-            self.setToolTip(f"{LAYOUT_TITLE.get(self.key, self.key)}　点 ★ 设为默认")
-            return
-        self.setToolTip(
-            f"{LAYOUT_TITLE.get(self.key, self.key)}　点缩略图切换；点 ★ 设为默认")
-
-    def set_spec(self, order, active: bool, is_default: bool = False) -> None:
-        self.order, self.active = tuple(order), bool(active)
-        self.default = bool(is_default)
+    def set_spec(self, order, active: bool) -> None:
+        self.order, self.default = tuple(order), active
         self.update()
 
-    def _star_hit(self) -> QtCore.QRectF:
-        """星标的点击热区：比画出来的星稍大一圈，好点中。"""
-        return self.STAR_RECT.adjusted(-3.0, -3.0, 3.0, 3.0)
-
-    def enterEvent(self, ev) -> None:                    # noqa: N802 （Qt 接口名）
-        self._hover = True
-        self.update()
-
-    def leaveEvent(self, ev) -> None:                    # noqa: N802 （Qt 接口名）
-        self._hover = False
-        self.update()
-
-    def mouseReleaseEvent(self, ev) -> None:              # noqa: N802 （Qt 接口名）
-        if ev.button() != QtCore.Qt.MouseButton.LeftButton:
-            return
-        pos = ev.position()
-        if self._star_hit().contains(pos):               # 星标：只设默认，不切摆法
-            self.defaultToggled.emit(self.key)
-            return
-        if self.rect().contains(pos.toPoint()) and not self.default_only:
-            self.clicked.emit()
-
-    def paintEvent(self, ev) -> None:                    # noqa: N802 （Qt 接口名）
-        """底 + 边框 + 三块示意；**选中与悬停必须长得明显不同**。
-
-        以前两者都只是"一圈强调色边框"（只差线宽），鼠标划过时看着就像选中状态
-        在乱跳。现在：选中的是**加粗强调边框 + 右上角一枚"当前"角标**，
-        悬停只把底色提亮一格、边框仍是普通分隔线 —— 一眼能分清。
-        """
+    def paintEvent(self, ev) -> None:
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor(style.CARD if self._hover else style.PANEL))
+        p.setBrush(QtGui.QColor(style.CARD if self.underMouse() else style.PANEL))
         p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
-        p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT if self.active else style.LINE),
-                            2.0 if self.active else 1.0))
+        border = style.ACCENT if self.default else (style.LINE_HI if self.hasFocus() else style.LINE)
+        p.setPen(QtGui.QPen(QtGui.QColor(border), 2.0 if self.default else 1.0))
         p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0), 5, 5)
-        if self.active and self.show_active_pill:
-            p.setPen(QtCore.Qt.PenStyle.NoPen)
-            p.setBrush(QtGui.QColor(style.ACCENT))
-            pill = QtCore.QRectF(self.width() - 34.0, 2.0, 32.0, 13.0)
-            p.drawRoundedRect(pill, 6.5, 6.5)
-            p.setPen(QtGui.QColor(style.ON_ACCENT))
-            p.setFont(style.mono_font(8))
-            p.drawText(pill, QtCore.Qt.AlignmentFlag.AlignCenter, "当前")
         pad = 6.0
         iw, ih = self.width() - 2 * pad, self.height() - 2 * pad
         p.setFont(style.mono_font(8))
@@ -2534,144 +2663,15 @@ class LayoutThumb(QtWidgets.QWidget):
         for kind, (x, y, w, h) in layout_rects(self.key, self.order):
             r = QtCore.QRectF(pad + x * iw + 1, pad + y * ih + 1,
                               max(3.0, w * iw - 2), max(3.0, h * ih - 2))
-            is_main = kind == head          # 可换序的第一块 = 这一摆法的"主块"
+            is_main = self.default and kind == head
             p.setBrush(QtGui.QColor(style.ACCENT_DIM if is_main else style.CARD))
             p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT if is_main else style.LINE), 1.0))
             p.drawRoundedRect(r, 2.5, 2.5)
             p.setPen(QtGui.QColor(style.ON_ACCENT if is_main else style.TEXT_DIM))
             if r.width() > 14 and r.height() > 12:
                 p.drawText(r, QtCore.Qt.AlignmentFlag.AlignCenter, KIND_SHORT[kind])
-        # 星标：亮起 = 当前生效的默认；未亮也画一枚淡色的，提示"这里可以点"。
-        # 先垫一层底色，免得压在方块上时看不清。
-        p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor(style.PANEL))
-        p.drawEllipse(self.STAR_RECT.adjusted(-1.0, -1.0, 1.0, 1.0))
-        star = _star_path(self.STAR_RECT)
-        if self.default:
-            p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT), 1.0))
-            p.setBrush(QtGui.QColor(style.ACCENT))
-        else:
-            p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_MUTE if self._hover
-                                            else style.LINE), 1.0))
-            p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        p.drawPath(star)
         p.end()
 
-
-def _star_path(rect: QtCore.QRectF) -> QtGui.QPainterPath:
-    """五角星路径（内接于 ``rect``）—— 给缩略图的"设为默认"星标用。"""
-    path = QtGui.QPainterPath()
-    cx, cy = rect.center().x(), rect.center().y()
-    r = min(rect.width(), rect.height()) / 2.0
-    inner = r * 0.42
-    for i in range(10):
-        ang = -math.pi / 2.0 + i * math.pi / 5.0
-        rr = r if i % 2 == 0 else inner
-        x, y = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
-        if i == 0:
-            path.moveTo(x, y)
-        else:
-            path.lineTo(x, y)
-    path.closeSubpath()
-    return path
-
-
-class LayoutPicker(QtWidgets.QFrame):
-    """胶囊「分屏」键弹出的**摆法选择面板**：七个具体摆法，按"要几块界面"分两组。
-
-    刻意不用文字菜单：光看名字（"左叠右""主+侧+底"）根本对不上画面。缩略图里
-    谁的块最大、谁在左、谁在底一眼就对上，而且每张画的都是**确定的那张图**
-    （B 里单道一定在底栏、A 里三维一定在右列）。
-
-    两组**都能点**：点三块组而手上不足三块 → 自动补齐到三块；点两块组的某张 →
-    直接换成它画的那两块。所以不存在"点了没反应"的死胡同。
-
-    每张左上角还有一枚 ★（见 :class:`LayoutThumb`）：亮起的那张 = 该组合**当前生效的
-    默认布局**（含内置），点它是"把这一张设为默认"，不切当前画面。
-    """
-
-    presetChosen = QtCore.Signal(str)
-    resetRequested = QtCore.Signal()       # 「复位布局 / 找回所有面板」
-    defaultRequested = QtCore.Signal(str)  # 点某张的 ★：把它设为默认
-    restoreDefaultsRequested = QtCore.Signal()   # 「恢复内置默认布局」
-    closed = QtCore.Signal()               # 面板收起时发一次（主窗口用它做"开关"判定）
-
-    GROUP_TITLES = {3: "三块界面", 2: "两块界面"}
-
-    def __init__(self, keys, labels, parent=None):
-        super().__init__(parent, QtCore.Qt.WindowType.Popup)
-        self.setObjectName("LayoutPicker")
-        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(8)
-
-        head = QtWidgets.QLabel("分屏摆法")
-        head.setObjectName("SectionTitle")
-        root.addWidget(head)
-
-        self._thumbs: dict[str, LayoutThumb] = {}
-        for family in (3, 2):
-            group = [k for k in keys if LAYOUT_GROUP[k] == family]
-            if not group:
-                continue
-            cap = QtWidgets.QLabel(self.GROUP_TITLES[family])
-            cap.setObjectName("Hint")
-            root.addWidget(cap)
-            row = QtWidgets.QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(8)
-            for key in group:
-                col = QtWidgets.QVBoxLayout()
-                col.setContentsMargins(0, 0, 0, 0)
-                col.setSpacing(3)
-                thumb = LayoutThumb(key)
-                thumb.clicked.connect(lambda k=key: self.presetChosen.emit(k))
-                thumb.defaultToggled.connect(self.defaultRequested.emit)
-                col.addWidget(thumb)
-                self._thumbs[key] = thumb
-                name = QtWidgets.QLabel(labels[key])
-                name.setObjectName("Hint")
-                name.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                col.addWidget(name)
-                row.addLayout(col)
-            row.addStretch(1)
-            root.addLayout(row)
-
-        self.hint = QtWidgets.QLabel("")
-        self.hint.setObjectName("Hint")
-        self.hint.setWordWrap(True)
-        root.addWidget(self.hint)
-
-        # 星标的图例 + 一键清掉自定义的默认（回到内置的 B / 各组合规范先后）
-        self.btn_defaults = QtWidgets.QPushButton("恢复内置默认布局")
-        self.btn_defaults.setObjectName("Ghost")
-        self.btn_defaults.clicked.connect(self.restoreDefaultsRequested.emit)
-        root.addWidget(self.btn_defaults)
-
-        # 兜底出口：面板被拉到独立窗口后万一找不回来（窗口跑到屏幕外、被系统关掉、
-        # 状态错乱），这一条一键把所有面板收回主窗口并恢复默认摆法。
-        self.btn_reset = QtWidgets.QPushButton("复位布局／找回所有面板")
-        self.btn_reset.setObjectName("Ghost")
-        self.btn_reset.clicked.connect(self.resetRequested.emit)
-        root.addWidget(self.btn_reset)
-
-    def order_of(self, key: str):
-        """某张缩略图**当前显示**的先后（= 点它会得到的先后）；没有这张图时返回 None。"""
-        thumb = self._thumbs.get(key)
-        return tuple(thumb.order) if thumb is not None else None
-
-    def refresh(self, current: str, orders: dict, tip: str, stars=None) -> None:
-        """把当前状态刷到缩略图上（当前摆法亮框；★ = 生效的默认；每张按各自的先后画）。"""
-        stars = stars or set()
-        for key, thumb in self._thumbs.items():
-            thumb.set_spec(orders.get(key) or ("slice", "right"),
-                           key == current, key in stars)
-        self.hint.setText(tip)
-
-    def hideEvent(self, ev) -> None:                     # noqa: N802 （Qt 接口名）
-        super().hideEvent(ev)
-        self.closed.emit()
 
 
 # ==================================================================== 部件容器
@@ -2712,7 +2712,6 @@ class FoldCard(QtWidgets.QFrame):
                  icon_name: str | None = None, summary: str = "") -> None:
         super().__init__(parent)
         self.setObjectName("Panel")
-        self.setProperty("flash", False)     # 供"跳转高亮"用的动态属性
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(12, 8, 12, 10)
         outer.setSpacing(6)
@@ -2774,7 +2773,12 @@ class FoldCard(QtWidgets.QFrame):
         # 它会把这一项的有效需求一并压到 0（最大值优先于最小需求），不冲突。
         self._body.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred,
                                  QtWidgets.QSizePolicy.Policy.Preferred)
-        self.body = QtWidgets.QVBoxLayout(self._body)
+        # 折叠动画只裁剪外壳，避免逐帧把内部输入框压扁后再撑开。
+        clip = QtWidgets.QVBoxLayout(self._body)
+        clip.setContentsMargins(0, 0, 0, 0)
+        self._fields = QtWidgets.QWidget()
+        clip.addWidget(self._fields, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        self.body = QtWidgets.QVBoxLayout(self._fields)
         self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(8)
         outer.addWidget(self._body)
@@ -2807,26 +2811,6 @@ class FoldCard(QtWidgets.QFrame):
         """收起后显示在标题行右侧的一行摘要（展开时自动隐藏）。"""
         self.summary.setText(text)
 
-    def flash(self, ms: int = 650) -> None:
-        """整张卡片短暂闪一下强调色边框（轨道图标跳过来时用来"指一下路"）。
-
-        QSS 里没有直接可动画的强调边框，这里走**动态属性 + 重算样式**：
-        设了属性之后必须 ``unpolish/polish`` 一次，Qt 才会按新属性重新匹配规则。
-        """
-        self.setProperty("flash", True)
-        self._repolish()
-        QtCore.QTimer.singleShot(ms, self._clear_flash)
-
-    def _clear_flash(self) -> None:
-        self.setProperty("flash", False)
-        self._repolish()
-
-    def _repolish(self) -> None:
-        st = self.style()
-        if st is not None:
-            st.unpolish(self)
-            st.polish(self)
-        self.update()
 
     def summary_text(self) -> str:
         """摘要的完整文本（不是被省略后的显示文本）。"""
@@ -2904,8 +2888,9 @@ class FoldCard(QtWidgets.QFrame):
         # 收起时反过来，让摘要吃掉多余空间（于是它能按需省略）。
         self._header_lay.setStretch(3, 1 if on else 0)
         self._header_lay.setStretch(4, 0 if on else 1)
-        target = float(self._body.sizeHint().height()) if on else 0.0
-        start = 0.0 if on else float(max(1, self._body.height()))
+        self._fields.setMinimumHeight(self._fields.sizeHint().height())
+        target = float(self._fields.sizeHint().height()) if on else 0.0
+        start = float(self._body.height()) if self._body.isVisible() else 0.0
         self._body.setMaximumHeight(int(start))
         self.toggled.emit(on)
         return start, target
@@ -2916,6 +2901,7 @@ class FoldCard(QtWidgets.QFrame):
 
     def end_anim(self) -> None:
         """动画收尾：展开时放开上限（内容要能跟着布局长），收起时钉在 0。"""
+        self._fields.setMinimumHeight(0)
         self._body.setMaximumHeight(16777215 if self._expanded else 0)
 
     @property
@@ -2953,24 +2939,6 @@ class DragLayer(QtWidgets.QWidget):
         dpr = float(pixmap.devicePixelRatio() or 1.0)
         self.resize(max(1, int(pixmap.width() / dpr)),
                     max(1, int(pixmap.height() / dpr)))
-
-
-class GhostSlot(QtWidgets.QFrame):
-    """原位置留下的虚线占位：说明"面板是从这里被拿走的"，松手放回原位即取消。"""
-
-    def __init__(self, parent: QtWidgets.QWidget, geometry: QtCore.QRect):
-        super().__init__(parent)
-        self.setObjectName("GhostSlot")
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lab = QtWidgets.QLabel("松手放回这里即取消")
-        lab.setObjectName("Hint")
-        lab.setWordWrap(True)
-        lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(lab)
-        self.setGeometry(geometry)
-        self.show()
-        self.raise_()
 
 
 class _NCCALCSIZE_PARAMS(ctypes.Structure):
@@ -3471,9 +3439,9 @@ class PreferencesDialog(QtWidgets.QDialog):
         btn_appearance.setFixedWidth(94)
         btn_appearance.clicked.connect(self.appearanceRequested.emit)
         more.addWidget(btn_appearance)
-        btn_split = QtWidgets.QPushButton("默认分屏设置…")
+        btn_split = QtWidgets.QPushButton("默认布局…")
         btn_split.setObjectName("Ghost")
-        btn_split.setFixedWidth(132)
+        btn_split.setFixedWidth(110)
         btn_split.clicked.connect(self.splitDefaultsRequested.emit)
         more.addWidget(btn_split)
         more.addStretch(1)
@@ -3582,11 +3550,11 @@ class AppearanceDialog(QtWidgets.QDialog):
 class SplitDefaultsDialog(QtWidgets.QDialog):
     """四种面板组合的默认摆法；整块缩略图可点选。"""
 
-    def __init__(self, groups, parent=None):
+    def __init__(self, groups, parent=None, *, show_3d=False):
         super().__init__(parent)
-        self.setWindowTitle("默认分屏设置")
+        self.setWindowTitle("默认布局")
         self.setModal(True)
-        self.setMinimumWidth(680)
+        self.setMinimumWidth(650)
         self._groups = list(groups or [])
         self._selected = {
             g["id"]: (g["selected"]["key"], tuple(g["selected"]["order"]))
@@ -3599,41 +3567,38 @@ class SplitDefaultsDialog(QtWidgets.QDialog):
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
 
-        head = QtWidgets.QLabel("默认分屏设置")
+        head = QtWidgets.QLabel("选择各组面板的默认位置")
         head.setObjectName("Title")
         root.addWidget(head)
-
-        for group in self._groups:
-            box = QtWidgets.QGroupBox(group["title"])
-            lay = QtWidgets.QVBoxLayout(box)
-            lay.setContentsMargins(12, 6, 12, 10)
-            lay.setSpacing(6)
-            row = QtWidgets.QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(8)
-            for opt in group["options"]:
+        hint = QtWidgets.QLabel("保存后保留当前画面。重新导入或复位布局时生效，面板仍可随时拖动。")
+        hint.setObjectName("Hint")
+        root.addWidget(hint)
+        self.show_3d = QtWidgets.QCheckBox("打开三维数据文件时显示三维视图")
+        self.show_3d.setChecked(show_3d)
+        self.show_3d.toggled.connect(self._mark_changed)
+        root.addWidget(self.show_3d)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(12)
+        root.addLayout(grid)
+        for n, group in enumerate(self._groups):
+            title = QtWidgets.QLabel(group["title"])
+            title.setObjectName("SourceName")
+            grid.addWidget(title, n, 0)
+            for m, opt in enumerate(group["options"], 1):
                 col = QtWidgets.QVBoxLayout()
-                col.setContentsMargins(0, 0, 0, 0)
-                col.setSpacing(3)
-                thumb = LayoutThumb(opt["key"], default_only=False,
-                                    size=(104, 66), show_active_pill=False)
+                col.setSpacing(4)
+                thumb = LayoutThumb(opt["key"], opt["label"])
                 thumb.clicked.connect(
-                    lambda gid=group["id"], k=opt["key"], o=opt["order"]:
-                    self._choose(gid, k, o))
-                thumb.defaultToggled.connect(
-                    lambda _k, gid=group["id"], k=opt["key"], o=opt["order"]:
+                    lambda checked=False, gid=group["id"], k=opt["key"], o=opt["order"]:
                     self._choose(gid, k, o))
                 col.addWidget(thumb)
-                self._thumbs.append(
-                    (group["id"], opt["key"], tuple(opt["order"]), thumb))
+                self._thumbs.append((group["id"], opt["key"], tuple(opt["order"]), thumb))
                 lab = QtWidgets.QLabel(opt["label"])
                 lab.setObjectName("Hint")
                 lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 col.addWidget(lab)
-                row.addLayout(col)
-            row.addStretch(1)
-            lay.addLayout(row)
-            root.addWidget(box)
+                grid.addLayout(col, n, m)
+        grid.setColumnStretch(0, 1)
         self._refresh()
 
         brow = QtWidgets.QHBoxLayout()
@@ -3647,7 +3612,7 @@ class SplitDefaultsDialog(QtWidgets.QDialog):
         cancel = QtWidgets.QPushButton("取消")
         cancel.setObjectName("Ghost")
         cancel.clicked.connect(self.reject)
-        ok = QtWidgets.QPushButton("确定")
+        ok = QtWidgets.QPushButton("保存默认布局")
         ok.setObjectName("Primary")
         ok.clicked.connect(self.accept)
         brow.addWidget(cancel)
@@ -3664,9 +3629,13 @@ class SplitDefaultsDialog(QtWidgets.QDialog):
             chosen = self._selected.get(gid)
             on = (chosen is not None and chosen[0] == key
                   and tuple(chosen[1]) == tuple(order))
-            thumb.set_spec(order, active=on, is_default=on)
+            thumb.set_spec(order, active=on)
+
+    def _mark_changed(self) -> None:
+        self._restored = False
 
     def _restore_builtin(self) -> None:
+        self.show_3d.setChecked(False)
         for group in self._groups:
             builtin = group.get("builtin")
             if builtin:

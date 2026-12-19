@@ -21,12 +21,12 @@ def _volume(ns=5, nr=9, nt=37, scale=1.0, seed=7) -> SeisVolume:
 
 
 class FacePipelineTest(unittest.TestCase):
-    def test_fixed_order_matches_legacy_pipeline(self):
+    def test_agc_uses_original_time_samples(self):
         vol = _volume()
-        legacy = agc(decimate(vol.take_slice("shot", 1),
-                              max_cols=6, max_rows=6), 7, axis=0)
+        expected = decimate(agc(vol.take_slice("shot", 1), 7, axis=0),
+                            max_cols=6, max_rows=6)
         got = display_face(vol, "shot", 1, max_side=6, agc_window=7)
-        np.testing.assert_array_equal(got, legacy)
+        np.testing.assert_array_equal(got, expected)
 
     def test_time_slice_ignores_agc(self):
         vol = _volume()

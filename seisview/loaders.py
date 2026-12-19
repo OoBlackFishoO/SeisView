@@ -217,31 +217,46 @@ _MAT_CACHE_MAX_BYTES = 1_500_000_000
 
 
 def _list_mat(p: Path) -> list[VariableInfo]:
-    with open(p, "rb") as fp:
-        head = fp.read(128)
-    if not head.startswith(_MAT_MAGIC):
-        raise LoadError(f"{p.name} 不是 MAT v4/v5 文件（可能是 v7.3 / HDF5，本工具暂不支持）")
-
-    data = _load_mat_cached(str(p))  # 整文件载入（MAT 无法按成员惰性读）
-    out: list[VariableInfo] = []
-    for key, val in data.items():
-        if not isinstance(val, np.ndarray):
+    from scipy.io import whosmat
+    with p.open("rb") as fp:
+        if fp.read(128).startswith((b"MATLAB 7.3", b"\x89HDF")):
+            raise LoadError("MAT v7.3 / HDF5 暂不支持，请另存为 v7 或 .npz。")
+    try:
+        variables = whosmat(str(p))
+    except Exception as exc:
+        raise LoadError(f"{p.name} 不是可解析的 MAT v4/v5 文件。") from exc
+    out = []
+    for key, shape, kind in variables:
+        if kind not in ("single", "double", "int8", "int16", "int32", "int64",
+                        "uint8", "uint16", "uint32", "uint64"):
             continue
-        if not np.issubdtype(val.dtype, np.number):
-            continue
-        out.append(
-            VariableInfo(key=key, shape=tuple(int(v) for v in val.shape),
-                         dtype=str(val.dtype), nbytes=int(val.nbytes),
-                         note="整载" if len(data) > 1 else "")
-        )
+        shape = tuple(int(n) for n in shape if n != 1)
+        dtype = np.dtype(kind)
+        out.append(VariableInfo(key, shape, str(dtype), int(np.prod(shape)) * dtype.itemsize,
+                                note="整载" if len(variables) > 1 else ""))
     if not out:
         raise LoadError(f"{p.name} 中没有数值型矩阵变量")
     return out
 
 
+def _version_key(path) -> str:
+    p = Path(path)
+    st = p.stat()
+    return f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+
+
+def source_version(path) -> str:
+    """Version for session and bookmark checks, independent of saved axis mappings."""
+    try:
+        return _version_key(path)
+    except OSError:
+        return ""
+
+
 def _load_mat_cached(path: str) -> dict:
     """载入 .mat 并缓存在有上限的 LRU 里（避免整文件被无限期持有）。"""
-    hit = _lru_get(_mat_cache, path)
+    cache_key = _version_key(path)
+    hit = _lru_get(_mat_cache, cache_key)
     if hit is not None:
         return hit
     from scipy.io import loadmat
@@ -255,10 +270,10 @@ def _load_mat_cached(path: str) -> dict:
         raise LoadError(
             f"{Path(path).name} 不是可解析的 MAT 文件或已损坏"
             f"（{type(exc).__name__}）") from exc
-    data = {k: v for k, v in raw.items() if not k.startswith("__")}
+    data = {k: np.asarray(v) for k, v in raw.items() if not k.startswith("__")}
     size = sum(int(v.nbytes) for v in data.values()
                if isinstance(v, np.ndarray))
-    _lru_put(_mat_cache, _mat_cache_sizes, path, data, size,
+    _lru_put(_mat_cache, _mat_cache_sizes, cache_key, data, size,
              _MAT_CACHE_MAX_FILES, _MAT_CACHE_MAX_BYTES)
     return data
 
@@ -415,7 +430,8 @@ def clear_caches() -> None:
 
 def _scan_seismic(p: Path) -> dict:
     """扫一遍道头，建立"炮 → 道"的索引。结果按路径缓存，载入时不再重扫。"""
-    hit = _lru_get(_seismic_cache, str(p))
+    cache_key = _version_key(p)
+    hit = _lru_get(_seismic_cache, cache_key)
     if hit is not None:
         return hit
 
@@ -461,6 +477,13 @@ def _scan_seismic(p: Path) -> dict:
             gx = _scaled_coord([h[TF.GroupX] for h in hdrs], probe_sc)
             if dt_us <= 0:
                 dt_us = int(hdrs[0][TF.TRACE_SAMPLE_INTERVAL]) if hdrs else 0
+        # The initial probe may not leave the first shot.
+        if n_traces > n_probe and sx.size and np.all(sx == sx[0]):
+            _, first = np.unique(field, return_index=True)
+            if len(first) > 1:
+                hdrs = [f.header[int(i)] for i in first[:_HEADER_SAMPLE]]
+                sx = _scaled_coord([h[TF.SourceX] for h in hdrs],
+                                   [h[TF.SourceGroupScalar] for h in hdrs])
         t_headers = time.perf_counter()
         dt = (dt_us / 1_000_000.0) if dt_us > 0 else 0.001
 
@@ -472,13 +495,14 @@ def _scan_seismic(p: Path) -> dict:
     stops = np.searchsorted(sorted_inv, np.arange(shots.size), side="right")
     counts = stops - starts
 
-    # 定位方式：若各炮的 TraceNumber 最小值一致（通常都是 1），说明是"炮内道号"，
-    # 就按道号定位 —— 缺道时该位置留空，后面的道不会被顶上来（否则整炮错位）。
-    # 若各炮起始号不同（可能是全文件连续编号），退回"按顺序紧密排列"。
-    bases = np.array([int(tracl[order[starts[k]:stops[k]]].min())
-                      for k in range(int(shots.size))], dtype=np.int64)
-    by_tracl = bases.size > 0 and bool(np.all(bases == bases[0]))
-    base = int(bases[0]) if by_tracl else 0
+    # Recover a missing leading trace only with a common numbering grid.
+    ordered = tracl[order].astype(np.int64)
+    duplicates = int(np.count_nonzero((np.diff(ordered) == 0) & (np.diff(sorted_inv) == 0)))
+    base = int(ordered.min())
+    span = int(ordered.max()) - base + 1
+    width = int(counts.max())
+    shared_grid = np.all(ordered[starts] == base) or span == width
+    by_tracl = bool(not duplicates and shared_grid and span <= max(2 * width, width + 16))
 
     # 每炮：文件里的道索引 + 目标行号；两边都连续就走整块读，否则逐道读
     blocks: list[tuple[str, object]] = []
@@ -495,9 +519,8 @@ def _scan_seismic(p: Path) -> dict:
         if r.size and (r[-1] - r[0] + 1) != r.size:
             holes += 1
         n_r = max(n_r, int(r[-1]) + 1 if r.size else 0)
-        both_contig = (idx.size > 0
-                       and (idx[-1] - idx[0] + 1) == idx.size
-                       and (r[-1] - r[0] + 1) == r.size)
+        both_contig = (idx.size > 0 and np.all(np.diff(idx) == 1)
+                       and np.all(np.diff(r) == 1))
         if both_contig:
             blocks.append(("range", (int(idx[0]), int(idx[-1]) + 1, int(r[0]))))
         else:
@@ -550,6 +573,7 @@ def _scan_seismic(p: Path) -> dict:
         "n_traces": n_traces, "ns": ns, "dt": dt, "dt_us": dt_us, "fmt_code": fmt_code,
         "n_shot": int(shots.size), "n_r": n_r, "blocks": blocks, "regular": regular,
         "counts": counts, "short": short, "holes": holes, "by_tracl": by_tracl,
+        "missing": int(shots.size) * n_r - n_traces, "duplicates": duplicates,
         "dx": dx, "ds": ds, "dx_ok": dx_ok, "ds_ok": ds_ok, "nbytes": nbytes,
         "trace_bytes": trace_bytes, "first_sample": head_bytes + _TRACE_HEADER_BYTES,
         "store_dtype": store_dtype, "probed": int(n_probe), "timing": timing,
@@ -559,7 +583,7 @@ def _scan_seismic(p: Path) -> dict:
                      if probe_off.size else (0.0, 0.0),
     }
     info["summary"] = _seismic_summary(p, info)
-    _lru_put(_seismic_cache, _seismic_cache_sizes, str(p), info,
+    _lru_put(_seismic_cache, _seismic_cache_sizes, cache_key, info,
              _seismic_info_bytes(info), _SEISMIC_CACHE_MAX_FILES,
              _SEISMIC_CACHE_MAX_BYTES)
     return info
@@ -573,6 +597,14 @@ def _seismic_summary(p: Path, info: dict) -> str:
     ]
     if info["dx_ok"] and info["ds_ok"]:
         lines.append(f"道距 {info['dx']:.6g} m　炮距 {info['ds']:.6g} m")
+    else:
+        lines.append("道距或炮距未确认，未知间距暂按 1 显示。")
+    if info["dt_us"] <= 0:
+        lines.append("时间间隔未知，暂按 1 ms 显示。")
+    if not info["by_tracl"]:
+        lines.append(f"道号映射不确定（重复 {info['duplicates']}），按炮内顺序排列，请复核。")
+    if info["missing"]:
+        lines.append(f"缺道或空位 {info['missing']}，以 NaN 标记，不计入统计。")
     return "\n".join(lines)
 
 
@@ -640,8 +672,7 @@ def _load_seismic(p: Path, progress=None, cancel=None) -> np.ndarray:
         raise LoadError(
             f"从道头算出的立方体约 {info['nbytes'] / 1024 ** 3:.1f} GB，超出内存上限，"
             "请先在外部抽稀或只取一部分炮")
-    cube = np.zeros((info["n_shot"], info["n_r"], info["ns"]),
-                    dtype=np.dtype(info["store_dtype"] or "f4"))
+    cube = np.full((info["n_shot"], info["n_r"], info["ns"]), np.nan, dtype=np.float32)
     n_blocks = max(1, len(info["blocks"]))
     report(0.15, f"正在整块读入（{info['n_shot']} 炮）…")
     with _open_seismic(p) as f:
@@ -674,7 +705,9 @@ def load_meta(path: str | os.PathLike, key: str) -> dict:
         return {}
     info = _scan_seismic(p)
     return {"dt": info["dt"], "dx": info["dx"], "ds": info["ds"],
-            "meta": {"summary": info["summary"], "source": "SEG-Y" if p.suffix.lower() != ".su" else "SU"}}
+            "meta": {"summary": info["summary"], "source": "SEG-Y" if p.suffix.lower() != ".su" else "SU",
+                     "missing": info["missing"], "geometry_known": bool(
+                         info["dx_ok"] and info["ds_ok"] and info["dt_us"] > 0 and info["by_tracl"])}}
 
 
 # ====================================================================== 载入数组

@@ -71,7 +71,7 @@ class GoldenExportTest(unittest.TestCase):
         win = make_window()
         try:
             install(win, synthetic_volume(), "base")
-            win.chk_pure.setChecked(False)
+            win.wave_mode.set_value("off")
             win.clim_combo.setCurrentIndex(win.clim_combo.findData("manual"))
             win.spin_manual.setValue(2.5)
             win.contrast.set_value(200)
@@ -91,7 +91,7 @@ class GoldenExportTest(unittest.TestCase):
             orig_build = mw.view2d.build_slice_figure
             orig_export = mw.view2d.export_figure
             mw.view2d.build_slice_figure = fake_build
-            mw.view2d.export_figure = lambda *a, **kw: None
+            mw.view2d.export_figure = lambda plot, path, *a, **kw: Path(path).write_bytes(b"test figure")
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     class _Dlg:

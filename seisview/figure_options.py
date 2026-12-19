@@ -11,7 +11,7 @@ from dataclasses import dataclass
 LINE_COLORS = [
     ("黑", "#111827"), ("红", "#D62828"), ("蓝", "#1D4ED8"),
     ("绿", "#15803D"), ("橙", "#C2410C"), ("紫", "#7E22CE"),
-    ("青", "#0E7490"), ("灰", "#6B7280"), ("白", "#FFFFFF"),
+    ("青", "#0E7490"), ("灰", "#6B7280"), ("白", "#FFFFFF"), ("纯黑", "#000000"),
 ]
 LINE_STYLES = [("实线", "solid"), ("虚线", "dash"),
                ("点线", "dot"), ("点划线", "dashdot")]
@@ -67,7 +67,7 @@ class ExportFigureOptions:
     font_family: str = "Arial"
     font_pt: float = 14.0
     line_width_pt: float = 1.0
-    colorbar: bool = True
+    colorbar: bool = False
     colorbar_pos: str = "right"       # right / bottom
     colorbar_label: bool = False      # 论文插图通常只留刻度数字，不加“振幅”
     legend: bool = True               # wiggle / 波形图：多份数据叠加时显示图例
@@ -87,6 +87,27 @@ class ExportFigureOptions:
     title: str = ""
     language: str = "zh"              # 图注语言：zh 中文 / en 英文
 
+    sample_axis: bool = False
+    centered_axis: bool = False
+    cmap: str | None = None            # None 表示沿用主视图色带
+
+    def section_axes(self, vol, mode, shot):
+        """Return the labeling and matching half-cell boundaries for this section."""
+        x0, x1, y0, y1 = vol.extent_of(mode)
+        x, y, bar = figure_labels(mode, self.language, self.offset_axis)
+        if mode == "shot":
+            shift = 0.
+            if self.centered_axis:
+                shift = (x0+x1)/2
+                x = "横向距离 (m)" if self.language == "zh" else "Lateral distance (m)"
+            elif self.offset_axis:
+                shift = vol.ds * shot
+            x0, x1 = x0-shift, x1-shift
+        if self.sample_axis and mode in ("shot", "recv"):
+            y0, y1 = -.5, vol.nt-.5
+            y = "时间采样点序号" if self.language == "zh" else "Time sample number"
+        return (x0, x1, y0, y1), x, y, bar
+
     def pixel_size(self) -> tuple[int, int]:
         """按物理尺寸与 DPI 换算成最终像素尺寸。"""
         return (max(1, round(self.width_mm / 25.4 * self.dpi)),
@@ -97,3 +118,14 @@ class ExportFigureOptions:
 
     def line_width_px(self) -> float:
         return max(0.3, self.line_width_pt * self.dpi / 72)
+
+
+# Output styles never change the active slice, data range, captions or destination.
+FIGURE_PRESETS = {
+    "paper": ("论文双栏", ExportFigureOptions()),
+    "column": ("论文单栏", ExportFigureOptions(
+        width_mm=90, height_mm=70, dpi=600, font_pt=8, line_width_pt=0.6)),
+    "slides": ("宽屏 16∶9", ExportFigureOptions(
+        width_mm=254, height_mm=142.9, dpi=192, font_pt=18, line_width_pt=1.5,
+        colorbar_label=True)),
+}

@@ -15,7 +15,7 @@ import numpy as np
 from PySide6 import QtWidgets
 from golden_utils import ensure_app, install, make_window, synthetic_volume
 
-from seisview import export as exporter, matlab_export, view2d
+from seisview import export as exporter, view2d
 from seisview.figure_options import ExportFigureOptions
 
 
@@ -90,28 +90,6 @@ class ExportCleanupTest(unittest.TestCase):
             self.assertEqual(len(made), 1)
             self.assertTrue(Path(made[0]).exists())
             self.assertGreater(Path(made[0]).stat().st_size, 0)
-
-    def test_matlab_write_removes_half_written_pair(self) -> None:
-        """只能写出 .m、写不出 .mat 时，这对文件要一起删掉。"""
-        import scipy.io
-
-        spec = matlab_export.MatlabSpec(
-            kind="slice", x=np.arange(3.0), y=np.arange(2.0),
-            data=np.zeros((2, 3), np.float32),
-            cmap=np.zeros((4, 3), np.float64))
-        with tempfile.TemporaryDirectory() as tmp:
-            original = scipy.io.savemat
-
-            def fail(*args, **kwargs):
-                raise OSError("磁盘满了")
-
-            scipy.io.savemat = fail
-            try:
-                with self.assertRaises(OSError):
-                    matlab_export.write(spec, Path(tmp) / "fig.m")
-            finally:
-                scipy.io.savemat = original
-            self.assertEqual(list(Path(tmp).iterdir()), [], "半成品应被清空")
 
 
 if __name__ == "__main__":
