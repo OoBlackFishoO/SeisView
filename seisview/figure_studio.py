@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
 
-from .figure_options import FIGURE_PRESETS
+from .figure_assistant import AI_LABEL
+from .figure_options import FIGURE_PRESETS, panel_typography
 from .figure_styles import SectionStyles
+from .montage import shared_axes
 from .annotation_editor import ProofCanvas
 
 
@@ -25,17 +27,18 @@ class FigureStudio(QtCore.QObject):
         group = QtWidgets.QVBoxLayout(self.presets)
         group.setContentsMargins(0, 0, 0, 0)
         group.setSpacing(8)
-        self.heading = QtWidgets.QLabel("绘图模板")
+        self.heading = QtWidgets.QLabel("模板")
         self.heading.setObjectName("SourceName")
         toolbar = QtWidgets.QHBoxLayout()
         toolbar.addWidget(self.heading, 1)
-        self.undo = QtWidgets.QPushButton("撤回 AI 调整")
+        self.undo = QtWidgets.QPushButton("撤回")
+        self.undo.setToolTip("撤回 AI 调整")
         self.undo.setAutoDefault(False)
         self.undo.clicked.connect(self.undo_suggestion)
         self.undo.hide()
         toolbar.addWidget(self.undo)
         self.styles = SectionStyles(self, toolbar)
-        self.ai = QtWidgets.QPushButton("AI 微调")
+        self.ai = QtWidgets.QPushButton(AI_LABEL)
         self.ai.setAutoDefault(False)
         self.ai.setToolTip("连接你指定的 API，先核对建议再应用")
         self.ai.clicked.connect(self.open_assistant)
@@ -53,7 +56,7 @@ class FigureStudio(QtCore.QObject):
             button.setAutoDefault(False)
             button.setObjectName("Toggle")
             button.setCheckable(True)
-            button.setToolTip(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI · {opt.font_pt:g} pt")
+            button.setToolTip(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
             button.clicked.connect(lambda checked=False, key=key: self.apply(key))
             self.buttons[key] = button
             row.addWidget(button, 1)
@@ -98,6 +101,17 @@ class FigureStudio(QtCore.QObject):
         layout.addWidget(self.note)
         layout.addWidget(self.canvas.inspector)
 
+        self.auto_line = True
+        dialog.spin_font_pt.valueChanged.connect(self._manual_font)
+        dialog.spin_line_pt.valueChanged.connect(self._manual_line)
+        dialog.auto_font.toggled.connect(self.fit_typography)
+        for spin in (dialog.spin_w_mm, dialog.spin_h_mm):
+            spin.valueChanged.connect(self._fixed_size)
+        dialog.title_edit.textChanged.connect(self.fit_typography)
+        dialog.chk_colorbar.toggled.connect(self.fit_typography)
+        dialog.chk_cbar_label.toggled.connect(self.fit_typography)
+        dialog.combo_cbar_pos.currentIndexChanged.connect(self.fit_typography)
+
         # Watch only drawing controls. Editing a filename should never redraw a plot.
         self.watch(dialog.figure_body)
         dialog.line_style_editor.changed.connect(self.schedule)
@@ -105,8 +119,6 @@ class FigureStudio(QtCore.QObject):
         for spin in (dialog.spin_w_mm, dialog.spin_h_mm, dialog.spin_dpi,
                      dialog.spin_font_pt, dialog.spin_line_pt):
             spin.valueChanged.connect(self.custom)
-        for spin in (dialog.spin_w_mm, dialog.spin_h_mm):
-            spin.valueChanged.connect(self._fixed_size)
         dialog.chk_cbar_label.toggled.connect(self.custom)
         dialog.line_style_editor.changed.connect(self.custom)
 
@@ -148,19 +160,23 @@ class FigureStudio(QtCore.QObject):
         # Include automatic axis text changes from a language switch.
         before = {k: value(w) for k, (_, w) in fields.items()}
         selected = next((key for key, b in self.buttons.items() if b.isChecked()), None)
-        auto_size = self.dialog.auto_frame.isChecked()
+        d = self.dialog
+        modes = (d.auto_frame.isChecked(), d.auto_font.isChecked(), self.auto_line)
         edited = dict(self.dialog._tick_edited)
         apply_patch(fields, changes)
         previous = {k: old for k, old in before.items() if value(fields[k][1]) != old}
-        self._previous = fields, previous, selected, edited, auto_size
+        self._previous = fields, previous, selected, edited, modes
         self.schedule()
         self.undo.setVisible(bool(previous))
 
     def undo_suggestion(self):
         from .figure_assistant import apply_patch
-        fields, old, selected, edited, auto_size = self._previous
+        fields, old, selected, edited, modes = self._previous
         apply_patch(fields, old)
+        auto_size, auto_font, self.auto_line = modes
         self.dialog.auto_frame.setChecked(auto_size)
+        self.dialog.auto_font.setChecked(auto_font)
+        self.fit_typography()
         self.dialog._tick_edited = edited
         if selected:
             self.buttons[selected].setChecked(True)
@@ -174,6 +190,33 @@ class FigureStudio(QtCore.QObject):
 
     def _fixed_size(self):
         self.dialog.auto_frame.setChecked(False)
+        self.fit_typography()
+
+    def _manual_font(self):
+        self.dialog.auto_font.setChecked(False)
+
+    def _manual_line(self):
+        self.auto_line = False
+
+    def fit_typography(self):
+        d = self.dialog
+        if not d.is_image():
+            return
+        shape = d.sheet.shape() if d.sheet.active() else (1, 1)
+        bar = None
+        if d.content() == "slice_image" and d.chk_colorbar.isChecked():
+            bar = "bottom" if d.sheet.enhanced() else d.combo_cbar_pos.currentData()
+        font, line = panel_typography(
+            d.spin_w_mm.value(), d.spin_h_mm.value(), shape,
+            title=bool(d.title_edit.text().strip()), bar=bar,
+            bar_label=d.chk_cbar_label.isChecked() and not d.sheet.enhanced())
+        # Automatic writes must not look like manual edits to the spin boxes.
+        if d.auto_font.isChecked():
+            with QtCore.QSignalBlocker(d.spin_font_pt):
+                d.spin_font_pt.setValue(font)
+        if self.auto_line:
+            with QtCore.QSignalBlocker(d.spin_line_pt):
+                d.spin_line_pt.setValue(line)
 
     def apply(self, key):
         self.dialog.auto_frame.setChecked(False)
@@ -185,10 +228,10 @@ class FigureStudio(QtCore.QObject):
             for name, button in self.buttons.items():
                 button.setChecked(name == key)
             for spin, value in ((d.spin_w_mm, opt.width_mm), (d.spin_h_mm, opt.height_mm),
-                                (d.spin_dpi, opt.dpi), (d.spin_font_pt, opt.font_pt),
-                                (d.spin_line_pt, opt.line_width_pt)):
+                                (d.spin_dpi, opt.dpi)):
                 spin.setValue(value)
             d.chk_cbar_label.setChecked(opt.colorbar_label)
+            self.auto_line = True
             self.fit_sheet()
         finally:
             self.applying = False
@@ -197,7 +240,6 @@ class FigureStudio(QtCore.QObject):
     def fit_sheet(self):
         self.undo.hide()
         d = self.dialog
-        key = next((k for k, b in self.buttons.items() if b.isChecked()), None)
         auto = d.auto_frame.isChecked()
         if auto and d.is_image():
             # 独立于出版尺寸预设。只在用户尚未指定图幅时让每格接近正方形。
@@ -207,19 +249,7 @@ class FigureStudio(QtCore.QObject):
                 ratio = {(1, 1): 1, (1, 2): .52, (1, 3): .37, (2, 2): 1.02}[shape]
             with QtCore.QSignalBlocker(d.spin_h_mm):
                 d.spin_h_mm.setValue(d.spin_w_mm.value()*ratio)
-        if not (key or auto):
-            return
-        opt = FIGURE_PRESETS[key or "paper"][1]
-        factor = 1.0
-        if d.sheet.active():
-            factor = .59 if d.sheet.shape()[1] == 3 else .72
-        with QtCore.QSignalBlocker(d.spin_font_pt), QtCore.QSignalBlocker(d.spin_line_pt):
-            if d.spin_font_pt.value() == getattr(self, "_last_font", opt.font_pt) or key:
-                self._last_font = max(5, round(opt.font_pt*factor, 1))
-                d.spin_font_pt.setValue(self._last_font)
-            if d.spin_line_pt.value() == getattr(self, "_last_line", opt.line_width_pt) or key:
-                self._last_line = max(.3, round(opt.line_width_pt*factor, 1))
-                d.spin_line_pt.setValue(self._last_line)
+        self.fit_typography()
 
     def open_assistant(self):
         from .figure_assistant import AssistantDialog
@@ -260,12 +290,10 @@ class FigureStudio(QtCore.QObject):
         dimensions = f"{opt.width_mm:g} × {opt.height_mm:g} mm"
         if d.fmt() == "png":
             dimensions += f"    ·    {w} × {h} px"
-        self.size.setText(f"{dimensions}    ·    {opt.dpi} DPI")
-        if d.sheet.residual():
-            note = "C = B − A   ·   原始振幅，AGC 关闭   ·   " + (
-                "C 单独使用对称 P98" if d.sheet.enhanced() else "三幅图共用配色和色限")
-        elif d.sheet.active():
-            note = "每格独立选择数据源和炮号，炮号从 0 开始。"
+        self.size.setText(f"{dimensions}    ·    {opt.dpi} DPI    ·    {opt.font_pt:g} pt")
+        self.size.setToolTip("字号随每幅图的宽高调整" if d.auto_font.isChecked() else "字号已固定")
+        if d.sheet.active():
+            note = self._sheet_note(opt)
         elif d.content() == "slice_image" and d.dataset_scope() != "all":
             note = "选择箭头或放大框后在图中拖绘。拖动端点或边角可调整，Delete 删除。"
         else:
@@ -274,6 +302,26 @@ class FigureStudio(QtCore.QObject):
             note = "透明区域以白色预览。 " + note
         self.note.setText(note)
         self.timer.start(230)
+
+    def _sheet_note(self, opt):
+        d = self.dialog
+        notes = []
+        if d.sheet.share_axes.isChecked():
+            x, y = shared_axes(d, opt)
+            if x and y:
+                notes.append("横纵轴均共享")
+            elif y:
+                notes.append("共享纵轴" if d.sheet.shape()[0] == 1 else "仅共享纵轴，横轴范围或采样不同")
+            elif x:
+                notes.append("仅共享横轴，纵轴范围或采样不同")
+            else:
+                notes.append("坐标范围或采样不一致，已保留各图坐标")
+        if d.sheet.residual():
+            notes.extend(("C = B − A", "原始振幅，AGC 关闭",
+                          "C 单独使用对称 P98" if d.sheet.enhanced() else "三幅图共用配色和色限"))
+        if d.auto_font.isChecked() and opt.font_pt == d.spin_font_pt.minimum():
+            notes.append(f"已用最小字号 {opt.font_pt:g} pt，可加宽图幅。")
+        return "   ·   ".join(notes) or "S 为炮号，从 0 开始。每格可独立选择。"
 
     def refresh(self):
         d = self.dialog

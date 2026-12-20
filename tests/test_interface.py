@@ -1,0 +1,238 @@
+"""Interaction tests for the default workspace, appearance and plot controls."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from golden_utils import ensure_app, make_window, synthetic_volume
+from PySide6 import QtCore, QtTest, QtWidgets
+
+from seisview import loaders, style
+from seisview.batch_import import BatchImport
+from seisview.figure_assistant import AssistantDialog
+from seisview.preferences import PreferencesDialog
+from seisview.quality import DifferenceDialog
+from seisview.widgets import ArrayViewDialog, ExportDialog
+
+
+class InterfaceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ensure_app()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.w = w = make_window()
+        w._settings = QtCore.QSettings(str(self.folder / "prefs.ini"), QtCore.QSettings.IniFormat)
+        w.dataset_service.install_primary(synthetic_volume(), "", "demo", show_3d=False)
+        QtTest.QTest.qWait(80)
+
+    def tearDown(self):
+        self.w.close()
+        self.w.deleteLater()
+        self.app.processEvents()
+
+    def test_preview_cancel_and_save(self):
+        w = self.w
+        self.assertEqual(style.current_theme(), "graphite")
+        self.assertFalse(w._compact)
+        original = w.cmap_combo.cmap()
+
+        def preview(d):
+            self.assertIn("测试版", d.tabs.tabText(d.tabs.indexOf(d.ai)))
+            d.theme_buttons["paper"].click()
+            d.density.setCurrentIndex(1)
+            self.assertEqual(style.current_theme(), "paper")
+            self.assertTrue(w._compact)
+            self.assertEqual(original, w.cmap_combo.cmap())
+            return QtWidgets.QDialog.Rejected
+
+        with patch.object(PreferencesDialog, "exec", preview):
+            w.open_preferences()
+        self.assertEqual(style.current_theme(), "graphite")
+        self.assertFalse(w._compact)
+
+        def save(d):
+            d.url.setText("https://example.test/v1/chat/completions")
+            d.model.setText("example-model")
+            d.density.setCurrentIndex(1)
+            d.accept()
+            return d.result()
+
+        with patch.object(PreferencesDialog, "exec", save), patch("seisview.sidebar._PERSIST_UI", True):
+            w.open_preferences()
+        self.assertTrue(w._settings.value("ui/compact_controls", type=bool))
+        self.assertEqual(w._settings.value("figure/model"), "example-model")
+        w.sidebar.set_appearance("graphite", False)
+
+    def test_empty_page_preserves_sidebar_and_recent_variable(self):
+        from seisview.session import Entry
+        w = self.w
+        w._set_all_groups(False, animate=False)
+        w._set_region_visible("left", False, animate=False)
+        w.clear_data()
+        self.assertTrue(w.slice_empty.isVisible() and w.welcome_settings.isVisible())
+        self.assertFalse(w.body_split.isVisible() or w.btn_open.isVisible())
+        self.assertTrue(w.btn_recent.isVisible())
+        entries = [Entry(f"D:/data/file&{n}.mat", f"shot_{n}") for n in range(5)]
+        w._save_recent(entries)
+        self.assertTrue(w.recent_shortcuts.isVisible())
+        self.assertEqual(len(w.recent_shortcuts.entries), 3)
+        with patch.object(w, "_import_paths") as load, patch.object(Entry, "exists", return_value=True):
+            load.side_effect = lambda paths: self.assertEqual(w._pending_var_key, "shot_1")
+            w.recent_shortcuts.buttons[1].click()
+            load.assert_called_once_with([entries[1].path])
+        w._clear_recent()
+        self.assertFalse(w.recent_shortcuts.isVisible())
+        w.btn_sample.click()
+        self.assertTrue(w.rail.isVisible() and w.btn_open.isVisible())
+        self.assertFalse(w.slice_empty.isVisible() or w.welcome_settings.isVisible())
+        self.assertFalse(any(card.is_expanded() for card in w.cards.values()))
+
+    def test_demo_buttons_load_exact_gain_or_one_volume(self):
+        w = self.w
+        w.clear_data()
+        self.assertTrue(w.btn_sample.isVisible())
+        self.assertTrue(w.btn_compare_sample.isVisible())
+        w.btn_compare_sample.click()
+        self.assertEqual(len(w.datasets), 2)
+        a, b = (ds.vol for ds in w.datasets)
+        np.testing.assert_array_equal(a.data*2, b.data)
+        self.assertEqual((a.dt, a.dx, a.ds), (b.dt, b.dx, b.ds))
+        self.assertIn("差值", w.status.text())
+        w.clear_data()
+        w.btn_sample.click()
+        self.assertEqual(len(w.datasets), 1)
+        self.assertIn("播放", w.status.text())
+
+    def test_focus_and_navigation(self):
+        w = self.w
+        self.assertTrue(w.trace_holder.isVisible())
+        before = w.body_split.sizes()
+        w.target_index.setValue(1)
+        self.assertEqual(w.pos["recv"], 1)
+        QtTest.QTest.keyClick(w, QtCore.Qt.Key_F8)
+        QtTest.QTest.qWait(170)
+        self.assertTrue(w.btn_focus.isChecked())
+        self.assertTrue(w.slice_holder.isVisible())
+        self.assertFalse(w.trace_holder.isVisible())
+        self.assertFalse(w.left_wrap.isVisible())
+        self.assertTrue(w.btn_play.isVisible())
+        w.slice_slider.editor.setValue(2)
+        self.assertEqual(w.pos["shot"], 2)
+        QtTest.QTest.keyClick(w, QtCore.Qt.Key_Escape)
+        self.app.processEvents()
+        self.assertEqual(w.body_split.sizes(), before)
+        for on in (True, False):
+            QtTest.QTest.keyClick(w, QtCore.Qt.Key_F8)
+            self.app.processEvents()
+            self.assertEqual(w.btn_focus.isChecked(), on)
+        self.assertTrue(w.trace_holder.isVisible())
+        w._on_mode("recv")
+        w.target_index.setValue(4)
+        self.assertEqual(w.pos["shot"], 4)
+        w._on_mode("time")
+        self.assertTrue(w.target_index.isHidden())
+        self.assertTrue(w.slice_info.isVisible())
+        w.btn_focus.click()
+        w.clear_data()
+        self.assertFalse(w.btn_focus.isChecked())
+        self.assertFalse(w.left_wrap.isVisible())
+        self.assertTrue(w.slice_empty.isVisible())
+        w.btn_sample.click()
+        self.assertTrue(w.left_wrap.isVisible())
+
+    def test_narrow_transport_wraps_and_recovers(self):
+        w = self.w
+        # Exercise both directions even on platforms with very wide fallback fonts.
+        w.tools.setFixedWidth(404)
+        QtTest.QTest.qWait(60)
+        self.assertTrue(w.tools.wrapped)
+        self.assertGreater(w.slice_slider.mapTo(w.tools, QtCore.QPoint()).y(), w.btn_play.y())
+        self.assertLess(w.speed_combo.geometry().right(), w.chk_loop.x())
+        self.assertTrue(w.slice_slider.rect().contains(w.slice_slider.editor.geometry()))
+        self.assertGreater(w.playhead.width(), 80)
+        w.tools.setFixedWidth(1010)
+        QtTest.QTest.qWait(60)
+        self.assertFalse(w.tools.wrapped)
+        self.assertTrue(w.slice_slider.isVisible())
+
+    def test_raw_values_in_both_directions(self):
+        d = ArrayViewDialog("wave", np.arange(120, dtype=float), self.w)
+        d.show()
+        QtTest.QTest.qWait(50)
+        view = d.plot.getViewBox()
+        point = view.mapViewToScene(QtCore.QPointF(45, 45))
+        QtTest.QTest.mouseClick(d.plot.viewport(), QtCore.Qt.LeftButton,
+                                pos=d.plot.mapFromScene(point))
+        self.assertEqual(d.table.currentIndex().row(), 45)
+        self.assertEqual(d.jump.value(), 45)
+        d.table.selectRow(91)
+        self.assertEqual(d.marker.value(), 91)
+        d.jump.setValue(5)
+        self.assertEqual(d.table.currentIndex().row(), 5)
+        self.assertEqual(d.marker.value(), 5)
+        d.close()
+
+    def test_copy_scales_on_request(self):
+        inputs = []
+        for name in ["before.npy", "after.npy"]:
+            path = self.folder / name
+            np.save(path, np.ones((4, 6, 20), dtype="f4"))
+            inputs.append((str(path), loaders.list_variables(path)))
+        d = BatchImport(self.w, inputs)
+        a, b = d.rows
+        axes = b.axes.currentData()
+        a.dt.setValue(3.25)
+        a.dx.setValue(8.)
+        a.ds.setValue(10.)
+        self.assertNotEqual(a.dt.value(), b.dt.value())
+        self.assertIn("标尺不同", d.note.text())
+        d.share.click()
+        self.assertEqual(d.selections()[1].scales, (.00325, 8., 10.))
+        self.assertEqual(b.axes.currentData(), axes)
+        self.assertFalse(d.note.text())
+
+    def test_compact_export_and_connection(self):
+        w = self.w
+        w._settings.setValue("figure/endpoint", "https://example.test/v1/chat/completions")
+        w._settings.setValue("figure/model", "test")
+        d = ExportDialog([dict(label="A", vol=w.vol, pos=w.pos)], 0, self.folder,
+                         "plot", line_styles=w.line_styles, parent=w)
+        d.screen = w.screen  # exercise the side-by-side layout on the desktop fixture
+        d.content_ctl.set_value("slice_image")
+        d._on_content()
+        d.show()
+        self.assertFalse(d.figure_options().colorbar)
+        self.assertLess(d.scroll.width(), 400)
+        self.assertTrue(d.advanced.isHidden())
+        d.btn_advanced.click()
+        self.assertTrue(d.advanced.isVisible())
+        ai = AssistantDialog(d)
+        self.assertIn("测试版", d.studio.ai.text())
+        self.assertEqual(ai.windowTitle(), d.studio.ai.text())
+        ai.show()
+        self.assertTrue(ai.key.isVisible())
+        self.assertTrue(ai.config.isHidden())
+        self.assertIn("example.test", ai.edit_server.text())
+        ai.key.setText("dummy")
+        ai.edit_server.click()
+        self.assertTrue(ai.config.isVisible())
+        ai.url.clear()
+        self.assertFalse(ai.key.text())
+        ai.close()
+        d.close()
+
+    def test_quality_summary_and_details(self):
+        self.w._append_dataset(synthetic_volume(seed=2), "", "second")
+        d = DifferenceDialog(self.w, [0, 1])
+        self.assertIn("RMS", d.summary.text())
+        self.assertTrue(d.stats.isHidden())
+        d.detail.click()
+        self.assertFalse(d.stats.isHidden())
+        self.assertTrue(d.summary.isHidden())
+        self.assertIn("有效点", d.stats.text())
+        self.assertIn(d.summary.text(), d.stats.text())

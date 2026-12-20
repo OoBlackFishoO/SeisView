@@ -6,6 +6,8 @@ import math
 
 from PySide6 import QtCore, QtNetwork, QtWidgets
 
+AI_LABEL = "AI 微调（测试版）"
+
 
 def endpoint(text):
     url = QtCore.QUrl(text.strip(), QtCore.QUrl.ParsingMode.StrictMode)
@@ -139,7 +141,7 @@ class AssistantDialog(QtWidgets.QDialog):
     def __init__(self, dialog):
         super().__init__(dialog)
         self.editor = dialog
-        self.setWindowTitle("AI 微调")
+        self.setWindowTitle(AI_LABEL)
         self.setMinimumWidth(530)
         self.manager = QtNetwork.QNetworkAccessManager(self)
         self.reply = None
@@ -165,10 +167,29 @@ class AssistantDialog(QtWidgets.QDialog):
         self.key.setPlaceholderText("只在本次导出窗口内使用，本机服务可留空")
         for label, widget in (("完整地址", self.url), ("模型", self.model), ("API 密钥", self.key)):
             form.addRow(label, widget)
-            widget.textChanged.connect(self.invalidate)
         self.url.textChanged.connect(self.key.clear)
-        self.request.textChanged.connect(self.invalidate)
+        settings = getattr(dialog.parent(), "_settings", None)
+        if settings is not None:
+            self.url.setText(settings.value("figure/endpoint", "", type=str))
+            self.model.setText(settings.value("figure/model", "", type=str))
+        self.edit_server = QtWidgets.QPushButton("修改连接")
+        self.edit_server.setObjectName("Link")
+        self.edit_server.setCheckable(True)
+        self.edit_server.toggled.connect(group.setVisible)
+        layout.addWidget(self.edit_server, 0, QtCore.Qt.AlignLeft)
         layout.addWidget(group)
+        if self.url.text() and self.model.text():
+            form.labelForField(self.key).hide()
+            form.removeWidget(self.key)
+            layout.addWidget(self.key)
+            self.key.setAccessibleName("API 密钥")
+            self.key.setPlaceholderText("API 密钥（仅本次使用，本机服务可留空）")
+            self.update_server()
+            group.hide()
+            for field in (self.url, self.model):
+                field.textChanged.connect(self.update_server)
+        else:
+            self.edit_server.hide()
         hint = QtWidgets.QLabel("点击「获取建议」后向指定服务发送你的描述和绘图参数。不会自动发送地震数据、图片、路径或现有标题。调用可能产生费用。")
         hint.setWordWrap(True)
         hint.setObjectName("Hint")
@@ -195,7 +216,16 @@ class AssistantDialog(QtWidgets.QDialog):
         row.addWidget(self.apply)
         layout.addLayout(row)
         self.config = group
+        for widget in (self.url, self.model, self.key, self.request):
+            widget.textChanged.connect(self.invalidate)
         self.invalidate()
+
+    def update_server(self):
+        url = QtCore.QUrl(self.url.text())
+        host = url.authority() if url.isValid() and not url.userInfo() else ""
+        model = self.model.text().strip() or "模型"
+        self.edit_server.setText(f"{host or '接口地址'}  ·  {model[:30]}  ·  修改连接")
+        self.edit_server.setToolTip(self.url.text())
 
     def invalidate(self):
         self.pending = {}
@@ -239,7 +269,7 @@ class AssistantDialog(QtWidgets.QDialog):
         reply.finished.connect(lambda: self.finished_request(reply))
 
     def set_busy(self, busy):
-        for widget in (self.config, self.request, self.send):
+        for widget in (self.config, self.request, self.send, self.key, self.edit_server):
             widget.setEnabled(not busy)
 
     def finished_request(self, reply):

@@ -6,12 +6,17 @@ SeisView is a desktop visualization and conversion tool for seismic data. It pro
 
 ![Side-by-side comparison](assets/workspace-compare.png)
 
-## Workspace preview
+## Workspace in v0.6.10
 
-These controls are available in the current source build. The published v0.5.0 packages retain their original interface.
+- Launching again activates the last window used. Open a single file from the shell or command line to focus the window that already has it. For a new file, a populated workspace offers comparison, replacement or a separate window.
+- Press **Ctrl+N** or use the arrow beside Open File to start an independent, empty workspace. Windows share recent files, appearance and figure templates. The main workspace has its own restore record. In an empty window, use **最近 → 恢复独立工作区** to reopen one of the last five independent workspaces.
+- In [Settings → Startup and Windows](assets/startup-settings.png), turn off the [startup animation](assets/startup.png), disable automatic recovery or choose to start in a new window. An already open file still goes to its owner. Use `--new-window` to force a separate copy.
+- Cancelling recovery preserves the previous snapshot. Some compressed formats finish their current read before cancellation takes effect.
 
-1. Open the A/B demo from the start screen or select two or three files. Check the variables, axis order and scales together. The batch dialog uses milliseconds for the sampling interval and the sidebar uses seconds.
-2. Click a section to select a trace. Hover to inspect raw values. Use the sidebar to compare sources, edit scales for the active source or copy selected rows. Enter a zero-based slice index in the sidebar or drag the bottom track. The speed selector and loop switch sit beside Play. Drag panel headers to rearrange views, or reset the layout from the upper right. The settings gear opens [Default Layout](assets/workspace-layout.png), where you can save preferred arrangements and choose whether to show the 3D view on file import. Saving leaves the current workspace intact.
+### Browse and compare
+
+1. On the [welcome screen](assets/workspace-welcome.png), reopen one of the three most recent entries, try one synthetic volume or compare two. In the comparison, B is twice A, so B − A matches A. To compare your own data, open two or three files together. Check variables, axis order and scales together. If the sampling intervals match, you can copy the first file’s scales to the remaining rows. The batch dialog uses milliseconds for the sampling interval and the sidebar uses seconds.
+2. Choose the source and slice direction in the sidebar. Enter a zero-based index or drag the playback track. Click a section or enter the trace index beside the waveform. In the [raw values window](assets/workspace-values.png), click the curve, select a row or type the sample index to locate a value.
 3. Difference compares two raw sections. With three sections, choose **2 − 1, 3 − 1 or 3 − 2** using the sidebar numbers. Single traces only participate in waveform comparisons. Sections must match in grid, slice, position and spacing. Confirm the origins, trace order and amplitude units for each file pair. Scroll to zoom, drag with the left button to pan and double-click to reset. All three panels share a window. Switching between aligned pairs preserves the window and updates the statistics. The limit is eight million samples per section.
 4. Bookmarks store the main views, positions and display settings for the same ordered set of files and variables. Demo bookmarks last until exit.
 
@@ -24,7 +29,7 @@ These controls are available in the current source build. The published v0.5.0 p
 - **Data loading**: reads `.npy`, `.npz`, `.mat`, `.sgy` / `.segy` and `.su` files. Files can be dragged into the window or opened from the command line.
 - **Linked views**: the 3D volume, common-shot slice, common-receiver slice, time slice and single-trace waveform stay linked. Selecting a face on the volume or a trace on a slice keeps the slice position and target trace consistent across views.
 - **Multi-dataset comparison**: displays up to three datasets side by side, with synchronized slices and target traces. All panels share one color-scale window, and overlaid curves are colored by dataset order. Datasets of different dimensions can be mixed: a 3D volume next to its 2D slice, a 2D slice with a single-trace waveform overlay, or 3D + 2D + trace together.
-- **Recent files & session restore**: the top-bar "Recent" menu lists recently opened files with their variable names (hover for the full path). The current set of datasets is remembered on exit and restored on the next launch.
+- **Recent files & session restore**: the top-bar "Recent" menu lists recently opened files with their variable names (hover for the full path). The main workspace is restored by default when launching without a file.
 - **Display controls**: density image or wiggle-only rendering, color-scale mode, contrast, AGC and render decimation. Controls that do not apply to the current view are disabled.
 - **Sweep browsing**: the playhead or playback moves through slices continuously for inspecting lateral continuity.
 - **Workspace layout**: single-view and split-view modes with several preset layouts. Panels can be reordered, torn off into floating windows, or docked back.
@@ -57,9 +62,10 @@ A file path can also be passed directly:
 
 ```bash
 python main.py D:\data\volume.npz
+python main.py --new-window D:\data\volume.npz
 ```
 
-Click **载入示例** to view the built-in synthetic data. Running `python make_sample.py` generates additional sample files.
+Click **浏览一份数据** to view the built-in synthetic data. Running `python make_sample.py` generates additional sample files.
 
 ## Supported formats
 
@@ -84,16 +90,20 @@ When a `.npy` / `.npz` / `.mat` file is opened for the first time, SeisView asks
 
 ## Interface and controls
 
+Open [Settings](assets/workspace-settings.png) from the gear on the control panel. Graphite Blue and comfortable spacing are the defaults. Preview a theme or compact spacing and cancel to restore the previous appearance. Export colors stay independent of the interface theme.
+
+Choose a panel combination in [Default Layout](assets/workspace-layout.png) and select its arrangement. The 3D view starts hidden by default. Drag headers to rearrange views. Press `F8` to focus on the main view while keeping playback controls. Press `F8` again or `Esc` to restore your layout.
+
 | Area | Operation |
 | --- | --- |
-| Welcome | Open data, compare A/B, load sample |
+| Welcome | Open files, browse one sample or compare two |
 | Top bar | Open file, recent files, clear data and export / convert when data is loaded |
 | Data | Select a source, inspect raw values or expand physical scales to edit the sampling interval and receiver and shot spacing |
-| Slice position | Choose a common-shot, common-receiver or time slice and enter a zero-based index |
+| Slice direction | Choose a common-shot, common-receiver or time slice |
 | Density plot | Change the color map and contrast. Expand amplitude limits and decimation for more options. AGC exposes a window selector and does not apply to time slices |
 | Waveform | Switch between off, overlay and wiggle only. Adjust trace count and gain when enabled. Normalize individual traces independently |
 | Comparison | Add or remove sources and toggle index synchronization. If the data card is collapsed, select the current source here |
-| Playback strip | Drag to seek, step, play or pause. Change speed during playback. Turn off looping to stop at the last slice |
+| Playback strip | Enter a slice index, drag to seek, step, play or pause. Change speed during playback. Turn off looping to stop at the last slice |
 | 3D panel | Drag to rotate, wheel to zoom; click a face to switch to that slice |
 | Slice panel | Left-drag to pan, wheel to zoom, double-click to reset; click to select the target trace |
 | Waveform panel | Shows the current trace; overlays multiple datasets in comparison mode |
@@ -101,7 +111,7 @@ When a `.npy` / `.npz` / `.mat` file is opened for the first time, SeisView asks
 
 With single traces only, slice, density and playback controls disappear until you add section data.
 
-![Expanded scales, gain and waveform controls](assets/workspace-controls.png)
+![Main view with playback controls](assets/workspace-controls.png)
 
 ## Export and conversion
 
@@ -141,7 +151,9 @@ Press Ctrl+E. Select the figure type under Draw figures, or open Convert data to
 
 For section and wiggle plots, select **1 × 2, 1 × 3 or 2 × 2**. Pick a source and a zero-based shot index S for each panel. For example, choose A/12, B/3, C/12 and A/20. You can also reuse one source throughout. Single traces use the waveform view. Each panel uses its own scale and the selected coordinates. Density plots share amplitude limits by default. Export writes one file without changing the main view. Choose the single-panel layout to return to the active slice.
 
-Choose a double-column figure (180 × 130 mm, 300 DPI), a single-column figure (90 × 70 mm, 600 DPI) or a widescreen presentation (1920 × 1080 PNG). Multi-panel presets adjust font size and line width. For grayscale, follow a grayscale workspace or select grayscale for export only.
+**Share axes** (共享坐标轴) is optional for multi-panel sections and wiggle plots. Panels in the same row can share a vertical axis. A 2 × 2 figure can also share horizontal axes within each column. Tick marks remain on every panel. Titles and numbers appear along the selected outer edges. Each direction requires matching ranges, units and sampling. The preview reports which axes are shared. Saved templates remember the setting.
+
+Choose a double-column figure (180 × 130 mm, 300 DPI), a single-column figure (90 × 70 mm, 600 DPI) or a widescreen presentation (1920 × 1080 PNG). Automatic sizing uses the physical width and height available to each panel. The preview shows the current point size, which stays the same when only DPI changes. For grayscale, follow a grayscale workspace or select grayscale for export only.
 
 Presets keep the title, axis labels, time selection and destination. Choose a separate export color map without changing the workspace. Advanced settings include fonts, ticks and curve styles. When exporting multiple sections, switching preview sources keeps the selected batch intact.
 
@@ -149,9 +161,9 @@ Quick preview uses display samples and caps the longest side at 1200 px. Open th
 
 ![Figure presets and preview](assets/figure-studio.png)
 
-### Optional AI adjustments
+### Optional AI adjustments (beta)
 
-Select a preset and open [AI adjustments](assets/figure-assistant.png). Enter the full HTTPS URL of a Chat Completions endpoint, model name and any required API key. Loopback services can also use HTTP. The key is used only within the current export dialog.
+Save a full Chat Completions HTTPS endpoint and model name in Settings, or enter both when opening [AI adjustments (beta)](assets/figure-assistant.png). Loopback services can also use HTTP. Check the service and enter any required API key. The key stays in the current export dialog and clears when you change the address.
 
 Describe a change such as “Keep the dimensions, use English labels and move the color bar to the bottom.” Request suggestions, review the changes and apply them. Undo is available until the next edit.
 
@@ -162,7 +174,8 @@ Requesting suggestions sends your instruction and drawing parameters to the sele
 Figure export provides the following settings:
 
 - A single density section defaults to 180 × 180 mm at 300 DPI. Automatic sizing adjusts the height for the selected layout. Choosing a preset or editing either dimension disables automatic sizing until you turn it back on.
-- Font, font size (14 pt by default) and line width (1 pt by default, adjustable in 0.1 pt steps).
+- With automatic height at 180 mm wide and no color bar, the default section uses 14 pt for a single panel, 7.8 pt for 1 × 2 and 2 × 2, and 5.9 pt for 1 × 3. The lower limit is 5 pt. Increase figure width if needed. Adjust stroke width in 0.1 pt steps.
+- Enter a font size to lock it across layouts. Select **自动字号** to restore automatic sizing. Templates remember this choice. Older templates keep their saved point size.
 - Four-sided axes; ticks can point inward or outward; only major ticks are shown; tick numbers and axis titles can be placed on the top / bottom and left / right sides independently.
 - Separate major tick intervals for the horizontal and vertical axes: seconds or sample indices for the time axis, meters for the distance axis, amplitude for the waveform axis; `0` means automatic. The first and last tick values can be forced on either axis.
 - Figure text in Chinese or English; axis titles can be customized or hidden; no title is added when the title field is empty.
@@ -187,6 +200,30 @@ dist\SeisView\SeisView.exe
 - OpenGL 4.x for the 3D view (if unavailable, slice and waveform views still work and a message is shown in the right panel)
 
 ## Changelog
+
+### v0.6.10
+
+- The themed seismic animation runs during loading and fades when the workspace is ready. Reactivating a window skips the animation.
+- Use Ctrl+N for an independent window or open selected variables there with their axis assignments and scales.
+- Separate workspace histories protect the main session. Recovery uses one cancellable progress dialog for the entire set.
+
+### v0.6.9
+
+- Share axes in multi-panel section and wiggle figures. The setting applies to the preview, PNG and SVG and can be saved in a custom template.
+- Open a recent file or an example from the welcome screen. Loading data restores the sidebar and its expanded groups.
+
+### v0.6.0rc9 (preview)
+
+- Scale type and stroke by physical panel size. Thin automatic horizontal ticks when labels crowd, preserving the zero of centered axes.
+- Separate file selection from sample data. The two comparison volumes now differ only in amplitude.
+- Keep sample coordinates fixed when moving a magnified inset.
+
+### v0.6.0rc8 (preview)
+
+- Graphite Blue is the new default. Manage appearance, panel visibility, default layouts and AI connection settings in one window.
+- Focus mode keeps the playback strip visible. Enter slice and trace indices directly. Playback controls wrap to two rows in narrow windows.
+- Link sample selection between plots and tables. Copy scales during batch import and expand detailed statistics during difference inspection.
+- A narrower figure panel keeps layout and amplitude controls visible. Expand dimensions, labels and typography as needed.
 
 ### v0.6.0rc7 (preview)
 

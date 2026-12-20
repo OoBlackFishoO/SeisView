@@ -40,7 +40,7 @@ def ease_out() -> QtCore.QEasingCurve:
 # ------------------------------------------------------------------ 调色板
 # 每组键与模块顶层的名字一一对应；set_theme 会把它们原样装回全局。
 _DEEPBLUE = {
-    "label": "深蓝（默认）",
+    "label": "经典深蓝",
     "BG": "#0B0E14", "PANEL": "#111620", "CARD": "#1A2130",
     "LINE": "#232C3D", "LINE_HI": "#3D4A63",
     "ACCENT": "#38BDF8", "ACCENT_DIM": "#1E5C78", "ON_ACCENT": "#EAF7FF",
@@ -151,7 +151,23 @@ _FROST = {
     "SCREEN_LINES": ("#8BD3E6", "#F3D27A", "#F2A7C3", "#B9A7F0"),
 }
 
+DEFAULT_THEME = "graphite"
+_GRAPHITE = {
+    **_DEEPBLUE, "label": "石墨蓝",
+    "BG": "#10171E", "PANEL": "#172029", "CARD": "#23313D",
+    "LINE": "#2C3B48", "LINE_HI": "#536777",
+    "ACCENT": "#83D5DF", "ACCENT_DIM": "#204650", "ON_ACCENT": "#E4FAFC",
+    "PRIMARY_HOVER": "#31606B", "TEXT": "#ECF2F6", "TEXT_DIM": "#B9CBD9",
+    "TEXT_MUTE": "#9BAFBE", "TEXT_OFF": "#586875",
+    "BTN_HOVER": "#2C3E4B", "BTN_PRESSED": "#1B2934",
+    "PLAY_BG": "#83D5DF", "PLAY_HOVER": "#9FE0E6", "PLAY_TEXT": "#10262F",
+    "TABLE_ALT": "#19242D", "SLIDER_HANDLE": "#BCE9EF",
+    "CAPSULE_BG": "rgba(23, 32, 41, 238)", "GL_BG": "#10171E",
+    "GL_BOX": "#586E7F", "SCREEN_LINES": ("#60D6E1", "#FFBB69", "#E1A0F7", "#9EDDAC"),
+}
+
 THEMES: dict[str, dict] = {
+    "graphite": _GRAPHITE,
     "deepblue": _DEEPBLUE,
     "midnight": _MIDNIGHT,
     "paper": _PAPER,
@@ -160,11 +176,11 @@ THEMES: dict[str, dict] = {
     "frost": _FROST,
 }
 # 可选主题的顺序（界面里就按这个列）
-THEME_ORDER = ("deepblue", "midnight", "paper", "contrast", "rose", "frost")
-# "跟随系统"：浅色系统 → 纸白，深色系统 → 极夜黑
+THEME_ORDER = ("graphite", "paper", "contrast", "deepblue", "midnight", "rose", "frost")
+# "跟随系统"：浅色系统 → 纸白，深色系统 → 石墨蓝
 SYSTEM_KEY = "system"
 _SYSTEM_LIGHT = "paper"
-_SYSTEM_DARK = "midnight"
+_SYSTEM_DARK = DEFAULT_THEME
 
 # "论文用图"观感：**只给导出的 png/svg 用**（屏幕上一律走主题）。
 # 白底 + 深色坐标轴是论文里最通用的样子，也是黑/红/蓝细线能看清的前提。
@@ -177,8 +193,9 @@ UI_FONT = "Segoe UI"
 MONO_FONT = "Cascadia Mono"
 
 # 当前主题键（"system" 也照原样记着，便于界面回显）
-_current_key = "deepblue"
-_current_resolved = "deepblue"
+_current_key = DEFAULT_THEME
+_current_resolved = DEFAULT_THEME
+compact = False
 
 
 def _install(name: str) -> None:
@@ -212,13 +229,13 @@ def resolve_key(key: str) -> str:
     """"system" → 具体主题键；其它键原样返回（不在表里的退回默认）。"""
     if key == SYSTEM_KEY:
         return _SYSTEM_LIGHT if system_color_scheme() == "light" else _SYSTEM_DARK
-    return key if key in THEMES else "deepblue"
+    return key if key in THEMES else DEFAULT_THEME
 
 
 def theme_label(key: str) -> str:
     if key == SYSTEM_KEY:
         return "跟随系统"
-    return THEMES.get(key, THEMES["deepblue"])["label"]
+    return THEMES.get(key, THEMES[DEFAULT_THEME])["label"]
 
 
 def theme_choices() -> list[tuple[str, str]]:
@@ -242,7 +259,7 @@ def set_theme(key: str, app=None) -> str:
     Qt 会把所有控件重新走一遍样式匹配 —— 颜色立刻生效，不需要重建控件。
     """
     global _current_key
-    _current_key = key if (key in THEMES or key == SYSTEM_KEY) else "deepblue"
+    _current_key = key if (key in THEMES or key == SYSTEM_KEY) else DEFAULT_THEME
     _install(resolve_key(_current_key))
     if app is not None and app.styleSheet() != QSS:
         app.setStyleSheet(QSS)
@@ -270,7 +287,7 @@ QWidget {{
     background-color: {BG};
     color: {TEXT};
     font-family: "{UI_FONT}", "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 12px;
+    font-size: {12 if compact else 13}px;
 }}
 QLabel {{ background-color: transparent; }}
 QLabel#Version {{
@@ -291,6 +308,39 @@ QToolTip {{
 }}
 
 /* ---------------------------------------------------------- 面板 / 卡片 */
+QWidget#LeftSurface, QFrame#SettingGroup {{
+    background: {PANEL};
+}}
+QFrame#SettingGroup {{
+    border: none;
+    border-top: 1px solid {LINE};
+}}
+QFrame#Chrome > .QWidget, QFrame#SettingGroup .QWidget, QWidget#LeftSurface > .QWidget {{
+    background: transparent;
+}}
+QFrame#Chrome {{
+    background: {PANEL};
+    border: none;
+    border-radius: 5px;
+}}
+QPushButton#Link {{
+    padding: 4px 6px; border: none; color: {ACCENT}; background: transparent;
+}}
+QPushButton#Link:hover {{background: {CARD};}}
+QPushButton#Disclosure {{
+    padding: 7px 4px; text-align: left; border: none;
+    border-top: 1px solid {LINE}; background: transparent; color: {TEXT}; font-weight: 600;
+}}
+QPushButton#Disclosure:hover {{color: {ACCENT};}}
+QToolButton#ThemeCard {{border:1px solid {LINE}; border-radius:7px; background:{PANEL}; color:{TEXT};}}
+QToolButton#ThemeCard:hover {{border-color:{TEXT_DIM};}}
+QToolButton#ThemeCard:checked {{border:2px solid {ACCENT}; background:{CARD}; color:{ACCENT};}}
+QTabWidget::pane {{ border:none; background:{BG}; }}
+QTabBar::tab {{
+    border-bottom: 2px solid transparent; padding: 9px 15px; color:{TEXT_DIM};
+}}
+QTabBar::tab:selected {{border-bottom-color:{ACCENT}; color:{ACCENT}; font-weight:600;}}
+QTabBar::tab:hover {{background:{CARD};}}
 QFrame#Panel {{
     background-color: {PANEL};
     border: 1px solid {LINE};
@@ -319,7 +369,7 @@ QLabel#EmptyHint {{
 }}
 QLabel#SectionTitle {{
     color: {TEXT};
-    font-size: 12px;
+    font-size: {12 if compact else 13}px;
     font-weight: 600;
     letter-spacing: 0px;
     padding: 1px 0px;
@@ -338,6 +388,29 @@ QLabel#Value {{
 QLabel#Hint {{
     color: {TEXT_MUTE};
     font-size: 12px;
+}}
+QToolButton#OpenStart, QToolButton#OpenFile {{
+    color: {TEXT};
+    background: {PANEL};
+    border: 1px solid {LINE};
+    border-radius: 5px;
+    padding: 3px 24px 3px 9px;
+}}
+QToolButton#OpenStart {{
+    background: {ACCENT_DIM};
+    border-color: {ACCENT};
+    font-weight: 600;
+}}
+QToolButton#OpenFile:hover, QToolButton#OpenStart:hover {{
+    background: {BTN_HOVER};
+    border-color: {ACCENT};
+}}
+QToolButton#OpenFile::menu-button, QToolButton#OpenStart::menu-button {{
+    width: 22px;
+    border-left: 1px solid {LINE_HI};
+}}
+QToolButton#OpenFile::menu-button:hover, QToolButton#OpenStart::menu-button:hover {{
+    background: {CARD};
 }}
 QToolButton#Recent {{
     background: transparent;
@@ -367,7 +440,7 @@ QPushButton {{
     background-color: {CARD};
     border: 1px solid {LINE};
     border-radius: 4px;
-    padding: 5px 12px;
+    padding: {4 if compact else 6}px 10px;
     color: {TEXT};
 }}
 QPushButton:hover {{
@@ -398,6 +471,18 @@ QPushButton#Primary:disabled, QPushButton#Play:disabled {{
     border-color: {DISABLED_BORDER};
     color: {TEXT_OFF};
 }}
+QPushButton#SampleButton {{
+    background: {PANEL};
+    border: 1px solid {LINE_HI};
+    border-radius: 8px;
+    padding: 0;
+    min-width: 144px;
+}}
+QPushButton#SampleButton:hover, QPushButton#SampleButton:focus {{
+    background: {BTN_HOVER};
+    border-color: {ACCENT};
+}}
+QPushButton#SampleButton:pressed {{ background: {ACCENT_DIM}; }}
 QPushButton#Ghost {{
     background-color: transparent;
     border: 1px solid {LINE};
@@ -409,7 +494,7 @@ QPushButton#Ghost:hover {{
 }}
 QPushButton#Play {{
     background-color: {PLAY_BG};
-    border-color: {OK};
+    border-color: {PLAY_BG};
     color: {PLAY_TEXT};
     font-weight: 600;
 }}
@@ -755,7 +840,7 @@ QLabel#HoverHud {{
 """
 
 
-def apply_theme(app, key: str = "deepblue") -> str:
+def apply_theme(app, key: str = DEFAULT_THEME) -> str:
     """启动时装配：Fusion 风格 + 字号 + 指定主题的样式表。返回实际生效的主题键。
 
     启动时先用默认主题铺一遍（避免窗口还没建好就是一片系统默认灰），主窗口随后
@@ -774,4 +859,4 @@ def mono_font(size: int = 9) -> QtGui.QFont:
 
 # 导入时就把默认主题装上：模块顶层的那些颜色名（BG/PANEL/TEXT…）与 QSS
 # 需要有值，其它模块一 import 就能直接用。
-_install("deepblue")
+_install(DEFAULT_THEME)

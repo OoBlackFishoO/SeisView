@@ -821,6 +821,23 @@ class _PaperAxis(pg.AxisItem):
     def tickValues(self, minVal, maxVal, size):
         """补上轴两端的刻度值；已经落在端点上的不重复添加。"""
         levels = super().tickValues(minVal, maxVal, size)
+        if (levels and self._tickSpacing is None and self.orientation in ("bottom", "top")
+                and size > 0 and maxVal > minVal):
+            # Pixel spacing alone ignores the physical font at print DPI. Keep
+            # evenly spaced major ticks and retain zero on centered sections.
+            step, values = levels[0]
+            if len(values) > 1 and step > 0:
+                metrics = QtGui.QFontMetricsF(self.style.get("tickFont") or QtGui.QFont())
+                labels = self.tickStrings(values, self.autoSIPrefixScale * self.scale, step)
+                widths = [metrics.horizontalAdvance(label) for label in labels]
+                anchor = min(range(len(values)), key=lambda i: abs(values[i]))
+                pitch = size * step / (maxVal - minVal)
+                for stride in range(1, len(values) + 1):
+                    start = anchor % stride
+                    neighbors = zip(widths[start::stride], widths[start+stride::stride])
+                    if all((a+b)/2 + .5*metrics.height() <= pitch*stride for a, b in neighbors):
+                        levels = [(step, values[start::stride]), *levels[1:]]
+                        break
         if self._samples and levels:
             # 时间采样轴只有整数点。默认略过左上角的 0，避免与顶部负距离重叠。
             end = max(0, math.floor(max(minVal, maxVal)))
@@ -885,6 +902,26 @@ class _PaperAxis(pg.AxisItem):
                     break
                 out.pop(inner)
         return out
+
+
+def common_tick_width(options, ranges, height):
+    """Reserve one width for different time scales above/below a shared X axis."""
+    font = _figure_font(options, "png")
+    metrics = QtGui.QFontMetricsF(font)
+    widest = 0.
+    axis = _PaperAxis(options.y_numbers_side, samples=options.sample_axis,
+                      force_edges=options.y_edge_ticks)
+    try:
+        axis.setStyle(tickFont=font)
+        for lo, hi in ranges:
+            step = _explicit_tick(options.y_tick_major, hi-lo)
+            axis.setTickSpacing(levels=[(step, 0.)] if step else None)
+            for pitch, values in axis.tickValues(lo, hi, height)[:1]:
+                for text in axis.tickStrings(values, 1., pitch):
+                    widest = max(widest, metrics.horizontalAdvance(text))
+    finally:
+        axis.deleteLater()
+    return math.ceil(widest) + 2
 
 
 def _figure_plot(options: ExportFigureOptions, px_w: int,
@@ -1135,11 +1172,11 @@ def _refresh_plot_matrices(plot: pg.PlotWidget) -> None:
     """
     pi = plot.getPlotItem()
     pi.getViewBox().updateMatrix()
-    for pos in ((5, 1), (2, 5)):
-        try:
-            cbar = pi.layout.itemAt(*pos)
-        except Exception:                        # pragma: no cover
-            cbar = None
+    layout = pi.layout
+    for row, col in ((5, 1), (2, 5)):
+        if row >= layout.rowCount() or col >= layout.columnCount():
+            continue
+        cbar = layout.itemAt(row, col)
         if isinstance(cbar, pg.PlotItem):
             cbar.getViewBox().updateMatrix()
 

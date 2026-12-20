@@ -13,15 +13,10 @@
 import os
 
 from PyInstaller.utils.hooks import collect_submodules
-from PyInstaller.building.splash import Splash
 
 HERE = os.path.abspath(os.getcwd())
 
 ICON = os.path.join("assets", "seisview.ico")
-
-# bootloader 启动画面：双击 exe 后、Python 与 PySide6 还没加载完就先把这张图显示出来，
-# 补上“进程已启动但主界面还没出现”的空窗期。图片里的文字是静态的。
-SPLASH_IMG = os.path.join("assets", "splash.png")
 
 # exe 的版本资源：PyInstaller 的 version= 要的是**文件路径**（写成 "0.4.0" 会被当成路径去
 # 找文件而报错）。资源内容见 assets/version_info.txt —— 里面的版本号要与
@@ -66,8 +61,7 @@ a = Analysis(
     ["main.py"],
     pathex=[HERE],
     binaries=[],
-    datas=[(ICON, "assets"), (os.path.join("assets", "seisview.png"), "assets"),
-           (SPLASH_IMG, "assets")],
+    datas=[(ICON, "assets"), (os.path.join("assets", "seisview.png"), "assets")],
     hiddenimports=HIDDEN,
     hookspath=[],
     hooksconfig={},
@@ -78,20 +72,10 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-# 启动画面必须在 EXE 之前建好；它的 tk 资源要同时进 EXE 与 COLLECT。
-splash = Splash(
-    SPLASH_IMG,
-    binaries=a.binaries,
-    datas=a.datas,
-    always_on_top=True,
-    center="default",
-)
-
+# The Qt splash starts only after file routing and the user's startup preference.
 exe = EXE(
     pyz,
     a.scripts,
-    splash,
-    splash.binaries,
     exclude_binaries=True,
     name="SeisView",
     debug=False,
@@ -108,7 +92,6 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    splash.binaries,
     strip=False,
     upx=False,
     name="SeisView",

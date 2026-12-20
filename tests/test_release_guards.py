@@ -313,7 +313,9 @@ class ReleaseGuardTest(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         spec = (root / "seisview.spec").read_text("utf-8")
         self.assertEqual(spec.count('"pyqtgraph.exporters"'), 1)
-        self.assertIn('(SPLASH_IMG, "assets")', spec)
+        self.assertNotIn("splash = Splash(", spec)
+        self.assertIn('(ICON, "assets")', spec)
+        self.assertTrue((root / "seisview" / "startup.py").is_file())
 
         req = (root / "requirements.txt").read_text("utf-8")
         self.assertIn("pyqtgraph>=0.14", req)

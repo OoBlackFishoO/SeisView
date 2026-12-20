@@ -284,7 +284,10 @@ class ProofCanvas(QtWidgets.QWidget):
             dy = clamp(dy, -min(ay, by), 1-max(ay, by))
             return replace(m, a=(ax+dx, ay+dy), b=(bx+dx, by+dy))
         if handle == "lens":
-            return replace(m, center=(m.center[0]+dx, m.center[1]+dy)).fit(aspect)
+            # Fit only the lens. Recomputing a circular source from its center
+            # would move its sampling corners a little on every drag.
+            lens = replace(m, center=(m.center[0]+dx, m.center[1]+dy)).fit(aspect)
+            return replace(m, center=lens.center)
         if m.kind == "arrow":
             other = m.a if handle else m.b
             if abs(x-other[0])*area.width()+abs(y-other[1])*area.height() < 5:

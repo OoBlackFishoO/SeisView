@@ -16,7 +16,6 @@ from PySide6 import QtCore, QtWidgets
 from . import loaders, tasks
 from .loaders import LoadCancelled, LoadError
 from .models import Dataset
-from .sample import build_sample_volume
 from .volume import (SeisVolume, compare_plan, compare_refusal, compare_summary,
                      volume_rank)
 from .widgets import ArrayViewDialog, VariableChoiceDialog, ask_axis_order
@@ -27,6 +26,57 @@ MAX_DATASETS = 3
 
 # 超过这个体量、且 SEG-Y 用不了零拷贝视图时，载入前先问一句
 LARGE_LOAD_BYTES = int(1.5 * 1024 ** 3)
+
+
+def read_samples(path, key, roles, scales, extra, ctx, report):
+    """Read on a worker with no references to Qt widgets."""
+    arr = loaders.load_array(path, key, progress=report, cancel=ctx.cancelled)
+    ctx.check()
+    name = f"{Path(path).stem}·{key}"
+    dt, dx, ds = scales
+    if arr.ndim < 2:
+        arr = np.asarray(arr).ravel().astype(np.float32, copy=False)
+        roles = ["time"]
+    return loaders.build_volume(name, arr, roles, dt=dt, dx=dx, ds=ds,
+                                meta=dict(extra.get("meta", {})))
+
+
+def restore_sources(saved, defaults, ctx):
+    """Read the whole group before touching the workspace. Cancellation discards the group."""
+    result = []
+    entries = saved.entries[:MAX_DATASETS]
+    for i, entry in enumerate(entries):
+        ctx.check()
+        path = entry.path
+        label = f"恢复 {i+1}/{len(entries)}　{Path(path).name}"
+
+        def report(frac, text):
+            ctx.report((i + frac) / len(entries), label + (f"\n{text}" if text else ""))
+
+        report(0., "正在检查文件…")
+        try:
+            if not entry.exists() or (entry.fingerprint and entry.fingerprint != loaders.source_version(path)):
+                continue
+            infos = loaders.list_variables(path)
+            ctx.check()
+            info = next((v for v in infos if v.key == entry.key), None)
+            if not info or info.ndim > 3:
+                continue
+            roles = info.roles or (["time"] if info.ndim < 2 else
+                                   loaders.get_axis_memory(f"{loaders.file_fingerprint(path)}:{entry.key}"))
+            if not roles or len(roles) != max(1, info.ndim):
+                continue
+            extra = loaders.load_meta(path, entry.key)
+            scales = entry.scales or tuple(extra.get(name) or fallback
+                                           for name, fallback in zip(("dt", "dx", "ds"), defaults))
+            vol = read_samples(path, entry.key, roles, scales, extra, ctx, report)
+            result.append((i, entry, infos, vol))
+        except (LoadCancelled, tasks.Cancelled):
+            raise tasks.Cancelled() from None
+        except Exception:
+            _LOG.warning("跳过不能恢复的数据 %s", Path(path).name, exc_info=True)
+    ctx.check()
+    return result
 
 
 class DatasetService:
@@ -249,46 +299,15 @@ class DatasetService:
         全在主线程跑时窗口会变成"未响应"，用户只能等或强杀。这里复用
         :mod:`seisview.tasks` 的"后台算 + 主线程泵事件"，并提供取消入口。
         """
-        name = f"{Path(path).stem}·{key}"
-        meta = dict(extra.get("meta", {}))
-
         def work(ctx):
-            ctx.report(0.02, "正在读取变量…")
-            arr = loaders.load_array(path, key,
-                                     progress=ctx.report,
-                                     cancel=ctx.cancelled)
-            ctx.check()
-            ctx.report(0.92, "正在规范化维度…")
-            vol = loaders.build_volume(name, arr, roles,
-                                       dt=dt, dx=dx, ds=ds, meta=meta)
-            ctx.report(1.0, "")
-            return vol
+            return read_samples(path, key, roles, (dt, dx, ds), extra, ctx, ctx.report)
 
         return tasks.run_offthread(work, parent=self.host, label="正在载入数据…")
 
-    def build_variable_vol(self, path: str, key: str,
-                           info=None, silent: bool = False) -> SeisVolume | None:
-        """把 ``path`` 里的 ``key`` 读成规范化 (S,R,T) 体数据（只读，不装配）。
-
-        ``silent=True`` 用于**启动时还原上次会话**：一律不弹框 —— 轴序用以前记下的，
-        没记过就返回 None（这一份跳过）。启动路径上任何模态框都会把用户堵在那里。
-        """
-        host = self.host
-        if info is None:
-            info = host.table.info_of_key(key)
-        if info is None:
-            return None
-        if len(info.shape) <= 1:
-            return self.build_trace_vol(path, key, info, silent=silent)
-        if len(info.shape) > 3:
-            host._error("暂不支持", f"变量 {key} 是 {len(info.shape)} 维，无法载入。")
-            return None
-        if min(info.shape, default=0) <= 0:
-            host._error("数据为空",
-                        f"变量 {key} 的形状 {' × '.join(map(str, info.shape))} "
-                        "含 0 长度维度，无法载入。")
-            return None
-
+    def resolve_roles(self, path, info, silent=False):
+        host, key = self.host, info.key
+        if info.ndim <= 1:
+            return ["time"], False
         fingerprint = f"{loaders.file_fingerprint(path)}:{key}"
         remember = False
         if info.roles:
@@ -314,6 +333,36 @@ class DatasetService:
                 if len(roles) != len(info.shape):
                     host._error("轴序不完整", "每一个维度都需要指定一个物理含义。")
                     return None
+
+        return roles, remember
+
+    def build_variable_vol(self, path: str, key: str,
+                           info=None, silent: bool = False) -> SeisVolume | None:
+        """把 ``path`` 里的 ``key`` 读成规范化 (S,R,T) 体数据（只读，不装配）。
+
+        ``silent=True`` 用于**启动时还原上次会话**：一律不弹框 —— 轴序用以前记下的，
+        没记过就返回 None（这一份跳过）。启动路径上任何模态框都会把用户堵在那里。
+        """
+        host = self.host
+        if info is None:
+            info = host.table.info_of_key(key)
+        if info is None:
+            return None
+        if len(info.shape) <= 1:
+            return self.build_trace_vol(path, key, info, silent=silent)
+        if len(info.shape) > 3:
+            host._error("暂不支持", f"变量 {key} 是 {len(info.shape)} 维，无法载入。")
+            return None
+        if min(info.shape, default=0) <= 0:
+            host._error("数据为空",
+                        f"变量 {key} 的形状 {' × '.join(map(str, info.shape))} "
+                        "含 0 长度维度，无法载入。")
+            return None
+
+        resolved = self.resolve_roles(path, info, silent)
+        if resolved is None:
+            return None
+        roles, remember = resolved
 
         # SEG-Y 的 dt / 道距来自道头；非 SEG-Y 用界面上的当前值做默认
         extra = loaders.load_meta(path, key)
@@ -349,7 +398,7 @@ class DatasetService:
             return None
 
         if remember:
-            loaders.set_axis_memory(fingerprint, roles)
+            loaders.set_axis_memory(f"{loaders.file_fingerprint(path)}:{key}", roles)
         return vol
 
     def load_sample(self) -> None:
@@ -357,18 +406,25 @@ class DatasetService:
         if not host.btn_sample.isEnabled():     # _busy 里的 processEvents 可能重入
             return
         host.btn_sample.setEnabled(False)
-        host.src_path = ""
-        host.file_label.setText("示例数据")
-        host.table.fill([])
-        host.btn_load.setEnabled(False)
         try:
-            with self._busy("正在准备示例数据…"):
-                vol = build_sample_volume()
+            def generate(ctx):
+                from .sample import build_sample_volume
+                return build_sample_volume()
+
+            try:
+                vol = tasks.run_offthread(generate, parent=host, label="正在准备示例数据…")
+            except tasks.Cancelled:
+                host.status.setText("已取消载入示例。")
+                return
+            host.src_path = ""
+            host.file_label.setText("示例数据")
+            host.table.fill([])
+            host.btn_load.setEnabled(False)
             self.install_primary(vol, "", "示例", show_3d=host._show_3d_on_open)
             host.src_info.setText(
                 f"示例数据　{vol.ns} 炮 × {vol.nr} 检波点 × {vol.nt} 采样\n"
                 f"dt {vol.dt * 1000:g} ms")
-            host.status.setText("已载入示例数据。")
+            host.status.setText("点剖面查看单道波形，或点「播放」逐炮浏览示例。")
         finally:
             host.btn_sample.setEnabled(True)
 
@@ -376,6 +432,7 @@ class DatasetService:
     def clear_data(self) -> None:
         """清空数据状态；界面复位交给宿主的 ``_reset_ui_after_clear``。"""
         host = self.host
+        host.btn_focus.setChecked(False)
         host._stop()
         host._stop_layout_anim()
         host._stop_all_size_anims()       # 面板/树马上要销毁，别让旧动画继续摸它们
@@ -525,6 +582,7 @@ class DatasetService:
     def after_dataset_change(self, animate_layout: bool = True) -> None:
         """数据集合发生变化后统一收尾。"""
         host = self.host
+        host.btn_focus.setChecked(False)
         host._stop()
         host.tools.pending = None
         host.tools.seek_timer.stop()
@@ -545,8 +603,11 @@ class DatasetService:
             self.sync_dimensional_defaults()
             host.btn_export.setEnabled(True)
             host.btn_clear.show()
+            host.btn_focus.show()
             host.btn_export.show()
-            host._remember_session()           # 数据变了就更新"上次的会话"
+            if host.router:
+                host.router.publish([d.path for d in host.datasets])
+            host._remember_session()
             host.trace_view.clear()
             if host._content_shown.get("right"):
                 host._ensure_view3d()          # 三维数据/面板要显示时才建 GL 控件

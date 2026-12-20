@@ -7,8 +7,6 @@ import sys
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 
-from .sample import build_sample_volume
-
 
 def run(win, folder):
     app = QtWidgets.QApplication.instance()
@@ -78,13 +76,44 @@ def run(win, folder):
     try:
         log("frozen", getattr(sys, "frozen", False), app.platformName(), win.screen().size(), "DPR", win.devicePixelRatioF())
         assert app.platformName() == "windows" and win.windowHandle().isExposed()
-        win._install_primary(build_sample_volume(), "", "demo")
+        assert win.btn_sample.isVisible() and win.btn_compare_sample.isVisible()
+        assert win.welcome_settings.isVisible() and not win.body_split.isVisible()
+        capture("welcome")
+        win.btn_compare_sample.click()
         settle(650)
+        assert len(win.datasets) == 2
+        assert win.left_wrap.isVisible() and not win.slice_empty.isVisible()
+        assert np.array_equal(win.datasets[0].vol.data * 2, win.datasets[1].vol.data)
+        capture("comparison")
+        win.clear_data()
+        settle()
+        win.btn_sample.click()
+        settle(650)
+        assert len(win.datasets) == 1
+        log("sample comparison and single volume passed")
         if "right" in win._layout_vis():
             win._toggle_content("right")
             settle()
         log("layout", win._layout_vis())
+        for control in (win.speed_combo, win.slice_slider, win.btn_play, win.chk_loop):
+            assert control.width() >= min(control.minimumSizeHint().width(), control.maximumWidth()), control
+        assert win.slice_slider.rect().contains(win.slice_slider.editor.geometry())
+        log("transport rows", 1 + int(win.tools.wrapped), "track", win.playhead.width())
         capture("initial")
+        before = win.body_split.sizes()
+        win.btn_focus.click()
+        settle()
+        assert win.slice_holder.isVisible() and not win.left_wrap.isVisible()
+        assert not win.trace_holder.isVisible() and win.btn_play.isVisible()
+        capture("focus")
+        win.btn_focus.click()
+        settle()
+        assert win.trace_holder.isVisible() and win.body_split.sizes() == before
+        win.target_index.setValue(7)
+        win.slice_slider.editor.setValue(5)
+        settle()
+        assert win.pos["shot"] == 5 and win.pos["recv"] == 7
+        log("focus restored", before, "S", win.pos["shot"], "R", win.pos["recv"])
         exercise(False)
         win._toggle_content("right")
         settle(750)
@@ -146,8 +175,26 @@ def run(win, folder):
         d._on_content()
         d.show()
         settle(500)
-        d.sheet.shapes.button(1).click()
-        settle(450)
+        assert not d.sheet.share_axes.isChecked()
+        for i in (0, 3, 2, 1):
+            d.sheet.shapes.button(i).click()
+            if i == 3:
+                d.sheet.share_axes.click()
+            settle(400)
+            opt = d.figure_options()
+            name = "%dx%d" % d.sheet.shape()
+            assert not d.studio.canvas.image.isNull() and d.auto_font.isChecked()
+            log("layout", name, "size", opt.width_mm, opt.height_mm, "pt", opt.font_pt)
+            if i:
+                assert "共享" in d.studio.note.text()
+                areas = [rect for rect, _ in d.studio.canvas.panels.values()]
+                assert len(areas) == d.sheet.shape()[0]*d.sheet.shape()[1]
+                log("shared", d.studio.note.text(), len(areas))
+            if i in (2, 3):
+                d.path_edit.setText(str(folder / (name + ".png")))
+                output, = win.export_service.export_figures(d, lambda *_: None)
+                assert Path(output).stat().st_size > 1000
+        d.path_edit.setText(str(folder / "demo.png"))
         d.studio.refresh()
         log("pair colorbar", d.figure_options().colorbar, d.studio.canvas.message, d.studio.canvas.image.size())
         d.grab().save(str(folder / "figure.png"))

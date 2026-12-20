@@ -10,7 +10,7 @@ import numpy as np
 from . import render, view2d
 from .display_pipeline import DisplayPipeline
 from .export import ExportError
-from .figure_options import FIGURE_TEXT
+from .figure_options import FIGURE_TEXT, PANEL_GAP_EM, PANEL_LETTER_EM
 from .figure_marks import Rect, draw_mark, plot_area, section_pixels
 from .volume import display_face, shared_clim, residual_limits
 
@@ -19,6 +19,26 @@ LAYOUTS = ((1, 1), (1, 2), (1, 3), (2, 2))
 
 def selected(dlg):
     return getattr(dlg, "sheet", None) is not None and dlg.sheet.active()
+
+
+def shared_axes(dlg, opt):
+    """Share X down columns and Y across rows only on matching physical grids."""
+    sheet = dlg.sheet
+    if not sheet.active() or not sheet.share_axes.isChecked():
+        return False, False
+    rows, cols = sheet.shape()
+    xs, ys = [], []
+    for index, shot in sheet.cells():
+        vol = dlg._entries[index]["vol"]
+        extent, x, y, _ = opt.section_axes(vol, "shot", shot)
+        # Unconfirmed header geometry cannot establish common receiver coordinates.
+        source = index if vol.meta.get("geometry_known") is False else None
+        xs.append((x, extent[:2], vol.nr, vol.dx, source))
+        ys.append((y, extent[2:], vol.nt, vol.dt))
+    # The residual inherits A's grid, subject to the stricter validation below.
+    share_x = rows > 1 and xs[:cols] == xs[cols:]
+    share_y = all(len(set(ys[i:i+cols])) == 1 for i in range(0, len(ys), cols))
+    return share_x, share_y
 
 
 def validate(host, dlg):
@@ -85,6 +105,47 @@ def _bar(p, area, opt, cmap, limits, label):
             p.restore()
 
 
+def _shared_tile(plot, dest, row, col, rows, cols, shared, opt):
+    """Reallocate the space freed by inner labels equally among the data rectangles."""
+    share_x, share_y = shared
+    item = plot.getPlotItem()
+
+    def span(i, count, size, before, after, horizontal):
+        # Each outer edge keeps the user's choice of title and number side.
+        # Only remove the text, not the axis line or its ticks.
+        saved = []
+        for side, outside in ((before, i == 0), (after, i == count - 1)):
+            axis = item.getAxis(side)
+            length = axis.width() if horizontal else axis.height()
+            keep = max(0, axis.style["tickLength"])
+            if horizontal and length:
+                # Leave room for the first/last number on the perpendicular axis.
+                keep = max(keep, 1.45 * opt.font_px() - view2d._figure_margin(opt))
+            freed = max(0, length - keep)
+            saved.append(freed)
+            if not outside and length:
+                axis.showLabel(False)
+                axis.setStyle(showValues=False)
+                (axis.setWidth if horizontal else axis.setHeight)(length - freed)
+        inner = size - sum(saved) / count
+        start = i * inner + (saved[0] if i else 0)
+        end = (i+1) * inner + saved[0] + (saved[1] if i == count-1 else 0)
+        return round(start) - i*size, round(end) - round(start)
+
+    if share_y:
+        dx, width = span(col, cols, dest.width(), "left", "right", True)
+        dest.translate(dx, 0)
+        dest.setWidth(width)
+    if share_x:
+        dy, height = span(row, rows, dest.height(), "top", "bottom", False)
+        dest.translate(0, dy)
+        dest.setHeight(height)
+    plot.resize(dest.size().toSize())
+    item.layout.activate()
+    view2d._refresh_plot_matrices(plot)
+    view2d._fit_tick_labels(plot, opt)
+
+
 def _paint(painter, host, dlg, opt, cells, quick):
     w, h = opt.pixel_size()
     rows, cols = dlg.sheet.shape()
@@ -117,7 +178,7 @@ def _paint(painter, host, dlg, opt, cells, quick):
     font.setPixelSize(f)
     painter.setFont(font)
     painter.setPen(QtGui.QPen(QtGui.QColor("#171717"), max(1., opt.line_width_px()*.65)))
-    pad = max(3, round(.65*f))
+    pad = max(3, round(PANEL_GAP_EM*f))
     page = QtCore.QRectF(pad, pad, w-2*pad, h-2*pad)
     if opt.title:
         header = QtCore.QRectF(page.x(), page.y(), page.width(), 1.8*f)
@@ -144,13 +205,19 @@ def _paint(painter, host, dlg, opt, cells, quick):
             bar.setLeft(page.right())
         _bar(painter, bar, opt, cmap, limits, label)
     cw = int((page.width()-(cols-1)*pad)/cols)
-    mark_height = round(1.4*f)
+    mark_height = round(PANEL_LETTER_EM*f)
     ch = int((page.height()-(rows-1)*pad)/rows) - mark_height
     if cw < f*8 or ch < f*7:
         raise ExportError("图幅太小，请增大宽高或减小字号。")
     tile = replace(opt, width_mm=cw*25.4/opt.dpi, height_mm=ch*25.4/opt.dpi,
                    colorbar=False, title="")
+    shared = shared_axes(dlg, opt)
     panels = [*cells, cells[0]] if residual else cells
+    tick_width = None
+    if shared[0]:
+        ranges = {opt.section_axes(host.datasets[k].vol, "shot", shot)[0][2:] for k, shot in cells}
+        if len(ranges) > 1:
+            tick_width = view2d.common_tick_width(tile, ranges, ch)
     for n, (k, shot) in enumerate(panels):
         ds = host.datasets[k]
         extent, xlabel, ylabel, _ = opt.section_axes(ds.vol, "shot", shot)
@@ -174,11 +241,16 @@ def _paint(painter, host, dlg, opt, cells, quick):
             plot = view2d.build_slice_figure(data, extent, cmap, bounds, x, y,
                                              options=tile, out_fmt=dlg.fmt(), title="")
         try:
-            left = page.x() + (n % cols)*(cw+pad)
-            top = page.y() + (n // cols)*(ch+mark_height+pad)
-            painter.drawText(QtCore.QRectF(left+f, top, cw-f, mark_height),
-                             QtCore.Qt.AlignmentFlag.AlignVCenter, f"({chr(97+n)})")
-            dest = QtCore.QRectF(left, top+mark_height, cw, ch)
+            row, col = divmod(n, cols)
+            dest = QtCore.QRectF(page.x() + col*(cw+pad),
+                                 page.y() + row*(ch+mark_height+pad) + mark_height, cw, ch)
+            if tick_width is not None:
+                plot.getAxis(opt.y_numbers_side).setStyle(autoExpandTextSpace=False, tickTextWidth=tick_width)
+                plot.getPlotItem().layout.activate()
+            if any(shared):
+                _shared_tile(plot, dest, row, col, rows, cols, shared, tile)
+            letter = QtCore.QRectF(dest.x()+f, dest.y()-mark_height, dest.width()-f, mark_height)
+            painter.drawText(letter, QtCore.Qt.AlignmentFlag.AlignVCenter, f"({chr(97+n)})")
             painter.save()
             try:
                 painter.setClipRect(dest)

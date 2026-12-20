@@ -129,3 +129,42 @@ FIGURE_PRESETS = {
         width_mm=254, height_mm=142.9, dpi=192, font_pt=18, line_width_pt=1.5,
         colorbar_label=True)),
 }
+
+
+# The montage leaves these margins in units of the final font size.
+PANEL_GAP_EM = .65
+PANEL_LETTER_EM = 1.4
+
+
+def panel_typography(width_mm, height_mm, shape, *, title=False, bar=None, bar_label=False):
+    '''Choose type and stroke in physical units, independent of proof resolution.
+
+    Interpolate between the single-column, double-column and widescreen styles.
+    Limit the effective width for very short panels to the 16:9 aspect ratio.
+    '''
+    rows, cols = shape
+    column, paper, slides = (FIGURE_PRESETS[k][1] for k in ("column", "paper", "slides"))
+
+    def interpolate(width, height):
+        size = min(width, height * 16 / 9)
+        a, b = (column, paper) if size <= paper.width_mm else (paper, slides)
+        fraction = (size - a.width_mm) / (b.width_mm - a.width_mm)
+        font = a.font_pt + fraction * (b.font_pt - a.font_pt)
+        stroke = a.line_width_pt + fraction * (b.line_width_pt - a.line_width_pt)
+        return round(max(5., min(24., font)), 1), round(max(.3, min(3., stroke)), 1)
+
+    base = interpolate(width_mm / cols, height_mm / rows)
+    if shape == (1, 1):
+        return base
+    # Estimate the shared margins once using the initial size. Start from the
+    # page dimensions on every edit so switching layouts never compounds scale.
+    em = base[0] * 25.4 / 72
+    width = width_mm - (cols + 1) * PANEL_GAP_EM * em
+    height = height_mm - ((rows + 1) * PANEL_GAP_EM + rows * PANEL_LETTER_EM) * em
+    if title:
+        height -= 1.8 * em
+    if bar == "bottom":
+        height -= (4.1 if bar_label else 2.65) * em
+    elif bar == "right":
+        width -= (6.7 if bar_label else 5.2) * em  # allow for numeric labels
+    return interpolate(width / cols, height / rows)

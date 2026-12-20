@@ -121,6 +121,8 @@ class GuiWiringTest(unittest.TestCase):
 
     def test_left_empty_hint_follows_rail_keys(self) -> None:
         """侧栏空状态：``hasattr`` 必须查宿主，否则引导文案永远不出现。"""
+        self.assertFalse(self.win.left_wrap.isVisible())
+        install(self.win, synthetic_volume())
         keys_before = list(self.win._rail_keys)
         try:
             self.win._rail_keys = []
@@ -134,6 +136,8 @@ class GuiWiringTest(unittest.TestCase):
     # ---------------------------------------------------------- 分屏 / 浮窗
     def test_capsule_uses_reset_button_instead_of_split(self) -> None:
         """「分屏」入口已移入设置：胶囊右侧改为复位布局的刷新键。"""
+        self.assertFalse(self.win.capsule.isVisible())
+        install(self.win, synthetic_volume())
         self.assertFalse(hasattr(self.win.capsule, "split_btn"))
         self.assertTrue(self.win.capsule.reset_btn.isVisible())
         self.win.capsule.reset_btn.click()      # 不应抛异常

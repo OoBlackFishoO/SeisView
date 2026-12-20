@@ -8,7 +8,7 @@ from PySide6 import QtCore, QtWidgets
 
 from . import loaders
 from .settings_cards import SettingsCards
-from .widgets import WheelSafeComboBox
+from .widgets import MarkedCheckBox, WheelSafeComboBox
 from .volume import compare_plan, compare_refusal
 
 
@@ -20,6 +20,22 @@ class Selection:
     scales: tuple
     remember: bool
 
+    def preview(self):
+        # Use just the shape for comparison, including before a new-window handoff.
+        shape = self.info.shape or (1,)
+        return loaders.build_volume(self.info.key, np.broadcast_to(np.uint8(0), shape), self.roles)
+
+    def packet(self):
+        return dict(key=self.info.key, shape=list(self.info.shape), roles=list(self.roles),
+                    scales=list(self.scales), remember=self.remember)
+
+    @classmethod
+    def unpack(cls, infos, spec):
+        info = next((v for v in infos if v.key == spec["key"] and list(v.shape) == spec["shape"]), None)
+        if info is None:
+            raise loaders.LoadError("文件或所选变量已发生变化，请重新打开。")
+        return cls(infos, info, spec["roles"], tuple(spec["scales"]), spec["remember"])
+
 
 class ImportRow:
     def __init__(self, grid, row, host, path, infos):
@@ -27,7 +43,7 @@ class ImportRow:
         self.path = path
         self.variable = WheelSafeComboBox()
         self.axes = WheelSafeComboBox()
-        self.variable.setMinimumWidth(170)
+        self.variable.setMinimumWidth(208)
         self.variable.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.variable.setMinimumContentsLength(11)
         for info in sorted(infos, key=lambda v: -v.ndim):
@@ -84,21 +100,34 @@ class BatchImport(QtWidgets.QDialog):
         title = QtWidgets.QLabel("核对变量和采样标尺")
         title.setObjectName("Title")
         layout.addWidget(title)
-        layout.addWidget(QtWidgets.QLabel("S 炮点    R 检波点    T 时间    ·    轴序按原始维度填写。无道头时使用当前标尺作为初值。"))
+        guide = QtWidgets.QLabel("S 炮点　 R 检波点　 T 时间")
+        guide.setObjectName("Hint")
+        guide.setToolTip("轴序按原始维度填写。无道头时使用当前标尺作为初值。")
+        layout.addWidget(guide)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         frame = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(frame)
         grid.setVerticalSpacing(12)
+        grid.setColumnStretch(1, 1)
         for col, label in enumerate(("文件", "变量与形状", "轴序", "dt (ms)", "dx (m)", "ds (m)", "轴序来源")):
             grid.addWidget(QtWidgets.QLabel(label), 0, col)
         self.rows = [ImportRow(grid, i + 1, host, path, infos) for i, (path, infos) in enumerate(sources)]
         scroll.setWidget(frame)
         scroll.setMinimumHeight(frame.sizeHint().height() + 24)
         layout.addWidget(scroll)
-        self.remember = QtWidgets.QCheckBox("记住这些变量的轴序，以便下次恢复")
+        actions = QtWidgets.QHBoxLayout()
+        self.remember = MarkedCheckBox("记住轴序")
         self.remember.setChecked(True)
-        layout.addWidget(self.remember)
+        actions.addWidget(self.remember)
+        actions.addStretch()
+        self.share = QtWidgets.QPushButton("沿用首份标尺")
+        self.share.setAutoDefault(False)
+        self.share.setVisible(len(self.rows) > 1)
+        self.share.setToolTip("用第一行的采样间隔覆盖其余行的对应项，保留各自的变量与轴序。")
+        self.share.clicked.connect(self.share_scales)
+        actions.addWidget(self.share)
+        layout.addLayout(actions)
         self.note = QtWidgets.QLabel()
         self.note.setObjectName("Hint")
         layout.addWidget(self.note)
@@ -117,13 +146,21 @@ class BatchImport(QtWidgets.QDialog):
         self.validate()
         self.resize(min(host.screen().availableGeometry().width()-24, 1020), self.sizeHint().height())
 
+    def share_scales(self):
+        for row in self.rows[1:]:
+            for field in ("dt", "dx", "ds"):
+                source, target = getattr(self.rows[0], field), getattr(row, field)
+                if source.isEnabled() and target.isEnabled():
+                    with QtCore.QSignalBlocker(target):
+                        target.setValue(source.value())
+        self.validate()
+
     def validate(self):
         if any(r.axes.currentData() is None for r in self.rows):
             return
         selections = self.selections()
         # Validate with the live comparison rules, without reading any samples.
-        volumes = [loaders.build_volume(s.info.key, np.broadcast_to(np.uint8(0), s.info.shape), s.roles)
-                   for s in selections]
+        volumes = [s.preview() for s in selections]
         plan = compare_plan(volumes)
         self.submit.setEnabled(plan.ok)
         if not plan.ok:
@@ -133,7 +170,8 @@ class BatchImport(QtWidgets.QDialog):
         elif len({s.scales for s in selections}) > 1:
             self.note.setText("标尺不同，将按索引并排查看。数据不会自动重采样。")
         else:
-            self.note.setText("默认按索引联动。位置和幅值单位还需结合数据来源确认。")
+            self.note.clear()
+        self.note.setVisible(bool(self.note.text()))
 
     def selections(self):
         return [r.selection(self.remember.isChecked()) for r in self.rows]

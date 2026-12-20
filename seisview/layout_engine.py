@@ -998,6 +998,13 @@ class LayoutEngine:
             cw = max(0.0, float(self.host.width() - self.host.work_host.width() - left_w))
         if self.host.work_host.height() > 1 and self.host.height() > self.host.work_host.height():
             ch = float(self.host.height() - self.host.work_host.height())
+        # 播放栏在窄窗口中换行。按目标宽度算高度，避免切换布局时带入旧行数。
+        tools = self.host.tools
+        if tools.isVisible() and tools.height() <= self.host.workspace.height():
+            work_width = max(want_w, self.host.MIN_SIZE[0] - left_w - cw)
+            if self.host._user_size is not None:
+                work_width = self.host._user_size[0] - left_w - cw
+            ch += tools.height_at_width(work_width) - tools.height()
         # 当前构图**真正放不下**时的最小窗口（只用于用户尺寸锚的扩容判断）
         min_w = left_w + self.host._min_along(self.host.work_tree, True, shown, m) + cw
         min_h = self.host._min_along(self.host.work_tree, False, shown, m) + ch
@@ -1245,6 +1252,7 @@ class LayoutEngine:
         for k, panel in enumerate(self.host.panels):
             panel.slot = k
             self.host.slice_split.setStretchFactor(k, 1)
+        self.host._sync_empty_hint()
         if self.host.panels:
             # 显式给一次等分尺寸：不依赖之后某个时机才发生的布局遍历，
             # 免得"先空一帧再出现"看着像闪一下。
@@ -1254,13 +1262,18 @@ class LayoutEngine:
             # 于是面板刚插进来时按 sizeHint 排出来的那点偏差会被一直留着 ——
             # 三块里第三块总是窄一截，刷新键之外没有任何时机再去纠正它。
             self._equalize_slice_panels()
-        self.host._sync_empty_hint()
 
     def _sync_empty_hint(self) -> None:
-        """没有数据时把剖面区换成引导文字（有数据时换回真正的剖面）。"""
-        empty = not self.host.panels
-        self.host.slice_empty.setVisible(empty)
-        self.host.slice_split.setVisible(not empty)
+        """Switch the whole workspace without changing saved splitter or rail state."""
+        h = self.host
+        empty = not h.datasets
+        h.body_split.setVisible(not empty)
+        h.slice_empty.setVisible(empty)
+        h.btn_open.setVisible(not empty)
+        h.welcome_settings.setVisible(empty)
+        h.btn_recent.setText("最近文件" if empty else "最近")
+        if empty:
+            h.recent_shortcuts.refresh(h._recent_entries() if h.tools.persist else [])
 
     def _top_right_owner(self) -> str | None:
         """工作区**右上角**那块面板是谁 —— 悬浮胶囊压在它上面，标题行要给它让位。

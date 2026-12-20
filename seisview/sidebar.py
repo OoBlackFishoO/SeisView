@@ -9,12 +9,14 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, style
 from .dataset_service import MAX_DATASETS
+from .figure_assistant import AI_LABEL
 from .layout_config import KEY_PAIR, PANEL_ORDER
 from .volume import SLICE_LABELS
-from .widgets import (AppearanceDialog, FoldCard, PreferencesDialog,
-                      SegmentedControl, SplitDefaultsDialog, THREE_KEYS)
+from .preferences import PreferencesDialog
+from .widgets import FoldCard, SegmentedControl, THREE_KEYS
 
 _PERSIST_UI = not os.environ.get("SEISVIEW_NO_PERSIST")
+_SETTINGS_HINT = f"设置 · 外观、控制面板、默认布局、启动与窗口、{AI_LABEL}"
 
 
 class SidebarController:
@@ -56,62 +58,64 @@ class SidebarController:
         for key, card in self.host.cards.items():
             card.setVisible(key in keys)
         self.host.left_empty_hint.setText("当前数据仅有单道。" if self.host._rail_keys else
-                                          "在窗口设置中加入设置分组。")
+                                          "在设置的「控制面板」中选择分组。")
         self.host.left_empty_hint.setVisible(not keys)
         self.host._sync_source_picker()
 
-    def open_preferences(self) -> None:
-        """齿轮：打开「窗口设置」。外观与默认分屏在各自的子窗口里设置。"""
-        keys_before = list(self.host._rail_keys)
-        follow_before = self.host._follow_layout
-        dlg = PreferencesDialog(
-            self.host.GROUP_ORDER, self.host.GROUP_TITLES,
-            keys_before, follow_layout=follow_before, parent=self.host)
-        dlg.appearanceRequested.connect(self.open_appearance)
-        dlg.splitDefaultsRequested.connect(self.open_split_defaults)
-        accepted = dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted
-        keys = dlg.selected_keys() if accepted else keys_before
-        follow = dlg.follow_layout() if accepted else follow_before
-
-        # 去掉已不在轨道里的组的"当前高亮组"，免得高亮留在一个看不见的图标上
-        if self.host._active_group not in keys:
-            self.host._active_group = None
-        self.host._rail_keys = keys
-        self.host._sync_left_empty_hint()
-        self.host._sync_rail()
-
-        if follow != follow_before:
-            self.host._follow_layout = follow
-            self.host._save_ui_state()
-            if follow:
-                self.host._relayout_content(animate=False)   # 立刻按当前排版重算一次窗口
-            self.host.status.setText(
-                "窗口大小已设为" + ("跟随排版。" if follow else "仅放大。"))
-        elif keys != keys_before:
-            self.host.status.setText("窗口设置已更新。")
-
-    def open_appearance(self) -> None:
-        """「外观」子窗口：边选边预览，取消恢复，确定后持久化。"""
-        before = self.host._theme_key
-        dlg = AppearanceDialog(
-            before,
-            on_preview=lambda k: self.host.apply_theme_key(
-                k, persist=False, announce=False),
-            parent=self.host)
-        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            self.host.apply_theme_key(dlg.theme_key(), persist=True, announce=True)
-
-    def open_split_defaults(self) -> None:
-        """「默认布局」子窗口：确定后保存；恢复按钮清掉自定义默认。"""
-        dlg = SplitDefaultsDialog(self.host.layout_default_groups(),
-                                  parent=self.host, show_3d=self.host._show_3d_on_open)
-        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+    def set_appearance(self, theme, compact):
+        h = self.host
+        if (theme, compact) == (h._theme_key, h._compact):
             return
-        if dlg.restored():
-            self.host._on_restore_builtin_defaults()
-        else:
-            self.host._show_3d_on_open = dlg.show_3d.isChecked()
-            self.host.apply_layout_defaults(dlg.choices())
+        changed = compact != h._compact
+        h._compact = style.compact = compact
+        self.apply_theme_key(theme, persist=False, announce=False)
+        if changed:
+            for card in h.cards.values():
+                gap = 7 if compact else 11
+                card.layout().setContentsMargins(12, gap, 12, gap)
+                card.layout().setSpacing(4 if compact else 8)
+            if h._region_shown["left"]:
+                self._sync_left_min_width()
+
+    def open_preferences(self):
+        h = self.host
+        h._settings.sync()
+        original = h._theme_key, h._compact
+        dlg = PreferencesDialog(h.GROUP_ORDER, h.GROUP_TITLES, h._rail_keys,
+                                follow_layout=h._follow_layout, parent=h)
+        try:
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                self.set_appearance(*original)
+                return
+            h._rail_keys = dlg.selected_keys()
+            if h._active_group not in h._rail_keys:
+                h._active_group = None
+            h._sync_left_empty_hint()
+            h._sync_rail()
+            resize = dlg.follow_layout() and not h._follow_layout
+            h._follow_layout = dlg.follow_layout()
+            if _PERSIST_UI:
+                h._settings.setValue("startup/animate", dlg.animate.isChecked())
+                h._settings.setValue("startup/always_new", dlg.repeat.currentData())
+                h._settings.setValue("session/restore", dlg.restore.isChecked())
+                h._settings.setValue("ui/theme", h._theme_key)
+                h._settings.setValue("ui/compact_controls", h._compact)
+                h._settings.setValue("figure/endpoint", dlg.url.text().strip())
+                h._settings.setValue("figure/model", dlg.model.text().strip())
+                h._settings.sync()
+            if dlg.defaults.restored():
+                h._on_restore_builtin_defaults()
+            else:
+                h._show_3d_on_open = dlg.defaults.show_3d.isChecked()
+                if dlg.defaults.choices() != dlg.initial_layout:
+                    h.apply_layout_defaults(dlg.defaults.choices())
+                else:
+                    h._save_ui_state()
+                    h.status.setText("设置已保存。")
+            if resize:
+                h._relayout_content(animate=False)
+        finally:
+            dlg.deleteLater()
 
     def build_header(self):
         h = self.host
@@ -131,7 +135,7 @@ class SidebarController:
         h.fold_groups.clicked.connect(h._toggle_all_groups)
         row.addWidget(h.fold_groups)
         h.sidebar_settings = self._rail_button(28, 28, 18)
-        h.sidebar_settings.setToolTip("窗口设置")
+        h.sidebar_settings.setToolTip(_SETTINGS_HINT)
         h.sidebar_settings.clicked.connect(h.open_preferences)
         row.addWidget(h.sidebar_settings)
         return bar
@@ -165,7 +169,7 @@ class SidebarController:
         v.addWidget(self.host._rail_separator())
         self.host.btn_prefs = self.host._rail_button(28, 26, 18)
         self.host.btn_prefs.setIcon(QtGui.QIcon(icons.gear(18, style.TEXT_DIM)))
-        self.host.btn_prefs.setToolTip("窗口设置")
+        self.host.btn_prefs.setToolTip(_SETTINGS_HINT)
         self.host.btn_prefs.clicked.connect(self.host.open_preferences)
         v.addWidget(self.host.btn_prefs, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
         v.addStretch(1)
@@ -452,7 +456,8 @@ class SidebarController:
         if not _PERSIST_UI:
             self.host._group_expanded = dict(self.host.GROUP_DEFAULT)
             self.host._rail_keys = list(self.host.GROUP_ORDER)
-            self.host._theme_key = "deepblue"
+            self.host._theme_key = style.DEFAULT_THEME
+            self.host._compact = False
             self.host._follow_layout = True
             self.host._reset_layout_defaults()
             return
@@ -472,7 +477,11 @@ class SidebarController:
         keys = [k for k in raw.split(",") if k in self.host.GROUP_ORDER]
         self.host._rail_keys = keys
         # 主题（含 "system"）。认不出来的键在 style.set_theme 里会退回默认。
-        self.host._theme_key = str(s.value("ui/theme", "deepblue", type=str))
+        self.host._compact = s.value("ui/compact_controls", False, type=bool)
+        self.host._theme_key = str(s.value("ui/theme", style.DEFAULT_THEME, type=str))
+        # rc7 persisted the default even when the user never visited Appearance.
+        if self.host._theme_key == "deepblue" and not s.contains("ui/compact_controls"):
+            self.host._theme_key = style.DEFAULT_THEME
         # 窗口大小是否跟随右侧排版自动调整（默认开）
         self.host._follow_layout = bool(s.value("ui/follow_layout", True, type=bool))
         # 默认布局，旧配置曾用三视图预设的存在与否控制导入行为。
@@ -515,6 +524,8 @@ class SidebarController:
     def _save_ui_state(self) -> None:
         if not _PERSIST_UI:
             return
+        if self.host.independent:
+            return
         s = self.host._settings
         s.setValue("ui/left_visible", bool(self.host._region_shown.get("left", True)))
         s.setValue("ui/compact_sidebar", True)
@@ -522,7 +533,6 @@ class SidebarController:
             "1" if self.host.cards[k].is_expanded() else "0" for k in self.host.GROUP_ORDER))
         s.setValue("ui/rail_keys", ",".join(k for k in self.host.GROUP_ORDER
                                             if k in self.host._rail_keys))
-        s.setValue("ui/theme", self.host._theme_key)
         s.setValue("ui/follow_layout", bool(self.host._follow_layout))
         s.setValue("ui/show_3d_on_open", self.host._show_3d_on_open)
         s.setValue("ui/default3", self.host._default3_key)
@@ -546,14 +556,16 @@ class SidebarController:
         self.host._sync_color_scheme_hook()
         if before != style.current_theme():
             self.host._refresh_theme_widgets()
-        if persist:
-            self.host._save_ui_state()
+        if persist and _PERSIST_UI:
+            self.host._settings.setValue("ui/theme", self.host._theme_key)
+            self.host._settings.setValue("ui/compact_controls", self.host._compact)
+            self.host._settings.sync()
         if not announce:
             return
         label = style.theme_label(self.host._theme_key)
         if self.host._theme_key == style.SYSTEM_KEY:
             light = style.current_theme() == "paper"
-            label += f"（当前跟随到{'纸白' if light else '极夜黑'}）"
+            label += f"（当前跟随到{'纸白' if light else '石墨蓝'}）"
         self.host.status.setText(f"已切换主题：{label}")
 
     def _sync_color_scheme_hook(self) -> None:

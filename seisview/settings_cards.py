@@ -145,11 +145,12 @@ class SettingsCards:
         self.host.slice_slider = SliderRow("炮点 S", spin=True, inline=True)
         self.host.slice_slider.valueChanged.connect(self.host._on_slice_index)
         self.host.slice_slider.slider.hide()
-        lay.addWidget(self.host.slice_slider)
+        # The index editor shares the playback strip with the timeline.
 
         self.host.slice_info = QtWidgets.QLabel()
         self.host.slice_info.setObjectName("Hint")
         lay.addWidget(self.host.slice_info)
+        self.host.slice_info.hide()
 
     def _fill_density_card(self, card: FoldCard) -> None:
         """常用色带和对比度优先，按需展开色限和抽稀。"""
@@ -158,7 +159,7 @@ class SettingsCards:
         r1 = QtWidgets.QHBoxLayout()
         r1.setContentsMargins(0, 0, 0, 0)
         r1.setSpacing(8)
-        lab1 = QtWidgets.QLabel("色标")
+        lab1 = QtWidgets.QLabel("配色")
         lab1.setObjectName("Hint")
         self.host.cmap_combo = ColormapCombo()
         self.host.cmap_combo.setCurrentIndex(2)          # 默认红蓝，地震惯例

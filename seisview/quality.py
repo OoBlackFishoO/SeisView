@@ -46,6 +46,10 @@ def subtract(x, y):
 
 
 def window_stats(delta, bounds):
+    return _stats_labels(delta, bounds)[1]
+
+
+def _stats_labels(delta, bounds):
     (x0, x1), (y0, y1) = bounds
     rows, cols = delta.shape
     x0, y0 = max(0, int(np.floor(x0))), max(0, int(np.floor(y0)))
@@ -53,9 +57,10 @@ def window_stats(delta, bounds):
     region = delta[y0:y1, x0:x1]
     valid = region[np.isfinite(region)]
     if not valid.size:
-        return "视窗内无有效样本"
-    return (f"横轴 {x0}–{x1-1}    纵轴 {y0}–{y1-1}    有效点 {valid.size} / {region.size}"
-            f"    差值 RMS {np.sqrt(np.mean(valid**2)):.6g}    最大绝对差 {np.max(np.abs(valid)):.6g}")
+        return ("视窗内无有效样本",) * 2
+    summary = f"差值 RMS {np.sqrt(np.mean(valid**2)):.6g}    最大绝对差 {np.max(np.abs(valid)):.6g}"
+    details = f"横轴 {x0}–{x1-1}    纵轴 {y0}–{y1-1}    有效点 {valid.size} / {region.size}    {summary}"
+    return summary, details
 
 
 class DifferenceDialog(QtWidgets.QDialog):
@@ -94,7 +99,8 @@ class DifferenceDialog(QtWidgets.QDialog):
         self.heading = QtWidgets.QLabel()
         self.heading.setObjectName("Title")
         top.addWidget(self.heading, 1)
-        hint = QtWidgets.QLabel("滚轮缩放  ·  左键拖动平移  ·  三图联动")
+        hint = QtWidgets.QLabel("三图联动")
+        hint.setToolTip("滚轮缩放，左键拖动平移，双击恢复全图")
         hint.setObjectName("Hint")
         top.addWidget(hint)
         self.restore = QtWidgets.QPushButton("恢复全图")
@@ -160,7 +166,17 @@ class DifferenceDialog(QtWidgets.QDialog):
         self.stats = QtWidgets.QLabel()
         self.stats.setWordWrap(True)
         self.stats.setToolTip("按当前视窗覆盖的原始采样格统计，忽略非有限值。")
+        self.summary = QtWidgets.QLabel()
+        self.summary.setToolTip(self.stats.toolTip())
+        self.detail = QtWidgets.QPushButton("统计详情")
+        self.detail.setCheckable(True)
+        self.detail.setAutoDefault(False)
+        self.detail.toggled.connect(self.stats.setVisible)
+        self.detail.toggled.connect(self.summary.setHidden)
+        self.stats.hide()
+        bottom.addWidget(self.summary, 1)
         bottom.addWidget(self.stats, 1)
+        bottom.addWidget(self.detail)
         close = QtWidgets.QPushButton("关闭")
         close.clicked.connect(self.accept)
         bottom.addWidget(close)
@@ -179,6 +195,8 @@ class DifferenceDialog(QtWidgets.QDialog):
     def _select(self):
         self.timer.stop()
         self.stats.clear()
+        self.summary.clear()
+        self.detail.hide()
         self.delta = None
         for img in self.images:
             img.clear()
@@ -211,6 +229,7 @@ class DifferenceDialog(QtWidgets.QDialog):
         grid = (a.mode, a.pos[a.mode], a.vol.shape, a.vol.dt, a.vol.dx, a.vol.ds)
         self.pages.setCurrentIndex(0)
         self.restore.setEnabled(True)
+        self.detail.show()
         self._syncing = True
         try:
             for label, name, plot, img, array in zip(self.labels, titles, self.plots, self.images, arrays):
@@ -243,7 +262,9 @@ class DifferenceDialog(QtWidgets.QDialog):
 
     def _update_stats(self):
         if self.delta is not None:
-            self.stats.setText(window_stats(self.delta, self.views[0].viewRange()))
+            summary, stats = _stats_labels(self.delta, self.views[0].viewRange())
+            self.summary.setText(summary)
+            self.stats.setText(stats)
 
     def _click(self, event):
         if event.double() and event.button() == QtCore.Qt.MouseButton.LeftButton:

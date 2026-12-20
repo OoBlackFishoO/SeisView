@@ -303,7 +303,8 @@ class GuiRegressionTest(unittest.TestCase):
         orig_list = mw.DatasetService.list_variables
         orig_build = mw.DatasetService.build_variable_vol
         try:
-            info = VariableInfo(key="k", shape=(4, 6, 24), dtype="<f4", nbytes=2304)
+            info = VariableInfo(key="k", shape=(4, 6, 24), dtype="<f4", nbytes=2304,
+                                roles=("shot", "recv", "time"))
             mw.DatasetService.list_variables = lambda self, p: [info]
             mw.DatasetService.build_variable_vol = \
                 lambda self, p, key, i=None: _volume(2.0, seed=7)

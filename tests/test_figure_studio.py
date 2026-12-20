@@ -146,6 +146,17 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(d.spin_w_mm.value(), 142)
         self.assertEqual(d.combo_cmap.cmap(), "seismic")
 
+    def test_saving_from_a_stale_dialog_keeps_other_window_edits(self):
+        styles = self.dlg.studio.styles
+        path = str(self.path / "shared-templates.ini")
+        styles.store = QtCore.QSettings(path, QtCore.QSettings.IniFormat)
+        styles.save("A")
+        other = QtCore.QSettings(path, QtCore.QSettings.IniFormat)
+        other.setValue("figure/templates", json.dumps({"B": styles.templates["A"]}))
+        other.sync()
+        styles.save("C")
+        self.assertEqual(list(styles.templates), ["C", "B"])
+
     def test_named_template_migration_and_management(self):
         d = self.dlg
         styles = d.studio.styles
@@ -371,6 +382,94 @@ class StudioTests(unittest.TestCase):
         self.assertTrue(d.auto_frame.isChecked())
         self.assertAlmostEqual(d.spin_h_mm.value(), .37 * d.spin_w_mm.value())
 
+    def test_type_follows_cell_size_not_dpi(self):
+        d = self.dlg
+        fonts = []
+        for index in (0, 1, 2, 3, 0):
+            d.sheet.shapes.button(index).click()
+            font = d.figure_options().font_pt
+            fonts.append(font)
+            self.assertEqual(self.service._render_options(d, True).font_pt, font)
+            self.assertIn(f"{font:g} pt", d.studio.size.text())
+        self.assertEqual(fonts, [14, 7.8, 5.9, 7.8, 14])
+        d.spin_dpi.setValue(600)
+        self.assertEqual(d.figure_options().font_pt, 14)
+        d.spin_w_mm.setValue(145)
+        self.assertLess(d.figure_options().font_pt, 14)
+        d.sheet.shapes.button(3).click()
+        square = d.figure_options().font_pt
+        d.spin_h_mm.setValue(60)
+        self.assertLess(d.figure_options().font_pt, square)
+        d.auto_frame.click()
+        self.assertEqual(d.figure_options().font_pt, square)
+        self.select("wiggle_image")
+        self.assertAlmostEqual(d.figure_options().font_pt, square, delta=.3)
+        self.select("wave_image")
+        self.assertGreater(d.figure_options().font_pt, square)
+
+    def test_font_override_presets_and_ai_undo(self):
+        d = self.dlg
+        d.spin_font_pt.setValue(9.5)
+        self.assertFalse(d.auto_font.isChecked())
+        d.studio.styles.buttons["difference"].click()
+        self.assertEqual(d.figure_options().font_pt, 9.5)
+        d.studio.apply("slides")
+        self.assertEqual(d.figure_options().font_pt, 9.5)
+        d.auto_font.click()
+        auto = d.figure_options()
+        self.assertLess(auto.font_pt, 9.5)
+        d.studio.commit_suggestion(controls(d), {"font_pt": 7., "width_mm": 157.})
+        self.assertFalse(d.auto_font.isChecked())
+        self.assertEqual(d.figure_options().font_pt, 7.)
+        d.studio.undo.click()
+        self.assertTrue(d.auto_font.isChecked())
+        self.assertEqual(d.figure_options(), auto)
+        d.studio.apply("column")
+        self.assertEqual(d.figure_options().font_pt, 5)
+        self.assertIn("最小字号", d.studio.note.text())
+        d.studio.apply("paper")
+        self.assertEqual(d.figure_options().font_pt, 5.9)
+
+    def test_templates_keep_font_mode_and_legacy_sizes(self):
+        d = self.dlg
+        styles = d.studio.styles
+        styles.store = QtCore.QSettings(str(self.path/"font.ini"), QtCore.QSettings.IniFormat)
+        styles.save("auto")
+        d.spin_font_pt.setValue(9)
+        d.spin_line_pt.setValue(.8)
+        styles.save("fixed")
+        d.sheet.shapes.button(2).click()
+        styles.restore("auto")
+        self.assertTrue(d.auto_font.isChecked())
+        self.assertEqual(d.figure_options().font_pt, 5.9)
+        styles.restore("fixed")
+        self.assertFalse(d.auto_font.isChecked())
+        self.assertEqual(d.figure_options().font_pt, 9)
+        d.sheet.shapes.button(3).click()
+        self.assertEqual(d.figure_options().line_width_pt, .8)
+        for k in ("auto_font", "auto_line"):
+            styles.templates["auto"].pop(k)
+        styles.restore("auto")
+        self.assertEqual(d.figure_options().font_pt, 14)
+        self.assertFalse(d.auto_font.isChecked())
+
+    def test_narrow_panel_auto_ticks_leave_space_for_negative_numbers(self):
+        axis = view2d._PaperAxis("top")
+        self.addCleanup(axis.deleteLater)
+        font = QtGui.QFont("Arial")
+        font.setPixelSize(42)
+        axis.setStyle(tickFont=font)
+        _, ticks = axis.tickValues(-450., 450., 395)[0]
+        self.assertIn(0., ticks)
+        self.assertGreaterEqual(len(ticks), 2)
+        metrics = QtGui.QFontMetricsF(font)
+        for a, b in zip(ticks, ticks[1:]):
+            space = 395 * (b - a) / 900
+            self.assertGreater(space, metrics.horizontalAdvance(f"{a:g}"))
+        axis.setTickSpacing(levels=[(200., 0.)])
+        self.assertEqual(list(axis.tickValues(-450., 450., 395)[0][1]),
+                         [-400., -200., 0., 200., 400.])
+
     def test_levels_match_preview_export_and_leave_workspace_alone(self):
         d, w = self.dlg, self.win
         w.clim_combo.setCurrentIndex(w.clim_combo.findData("manual"))
@@ -463,6 +562,101 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(w.version_label.text(), "v"+__version__)
         strip = w.tools.gradient.pixmap().toImage()
         self.assertGreater(len({strip.pixel(x, 4) for x in range(strip.width())}), 32)
+
+    def test_shared_axes_keep_alignment_and_vector_labels(self):
+        d = self.dlg
+        sheet = d.sheet
+        self.assertTrue(sheet.controls.isHidden())
+        self.assertFalse(sheet.share_axes.isChecked())
+        d.edit_xlabel.setText("X_LABEL")
+        d.edit_ylabel.setText("Y_LABEL")
+        d.combo_fmt.setCurrentIndex(d.combo_fmt.findData("svg"))
+
+        def titles():
+            outfile, = self.service.export_figures(d, lambda *_: None)
+            root = ElementTree.parse(outfile).getroot()
+            texts = ["".join(node.itertext()).strip() for node in root.findall(".//{*}text")]
+            return texts.count("X_LABEL"), texts.count("Y_LABEL")
+
+        sheet.shapes.button(3).click()
+        self.assertEqual(titles(), (4, 4))
+        sheet.share_axes.click()
+        self.assertEqual(titles(), (2, 2))
+        for box, side in ((d.combo_xnums, "bottom"), (d.combo_ynums, "right")):
+            box.setCurrentIndex(box.findData(side))
+        # Numbers and titles may be on opposite sides of the page.
+        self.assertEqual(titles(), (2, 2))
+        image = self.service.preview_figure(d, quick=True)
+        rects = [d.studio.canvas.panels[i][0] for i in range(4)]
+        for i, a in enumerate(rects):
+            self.assertAlmostEqual(a.x(), rects[i % 2].x(), delta=2/image.width())
+            self.assertAlmostEqual(a.y(), rects[i - i % 2].y(), delta=2/image.height())
+            self.assertAlmostEqual(a.width(), rects[0].width(), delta=2/image.width())
+            self.assertAlmostEqual(a.height(), rects[0].height(), delta=2/image.height())
+        sheet.shapes.button(2).click()
+        self.assertEqual(titles(), (3, 1))
+        sheet.delta.click()
+        self.assertEqual(titles(), (3, 1))
+        self.assertIn("B − A", d.studio.note.text())
+        self.select("wiggle_image")
+        d.edit_xlabel.setText("X_LABEL")
+        d.edit_ylabel.setText("Y_LABEL")
+        sheet.shapes.button(1).click()
+        self.assertEqual(titles(), (2, 1))
+
+    def test_sharing_checks_grids_and_offsets_per_direction(self):
+        from seisview.montage import shared_axes
+        d = self.dlg
+        a, b = (ds.vol for ds in self.win.datasets)
+        a.data = np.repeat(a.data, 3, axis=0)
+        sheet = d.sheet
+        sheet.fields[2][1].setCurrentIndex(1)
+        sheet.fields[2][1].setCurrentIndex(0)
+        sheet.fields[2][2].setValue(1)
+        sheet.shapes.button(3).click()
+        sheet.share_axes.click()
+        self.assertEqual(shared_axes(d, d.figure_options()), (True, True))
+        d.combo_xaxis.setCurrentIndex(d.combo_xaxis.findData("offset"))
+        self.assertEqual(shared_axes(d, d.figure_options()), (False, True))
+        self.assertIn("仅共享纵轴", d.studio.note.text())
+        b.dt = a.dt*2
+        d.studio.schedule()
+        self.assertEqual(shared_axes(d, d.figure_options()), (False, False))
+        self.assertIn("已保留", d.studio.note.text())
+        d.combo_xaxis.setCurrentIndex(d.combo_xaxis.findData("receiver"))
+        self.assertEqual(shared_axes(d, d.figure_options()), (True, False))
+        sheet.shapes.button(0).click()
+        self.assertEqual(shared_axes(d, d.figure_options()), (False, False))
+
+    def test_shared_columns_align_with_different_sample_counts(self):
+        d = self.dlg
+        b = self.win.datasets[1].vol
+        b.data = np.tile(b.data, (1, 1, 100))
+        d.sheet.shapes.button(3).click()
+        d.sheet.share_axes.click()
+        d.combo_ynums.setCurrentIndex(d.combo_ynums.findData("right"))
+        for index in (1, 2):
+            d.sheet.fields[index][1].setCurrentIndex(0 if index == 1 else 1)
+        img = self.service.preview_figure(d, quick=True)
+        areas = d.studio.canvas.panels
+        for col in (0, 1):
+            top, bottom = areas[col][0], areas[col + 2][0]
+            self.assertAlmostEqual(top.left(), bottom.left(), delta=2/img.width())
+            self.assertAlmostEqual(top.right(), bottom.right(), delta=2/img.width())
+
+    def test_shared_axes_template_is_optional_for_old_styles(self):
+        d = self.dlg
+        styles = d.studio.styles
+        styles.store = QtCore.QSettings(str(self.path/"shared.ini"), QtCore.QSettings.IniFormat)
+        d.sheet.share_axes.click()
+        styles.save("共轴")
+        d.sheet.share_axes.click()
+        styles.restore("共轴")
+        self.assertTrue(d.sheet.share_axes.isChecked())
+        styles.templates["共轴"].pop("share_axes")
+        styles.restore("共轴")
+        self.assertFalse(d.sheet.share_axes.isChecked())
+        self.assertEqual(d.error.text(), "")
 
     def test_multi_shot_composition_one_file_and_stable_navigation(self):
         d, w = self.dlg, self.win

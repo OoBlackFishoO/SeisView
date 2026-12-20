@@ -1,9 +1,10 @@
 """Visual recipes for density sections. The output size is chosen independently."""
 import json
+from contextlib import nullcontext
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import render, style
+from . import instances, render, style
 from .figure_assistant import apply_patch, controls, value
 from .volume import shared_clim
 
@@ -44,9 +45,9 @@ class SectionStyles(QtWidgets.QWidget):
             name, hint = RECIPES.get(key, ("＋ 保存为模板", "保存当前图幅、配色与坐标样式"))
             button = QtWidgets.QToolButton()
             button.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            button.setIconSize(QtCore.QSize(108, 38))
+            button.setIconSize(QtCore.QSize(66, 31))
             button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-            button.setFixedHeight(72)
+            button.setFixedHeight(65)
             button.setText(name)
             button.setToolTip(hint)
             button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -162,10 +163,6 @@ class SectionStyles(QtWidgets.QWidget):
             d.levels.mode.setCurrentIndex(d.levels.mode.findData("screen"))
             d.levels.adjust.setValue(0)
             self.studio.fit_sheet()
-            base = min(18., max(8., d.spin_w_mm.value()/13))
-            factor = {1: 1., 2: .72, 3: .59}[sheet.shape()[1]]
-            d.spin_font_pt.setValue(base*factor)
-            d.spin_line_pt.setValue(base*factor*.073)
             d.spin_xtick.setValue(0)
             d.spin_ytick.setValue(0)
         finally:
@@ -183,24 +180,29 @@ class SectionStyles(QtWidgets.QWidget):
                       adjust=("", d.levels.adjust))
         return fields
 
+    def _read_templates(self):
+        if self.store is None:
+            return {}
+        self.store.sync()
+        try:
+            data = json.loads(self.store.value("figure/templates", "{}"))
+            if not self.store.contains("figure/templates") and self.store.contains("figure/style"):
+                data = {"我的样式": json.loads(self.store.value("figure/style"))}
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if k.strip() and isinstance(v, dict)}
+        except (ValueError, TypeError):
+            pass
+        return {}
+
     def reload(self):
-        self.templates = {}
-        if self.store is not None:
-            try:
-                data = json.loads(self.store.value("figure/templates", "{}"))
-                if not self.store.contains("figure/templates") and self.store.contains("figure/style"):
-                    data = {"我的样式": json.loads(self.store.value("figure/style"))}
-                if isinstance(data, dict):
-                    self.templates = {k: v for k, v in data.items() if k.strip() and isinstance(v, dict)}
-            except (ValueError, TypeError):
-                pass
+        self.templates = self._read_templates()
         names = list(self.templates)
         for n, tile in enumerate(self.tiles):
             tile.setVisible(self.store is not None and n <= len(names))
             name = names[n] if n < len(names) else ""
             tile.setIcon(QtGui.QIcon())
-            tile.setText(tile.fontMetrics().elidedText(name, QtCore.Qt.ElideRight, 110)
-                         if name else "＋ 保存为模板")
+            tile.setText(tile.fontMetrics().elidedText(name, QtCore.Qt.ElideRight, 69)
+                         if name else "＋ 保存模板")
             tile.setToolTip(name or "保存当前图幅、配色与坐标样式")
         self.signature = None
 
@@ -211,6 +213,8 @@ class SectionStyles(QtWidgets.QWidget):
             self.prompt()
 
     def _menu(self):
+        self.reload()
+        self.update_icons()
         # QMenu.clear removes actions but keeps the named submenus as children.
         for submenu in self.menu.findChildren(QtWidgets.QMenu):
             submenu.deleteLater()
@@ -238,25 +242,46 @@ class SectionStyles(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "模板名称", "请输入未使用的名称，长度为 1 至 24 个字。")
             return
         if old:
-            self._write(name, self.templates.pop(old))
+            self._write(name, remove=old)
         else:
             self.save(name)
 
     def remove(self, name):
         if QtWidgets.QMessageBox.question(self, "删除模板", f"删除「{name}」？") == QtWidgets.QMessageBox.Yes:
-            del self.templates[name]
-            self._write()
+            self._write(remove=name)
 
-    def _write(self, name=None, data=None):
-        if name:
-            self.templates.pop(name, None)
-            self.templates = {name: data, **self.templates}
-        self.store.setValue("figure/templates", json.dumps(self.templates))
+    def _write(self, name=None, data=None, *, remove=None):
+        # Merge a single edit into the latest list across open export dialogs.
+        router = getattr(self.d.parent(), "router", None)
+        guard = instances.locked(router.folder, "templates.lock") if router else nullcontext()
+        try:
+            with guard:
+                current = self._read_templates()
+                if remove:
+                    data = current.pop(remove, None)
+                if name:
+                    if data is None:  # Move the last applied template to the front.
+                        data = current.get(name)
+                    if data is None or (name in current and name not in self.templates):
+                        self.d.error.setText("模板已在其他窗口更改，请重新选择。")
+                        self.reload()
+                        self.update_icons()
+                        return
+                    current.pop(name, None)
+                    current = {name: data, **current}
+                self.store.setValue("figure/templates", json.dumps(current))
+                self.store.sync()
+        except OSError:
+            self.d.error.setText("其他窗口正在保存模板，请稍后重试。")
+            return
         self.reload()
         self.update_icons()
 
     def save(self, name):
         data = {k: value(w) for k, (_, w) in self.fields().items()}
+        data["auto_font"] = self.d.auto_font.isChecked()
+        data["auto_line"] = self.studio.auto_line
+        data["share_axes"] = self.d.sheet.share_axes.isChecked()
         if data["levels"] in ("manual", "symmetric"):
             data["levels"] = "screen"
         self._write(name, data)
@@ -278,12 +303,18 @@ class SectionStyles(QtWidgets.QWidget):
             return
         self.studio.applying = True
         try:
+            self.d.auto_font.setChecked(False)
+            self.studio.auto_line = False
             apply_patch(fields, data)
+            # Older user templates only stored absolute point sizes. Keep them.
+            self.d.auto_font.setChecked(data.get("auto_font") is True)
+            self.studio.auto_line = data.get("auto_line") is True
+            self.d.sheet.share_axes.setChecked(data.get("share_axes") is True)
         finally:
             self.studio.applying = False
-        if name != next(iter(self.templates)):
-            self._write(name, data)
         self.d.error.setText("")
+        if name != next(iter(self.templates)):
+            self._write(name)
         self.studio.custom()
         self.studio.fit_sheet()
         self.studio.sync()
