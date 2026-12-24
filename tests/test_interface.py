@@ -154,9 +154,21 @@ class InterfaceTest(unittest.TestCase):
 
             with patch.object(QtWidgets.QFileDialog, "getOpenFileNames", return_value=([], "")) as get:
                 QtTest.QTest.mouseClick(button, QtCore.Qt.LeftButton, pos=QtCore.QPoint(20, 15))
-                QtCore.QTimer.singleShot(100, dismiss)
-                QtTest.QTest.mouseClick(button, QtCore.Qt.LeftButton, pos=QtCore.QPoint(button.width()-12, 15))
-                QtTest.QTest.qWait(120)
+                # The popup can use a nested event loop. Inspect it on the next
+                # turn after aboutToShow, regardless of the runner's timer resolution.
+                def shown():
+                    QtCore.QTimer.singleShot(0, dismiss)
+
+                menu.aboutToShow.connect(shown)
+                try:
+                    QtTest.QTest.mouseClick(button, QtCore.Qt.LeftButton, pos=QtCore.QPoint(button.width()-12, 15))
+                    for _ in range(100):
+                        if visible:
+                            break
+                        QtTest.QTest.qWait(10)
+                finally:
+                    menu.aboutToShow.disconnect(shown)
+                    menu.hide()
                 self.assertEqual(visible, [True])
                 get.assert_called_once()
 
