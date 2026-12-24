@@ -3,8 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 
 from .volume import SLICE_LABELS, SeisVolume
+
+
+def source_hint(path, key):
+    if not path:
+        return ""
+    if key and PureWindowsPath(path).suffix.lower() in (".mat", ".npz"):
+        return f"{path}\n变量  {key}"
+    return str(path)
 
 
 @dataclass
@@ -20,6 +29,16 @@ class Dataset:
     key: str = ""
     mode: str = "shot"
     pos: dict = field(default_factory=dict)
+    alias: str = ""
+    auto_name: str = field(default="", init=False, compare=False)
+
+    @property
+    def display_name(self):
+        return self.alias or self.auto_name or self.vol.name or self.key or "未命名"
+
+    @property
+    def hint(self):
+        return source_hint(self.path, self.key)
 
     def __post_init__(self) -> None:
         if self.mode not in SLICE_LABELS:
@@ -41,3 +60,27 @@ class Dataset:
         self.pos["shot"] = min(max(int(self.pos.get("shot", 0)), 0), self.vol.ns - 1)
         self.pos["recv"] = min(max(int(self.pos.get("recv", 0)), 0), self.vol.nr - 1)
         self.pos["time"] = min(max(int(self.pos.get("time", 0)), 0), self.vol.nt - 1)
+
+
+def refresh_names(datasets):
+    """按当前对比组命名。跳过相同的中间目录，保留能区分来源的最近目录。"""
+    paths = [PureWindowsPath(ds.path) if ds.path else None for ds in datasets]
+    for ds, path in zip(datasets, paths):
+        if not path:
+            ds.auto_name = ds.vol.name
+            continue
+        same = [p for p in paths if p and p.name.casefold() == path.name.casefold()]
+        others = set(same) - {path}
+        parts = []
+        for depth, part in enumerate(reversed(path.parent.parts), 1):
+            if not others:
+                break
+            remaining = {p for p in others if len(p.parent.parts) >= depth
+                         and p.parent.parts[-depth].casefold() == part.casefold()}
+            if remaining != others:
+                parts.insert(0, part.rstrip("\\/") or part)
+                others = remaining
+        name = " / ".join([*parts, path.name])
+        if ds.key and (same.count(path) > 1 or (len(same) == 1 and path.suffix.lower() in (".mat", ".npz"))):
+            name += " · " + ds.key
+        ds.auto_name = name

@@ -38,7 +38,7 @@ def read_samples(path, key, roles, scales, extra, ctx, report):
         arr = np.asarray(arr).ravel().astype(np.float32, copy=False)
         roles = ["time"]
     return loaders.build_volume(name, arr, roles, dt=dt, dx=dx, ds=ds,
-                                meta=dict(extra.get("meta", {})))
+                                meta={**extra.get("meta", {}), "source_roles": list(roles)})
 
 
 def restore_sources(saved, defaults, ctx):
@@ -134,17 +134,21 @@ class DatasetService:
         if path:
             self.open_source(path, reset=False)
 
-    def remove_dataset(self) -> None:
+    def remove_dataset(self, index=None) -> None:
         """移除当前数据；至少保留一份。"""
         host = self.host
         if len(host.datasets) <= 1:
             return
-        idx = host.active
-        host.datasets.pop(idx)
+        idx = host.active if index is None else index
+        if not 0 <= idx < len(host.datasets):
+            return
+        removed = host.datasets.pop(idx)
         host.pipeline.pop_base_clim(idx)
-        host.active = max(0, min(idx, len(host.datasets) - 1))
+        host.active = min(host.active - int(idx < host.active), len(host.datasets) - 1)
+        if removed.path and not any(d.path == removed.path for d in host.datasets):
+            host.tools.sources.pop(str(removed.path), None)
         self.after_dataset_change()
-        host.status.setText(f"已移除数据 {idx + 1}。")
+        host.status.setText(f"已从对比移除 {removed.display_name}。")
 
     def dir_hint(self) -> str:
         host = self.host
@@ -289,7 +293,7 @@ class DatasetService:
         return SeisVolume(name=f"{Path(path).stem}·{key}", data=data, dt=dt,
                           dx=float(host.spin_dx.value()),
                           ds=float(host.spin_ds.value()),
-                          meta=dict(extra.get("meta", {})))
+                          meta={**extra.get("meta", {}), "source_roles": ["time"]})
 
     def read_volume(self, path: str, key: str, roles, dt: float, dx: float,
                     ds: float, extra: dict) -> SeisVolume:
@@ -420,6 +424,7 @@ class DatasetService:
             host.file_label.setText("示例数据")
             host.table.fill([])
             host.btn_load.setEnabled(False)
+            vol.meta["demo_gain"] = 1
             self.install_primary(vol, "", "示例", show_3d=host._show_3d_on_open)
             host.src_info.setText(
                 f"示例数据　{vol.ns} 炮 × {vol.nr} 检波点 × {vol.nt} 采样\n"
@@ -432,8 +437,10 @@ class DatasetService:
     def clear_data(self) -> None:
         """清空数据状态；界面复位交给宿主的 ``_reset_ui_after_clear``。"""
         host = self.host
-        host.btn_focus.setChecked(False)
+        host._pick_undo = None
+        host.focus_action.setChecked(False)
         host._stop()
+        host._drop_analysis()
         host._stop_layout_anim()
         host._stop_all_size_anims()       # 面板/树马上要销毁，别让旧动画继续摸它们
         # 拉出去的浮窗先收回主窗口：否则数据清了，那些窗口还孤零零留在桌面上
@@ -561,6 +568,8 @@ class DatasetService:
         if path:
             vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
+        if path and Path(path) == Path(old.path) and key == old.key:
+            ds.alias = old.alias
         same = tuple(vol.shape) == tuple(old.vol.shape)
         if same:
             ds.mode = old.mode
@@ -582,7 +591,8 @@ class DatasetService:
     def after_dataset_change(self, animate_layout: bool = True) -> None:
         """数据集合发生变化后统一收尾。"""
         host = self.host
-        host.btn_focus.setChecked(False)
+        host._pick_undo = None
+        host.focus_action.setChecked(False)
         host._stop()
         host.tools.pending = None
         host.tools.seek_timer.stop()
@@ -603,10 +613,18 @@ class DatasetService:
             self.sync_dimensional_defaults()
             host.btn_export.setEnabled(True)
             host.btn_clear.show()
-            host.btn_focus.show()
+            host.btn_analysis.show()
+            if host._analysis is None:
+                host._prepare_analysis.start()
             host.btn_export.show()
             if host.router:
                 host.router.publish([d.path for d in host.datasets])
+            host.file_refresh.track()
+            if host._pending_entry:
+                ds = host.datasets[host.active]
+                entry, path = host._pending_entry
+                if ds.key == entry.key and Path(ds.path) == Path(path):
+                    ds.alias = entry.alias
             host._remember_session()
             host.trace_view.clear()
             if host._content_shown.get("right"):

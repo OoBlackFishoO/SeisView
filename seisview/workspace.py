@@ -2,10 +2,45 @@
 
 from __future__ import annotations
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, style
 from .widgets import SectionLabel
+
+
+class ResizePreview(QtWidgets.QWidget):
+    """Reuse the 2D plot area while the sidebar resizes a fixed-width window."""
+
+    def __init__(self, area, animation):
+        super().__init__(area)
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.frame = area.grab()
+        area.layout().setEnabled(False)
+        area.installEventFilter(self)
+        self.setGeometry(area.rect())
+        self.show()
+        animation.stateChanged.connect(self._state)
+
+    def paintEvent(self, event):
+        with QtGui.QPainter(self) as painter:
+            painter.drawPixmap(self.rect(), self.frame)
+
+    def eventFilter(self, area, event):
+        if event.type() == QtCore.QEvent.Resize:
+            self.setGeometry(area.rect())
+        return False
+
+    def _state(self, state, previous):
+        # Stopped also covers reversal, clearing data and replacing the splitter.
+        if state == QtCore.QAbstractAnimation.Stopped:
+            area = self.parentWidget()
+            area.removeEventFilter(self)
+            area.layout().setEnabled(True)
+            area.layout().invalidate()
+            area.layout().activate()
+            self.hide()
+            self.deleteLater()
 
 
 class Workspace(QtWidgets.QWidget):

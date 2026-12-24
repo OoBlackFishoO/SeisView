@@ -525,6 +525,8 @@ class FigureOptionsTest(unittest.TestCase):
                 try:
                     dlg.content_ctl.set_value("wiggle_image")
                     dlg._on_content()
+                    self.assertFalse(dlg.btn_lines.isHidden())
+                    dlg.btn_lines.click()
                     self.assertFalse(dlg.line_style_box.isHidden())
                     self.assertTrue(dlg.colorbar_box.isHidden())
                     self.assertFalse(dlg.combo_xaxis.isHidden())
@@ -571,19 +573,6 @@ class FigureOptionsTest(unittest.TestCase):
             win.close()
             win.deleteLater()
             QtTest.QTest.qWait(10)
-
-    def test_preview_dialog_can_zoom(self) -> None:
-        from seisview.widgets import FigurePreviewDialog
-
-        image = QtGui.QImage(200, 100, QtGui.QImage.Format.Format_ARGB32)
-        image.fill(QtGui.QColor("white"))
-        dlg = FigurePreviewDialog(image, "test", parent=None)
-        try:
-            before = dlg.view.transform().m11()
-            dlg.view.zoom(1.25)
-            self.assertGreater(dlg.view.transform().m11(), before)
-        finally:
-            dlg.close()
 
     def test_preview_returns_image_without_file(self) -> None:
         win = make_window()

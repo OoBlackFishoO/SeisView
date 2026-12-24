@@ -70,8 +70,7 @@ class SectionStyles(QtWidgets.QWidget):
         self.menu.aboutToShow.connect(self._menu)
         toolbar.addWidget(self.mine)
         self.buttons["difference"].setEnabled(len(self.d.sheet.eligible) >= 2)
-        if len(self.d.sheet.eligible) < 2:
-            self.buttons["difference"].setToolTip("请先导入两份同网格的剖面数据")
+        self.buttons["difference"].setVisible(len(self.d.sheet.eligible) >= 2)
 
     def sync(self):
         show = self.d.content() == "slice_image" and bool(self.d.sheet.eligible)

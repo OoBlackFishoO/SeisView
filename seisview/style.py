@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from PySide6 import QtCore, QtGui
+from PySide6 import QtCore, QtGui, QtWidgets
 
 # ------------------------------------------------------------------ 动效
 # 时长与缓动**只在这里定义**，其它模块按语义取，不要再各写一个数字。
@@ -26,7 +26,8 @@ from PySide6 import QtCore, QtGui
 #   base  —— 布局重排 / 尺寸插值（主力值；三块面板的收放都走它）
 #   slow  —— 窗口几何这类大范围变化
 #   sweep —— 一次性的"扫过"反馈（刷新键绕一圈）
-MOTION = {"fast": 120, "base": 190, "slow": 280, "sweep": 380}
+MOTION = {"fast": 100, "fold": 135, "sidebar": 175, "base": 190, "slow": 280, "sweep": 320, "camera": 360}
+reduce_motion = False
 
 
 def ease_out() -> QtCore.QEasingCurve:
@@ -290,7 +291,9 @@ QWidget {{
     font-size: {12 if compact else 13}px;
 }}
 QLabel {{ background-color: transparent; }}
-QLabel#Version {{
+QPushButton#Version:hover {{ background: {ACCENT_DIM}; color: {ON_ACCENT}; }}
+QLabel#Version, QPushButton#Version {{
+    border: none; min-height: 0;
     color: {TEXT_DIM};
     background: {CARD};
     font-family: "{MONO_FONT}", Consolas, monospace;
@@ -304,7 +307,8 @@ QToolTip {{
     background-color: {CARD};
     color: {TEXT};
     border: 1px solid {LINE_HI};
-    padding: 4px 6px;
+    padding: 5px 8px;
+    border-radius: 4px;
 }}
 
 /* ---------------------------------------------------------- 面板 / 卡片 */
@@ -394,7 +398,7 @@ QToolButton#OpenStart, QToolButton#OpenFile {{
     background: {PANEL};
     border: 1px solid {LINE};
     border-radius: 5px;
-    padding: 3px 24px 3px 9px;
+    padding: 3px 29px 3px 9px;
 }}
 QToolButton#OpenStart {{
     background: {ACCENT_DIM};
@@ -406,11 +410,13 @@ QToolButton#OpenFile:hover, QToolButton#OpenStart:hover {{
     border-color: {ACCENT};
 }}
 QToolButton#OpenFile::menu-button, QToolButton#OpenStart::menu-button {{
-    width: 22px;
+    width: 24px;
     border-left: 1px solid {LINE_HI};
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
 }}
 QToolButton#OpenFile::menu-button:hover, QToolButton#OpenStart::menu-button:hover {{
-    background: {CARD};
+    background: {ACCENT_DIM};
 }}
 QToolButton#Recent {{
     background: transparent;
@@ -420,6 +426,11 @@ QToolButton#Recent {{
     color: {TEXT_DIM};
 }}
 QToolButton#Recent:hover {{ border-color: {LINE_HI}; color: {TEXT}; }}
+QToolButton#Recent::menu-indicator {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 4px;
+}}
 QFrame#Panel > .QWidget, QFrame#Panel > .QWidget > .QWidget,
 QStackedWidget#Comparison, QStackedWidget#Comparison > .QWidget {{ background: transparent; }}
 QLabel#Status {{
@@ -463,13 +474,6 @@ QPushButton#Primary {{
 }}
 QPushButton#Primary:hover {{
     background-color: {PRIMARY_HOVER};
-}}
-/* 通用规则 QPushButton:disabled 用的是元素选择器，特异性低于 #Primary / #Play，
-   不加这几条的话禁用态仍然是亮的——按钮看着能点、其实点不动。 */
-QPushButton#Primary:disabled, QPushButton#Play:disabled {{
-    background-color: {DISABLED_BG};
-    border-color: {DISABLED_BORDER};
-    color: {TEXT_OFF};
 }}
 QPushButton#SampleButton {{
     background: {PANEL};
@@ -516,6 +520,16 @@ QPushButton#Toggle:checked {{
     border-color: {ACCENT};
     color: {ON_ACCENT};
     font-weight: 600;
+}}
+
+/* 具名按钮优先级高于通用 disabled 规则，选中和悬停也要服从禁用态。 */
+QPushButton#Primary:disabled, QPushButton#Play:disabled,
+QPushButton#Toggle:disabled, QPushButton#Ghost:disabled,
+QPushButton#SampleButton:disabled, QPushButton#Link:disabled,
+QPushButton#Disclosure:disabled, QPushButton#CycleSource:disabled {{
+    background-color: {DISABLED_BG};
+    border-color: {DISABLED_BORDER};
+    color: {TEXT_OFF};
 }}
 
 /* --------------------------------------------------------------- 折叠按钮 */
@@ -840,13 +854,22 @@ QLabel#HoverHud {{
 """
 
 
+class _WorkspaceStyle(QtWidgets.QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QtWidgets.QStyle.SH_ToolTip_WakeUpDelay:
+            return 600
+        if hint == QtWidgets.QStyle.SH_ToolTip_FallAsleepDelay:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
+
 def apply_theme(app, key: str = DEFAULT_THEME) -> str:
     """启动时装配：Fusion 风格 + 字号 + 指定主题的样式表。返回实际生效的主题键。
 
     启动时先用默认主题铺一遍（避免窗口还没建好就是一片系统默认灰），主窗口随后
     会按本地记下的偏好再调一次 :func:`set_theme`。
     """
-    app.setStyle("Fusion")
+    app.setStyle(_WorkspaceStyle("Fusion"))
     app.setFont(QtGui.QFont(UI_FONT, 9))
     return set_theme(key, app)
 
@@ -860,3 +883,15 @@ def mono_font(size: int = 9) -> QtGui.QFont:
 # 导入时就把默认主题装上：模块顶层的那些颜色名（BG/PANEL/TEXT…）与 QSS
 # 需要有值，其它模块一 import 就能直接用。
 _install(DEFAULT_THEME)
+
+
+def source_icon(index):
+    """数据序号对应的识别色，仅用于界面。"""
+    pixmap = QtGui.QPixmap(16, 16)
+    pixmap.fill(QtCore.Qt.transparent)
+    with QtGui.QPainter(pixmap) as painter:
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(SCREEN_LINES[index % len(SCREEN_LINES)]))
+        painter.drawEllipse(3, 3, 10, 10)
+    return QtGui.QIcon(pixmap)

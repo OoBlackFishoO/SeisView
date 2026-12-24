@@ -52,7 +52,7 @@ class Context:
 
 def run_offthread(work: Callable[[Context], Any], *, parent=None,
                   label: str = "正在处理…", minimum_ms: int = 300,
-                  on_ready: Callable[[Context], None] | None = None) -> Any:
+                  on_ready: Callable[[Context], None] | None = None, progress=None) -> Any:
     """在后台线程跑 ``work(ctx)``，主线程显示进度并保持响应。
 
     ``minimum_ms``：小于这个耗时的任务不弹进度框（Qt 的 minimumDuration 语义），
@@ -86,13 +86,16 @@ def run_offthread(work: Callable[[Context], Any], *, parent=None,
         finally:
             done.set()
 
-    prog = QtWidgets.QProgressDialog(label, "取消", 0, 100, parent)
-    prog.setWindowTitle("载入数据")
-    prog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
-    prog.setMinimumDuration(minimum_ms)
-    prog.setAutoClose(False)
-    prog.setAutoReset(False)
-    prog.setValue(0)
+    # An existing startup surface can own progress and cancellation.
+    prog = progress
+    if prog is None:
+        prog = QtWidgets.QProgressDialog(label, "取消", 0, 100, parent)
+        prog.setWindowTitle("载入数据")
+        prog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(minimum_ms)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        prog.setValue(0)
 
     if on_ready is not None:
         on_ready(ctx)
@@ -111,7 +114,8 @@ def run_offthread(work: Callable[[Context], Any], *, parent=None,
             app.processEvents()
     finally:
         _drain(events, prog)
-        prog.close()
+        if progress is None:
+            prog.close()
         thread.join()
 
     exc = box.get("exc")
@@ -127,7 +131,7 @@ def run_offthread(work: Callable[[Context], Any], *, parent=None,
     return box.get("value")
 
 
-def _drain(events: queue.Queue, prog: QtWidgets.QProgressDialog) -> None:
+def _drain(events: queue.Queue, prog) -> None:
     """把工作线程攒下的进度取出来刷到对话框（只保留最后一条，避免堆积）。"""
     last = None
     while True:

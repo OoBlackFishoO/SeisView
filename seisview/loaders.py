@@ -246,7 +246,7 @@ def _version_key(path) -> str:
 
 
 def source_version(path) -> str:
-    """Version for session and bookmark checks, independent of saved axis mappings."""
+    """Version for session checks, independent of saved axis mappings."""
     try:
         return _version_key(path)
     except OSError:
@@ -706,7 +706,8 @@ def load_meta(path: str | os.PathLike, key: str) -> dict:
     info = _scan_seismic(p)
     return {"dt": info["dt"], "dx": info["dx"], "ds": info["ds"],
             "meta": {"summary": info["summary"], "source": "SEG-Y" if p.suffix.lower() != ".su" else "SU",
-                     "missing": info["missing"], "geometry_known": bool(
+                     "missing": info["missing"], "time_known": info["dt_us"] > 0,
+                     "geometry_known": bool(
                          info["dx_ok"] and info["ds_ok"] and info["dt_us"] > 0 and info["by_tracl"])}}
 
 

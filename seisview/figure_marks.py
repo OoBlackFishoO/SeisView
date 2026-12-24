@@ -27,6 +27,7 @@ class Mark:
     shape: str = "rect"
     zoom: float = 2.
     leader: bool = True
+    group: int = 0
 
     def fit(self, aspect):
         if self.kind == "arrow":

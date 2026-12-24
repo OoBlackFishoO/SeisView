@@ -11,6 +11,7 @@
 """
 
 import os
+import shutil
 
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -61,7 +62,8 @@ a = Analysis(
     ["main.py"],
     pathex=[HERE],
     binaries=[],
-    datas=[(ICON, "assets"), (os.path.join("assets", "seisview.png"), "assets")],
+    datas=[(ICON, "assets"), (os.path.join("assets", "seisview.png"), "assets"),
+           ("LICENSE", "."), ("CHANGELOG.md", ".")],
     hiddenimports=HIDDEN,
     hookspath=[],
     hooksconfig={},
@@ -96,3 +98,7 @@ coll = COLLECT(
     upx=False,
     name="SeisView",
 )
+
+# Keep the editable example beside the executable. It uses built-in sample data.
+demo = "示例-联动对比.svfig"
+shutil.copyfile(os.path.join(HERE, "assets", demo), os.path.join(DISTPATH, "SeisView", demo))

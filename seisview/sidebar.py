@@ -9,14 +9,13 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, style
 from .dataset_service import MAX_DATASETS
-from .figure_assistant import AI_LABEL
 from .layout_config import KEY_PAIR, PANEL_ORDER
 from .volume import SLICE_LABELS
 from .preferences import PreferencesDialog
 from .widgets import FoldCard, SegmentedControl, THREE_KEYS
 
 _PERSIST_UI = not os.environ.get("SEISVIEW_NO_PERSIST")
-_SETTINGS_HINT = f"设置 · 外观、控制面板、默认布局、启动与窗口、{AI_LABEL}"
+_SETTINGS_HINT = "设置"
 
 
 class SidebarController:
@@ -27,6 +26,7 @@ class SidebarController:
         self._jump_guard_until = 0.0
         self._anchor_revision = 0
         self._jump_token = 0
+        self._window_widths = None
         self._left_anim = None
 
     def _sync_left_min_width(self) -> None:
@@ -87,6 +87,7 @@ class SidebarController:
             if dlg.exec() != QtWidgets.QDialog.Accepted:
                 self.set_appearance(*original)
                 return
+            style.reduce_motion = dlg.reduce_motion.isChecked()
             h._rail_keys = dlg.selected_keys()
             if h._active_group not in h._rail_keys:
                 h._active_group = None
@@ -100,6 +101,8 @@ class SidebarController:
                 h._settings.setValue("session/restore", dlg.restore.isChecked())
                 h._settings.setValue("ui/theme", h._theme_key)
                 h._settings.setValue("ui/compact_controls", h._compact)
+                h._settings.setValue("ui/reduce_motion", style.reduce_motion)
+                h._settings.setValue("figure/enable_ai", dlg.enable_ai.isChecked())
                 h._settings.setValue("figure/endpoint", dlg.url.text().strip())
                 h._settings.setValue("figure/model", dlg.model.text().strip())
                 h._settings.sync()
@@ -117,16 +120,22 @@ class SidebarController:
         finally:
             dlg.deleteLater()
 
+    def install_toggle(self, wrap):
+        # Anchor the button above the clipped content throughout the transition.
+        h = self.host
+        button = h.btn_left_dock = self._rail_button(28, 28, 22)
+        button.setParent(wrap)
+        button.move((h.LEFT_RAIL_W - button.width()) // 2, 2)
+        button.clicked.connect(lambda: self._set_region_visible("left", not h._region_shown["left"]))
+        button.raise_()
+
     def build_header(self):
         h = self.host
         bar = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(bar)
-        row.setContentsMargins(3, 0, 7, 0)
+        row.setContentsMargins(h.LEFT_RAIL_W, 0, 7, 0)
         row.setSpacing(4)
-        h.close_sidebar = self._rail_button(28, 28, 22)
-        h.close_sidebar.setToolTip("收起控制面板")
-        h.close_sidebar.clicked.connect(lambda: h._set_region_visible("left", False))
-        row.addWidget(h.close_sidebar)
+        bar.setMinimumHeight(32)
         label = QtWidgets.QLabel("控制面板")
         label.setObjectName("SourceName")
         row.addWidget(label, 1)
@@ -146,13 +155,8 @@ class SidebarController:
         rail.setObjectName("Rail")
         rail.setFixedWidth(self.host.LEFT_RAIL_W)
         v = QtWidgets.QVBoxLayout(rail)
-        v.setContentsMargins(5, 8, 5, 8)
+        v.setContentsMargins(5, 35, 5, 8)
         v.setSpacing(4)
-
-        self.host.btn_left_dock = self.host._rail_button(28, 28, 22)
-        self.host.btn_left_dock.clicked.connect(
-            lambda: self.host._set_region_visible("left", not self.host._region_shown["left"]))
-        v.addWidget(self.host.btn_left_dock, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
 
         self.host._rail_sep_top = self.host._rail_separator()
         v.addWidget(self.host._rail_sep_top)
@@ -204,7 +208,7 @@ class SidebarController:
         self.host.btn_left_dock.setIcon(QtGui.QIcon(icons.dock(
             22, style.TEXT_DIM if shown else style.TEXT_MUTE, style.ACCENT,
             expanded=shown, side="left")))
-        self.host.btn_left_dock.setToolTip("收起设置面板" if shown else "展开设置面板")
+        self.host.btn_left_dock.setAccessibleName("收起设置面板" if shown else "展开设置面板")
 
         joined = self._visible_groups()
         for key, btn in self.host.rail_btns.items():
@@ -221,8 +225,6 @@ class SidebarController:
         any_on = bool(joined) and any(self.host.cards[k].is_expanded() for k in joined)
         self.host.fold_groups.setVisible(bool(joined))
         self.host.fold_groups.setText("全部收起" if any_on else "全部展开")
-        self.host.close_sidebar.setIcon(QtGui.QIcon(
-            icons.dock(22, style.TEXT_DIM, style.ACCENT, expanded=True, side="left")))
         self.host.sidebar_settings.setIcon(QtGui.QIcon(icons.gear(18, style.TEXT_DIM)))
 
     def _goto_group(self, key: str) -> None:
@@ -253,11 +255,11 @@ class SidebarController:
                 card.blockSignals(False)
         self.host._active_group = key
         self.host._after_group_change()
-        # 展开有 160ms 的动画：要等它跑完、内容长到最终高度、滚动区真的长出滚动条
+        # 展开有动画：要等它跑完、内容长到最终高度、滚动区真的长出滚动条
         # 之后再滚 —— 否则此刻范围还是 0，怎么设都被夹在顶端，"贴顶"根本没发生。
         if not was_closed:
             QtCore.QTimer.singleShot(
-                FoldCard.ANIM_MS + 60 if grew else 0,
+                FoldCard.ANIM_MS + 20 if grew and not style.reduce_motion else 0,
                 lambda c=card, t=token: self._jump_to_card(c, t))
         QtCore.QTimer.singleShot(700, self.host._clear_active_group)
         self.host.status.setText(f"已跳到「{self.host.GROUP_TITLES[key]}」设置。")
@@ -341,7 +343,7 @@ class SidebarController:
             self.host._group_anim.stop()
             self.host._group_anim = None
 
-        if not animate:
+        if not animate or style.reduce_motion:
             for card, (_start, target) in spans:
                 card.set_anim_height(target)
                 card.end_anim()
@@ -349,19 +351,22 @@ class SidebarController:
             return
 
         anim = QtCore.QVariantAnimation(self.host)
-        anim.setDuration(FoldCard.ANIM_MS + 40)
+        anim.setDuration(FoldCard.ANIM_MS + 15)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
 
+        # A single card may reverse mid-flight. Its own animation then owns its height.
         def _frame(v) -> None:
             for card, (start, target) in spans:
-                card.set_anim_height(start + (target - start) * float(v))
+                if card.is_expanded() == on:
+                    card.set_anim_height(start + (target - start) * float(v))
 
         def _done() -> None:
             for card, (_start, target) in spans:
-                card.set_anim_height(target)
-                card.end_anim()
+                if card.is_expanded() == on:
+                    card.set_anim_height(target)
+                    card.end_anim()
             self.host._group_anim = None
             self.host._after_group_change()
 
@@ -408,8 +413,8 @@ class SidebarController:
             target = card.mapTo(content, QtCore.QPoint(0, 0)).y() - top_before
             bar.setValue(max(0, target))
 
-        # 展开动画 160ms；结束后布局才算最终高度，再下一轮事件循环滚动范围才更新
-        QtCore.QTimer.singleShot(FoldCard.ANIM_MS + 30, _keep_anchor)
+        # 展开动画结束后布局才算最终高度，再下一轮事件循环滚动范围才更新
+        QtCore.QTimer.singleShot(0 if style.reduce_motion else FoldCard.ANIM_MS + 15, _keep_anchor)
 
     def _update_group_summaries(self) -> None:
         """给每张卡片的收起态写一行摘要：不展开也知道里面是什么值。
@@ -458,6 +463,7 @@ class SidebarController:
             self.host._rail_keys = list(self.host.GROUP_ORDER)
             self.host._theme_key = style.DEFAULT_THEME
             self.host._compact = False
+            style.reduce_motion = False
             self.host._follow_layout = True
             self.host._reset_layout_defaults()
             return
@@ -478,6 +484,7 @@ class SidebarController:
         self.host._rail_keys = keys
         # 主题（含 "system"）。认不出来的键在 style.set_theme 里会退回默认。
         self.host._compact = s.value("ui/compact_controls", False, type=bool)
+        style.reduce_motion = s.value("ui/reduce_motion", False, type=bool)
         self.host._theme_key = str(s.value("ui/theme", style.DEFAULT_THEME, type=str))
         # rc7 persisted the default even when the user never visited Appearance.
         if self.host._theme_key == "deepblue" and not s.contains("ui/compact_controls"):
@@ -642,11 +649,15 @@ class SidebarController:
         宽度先在动画期间放开，动画结束再钉死 —— 钉住会让中间帧被钳住，
         看起来是"跳"过去而不是滑过去。
         """
+        animate = animate and not style.reduce_motion
         if key != "left":
             self.host._toggle_content("right")
             return
         if self.host._region_shown.get("left", True) == bool(on):
             return
+        reversing = self._left_anim is not None or id(self.host.body_split) in self.host._size_anims
+        self._stop_left_anim()
+        self.host._stop_size_anim(self.host.body_split)
         self.host._region_shown["left"] = bool(on)
         total = self.host._total(self.host.body_split)
         old_left = max(self.host.LEFT_RAIL_W, self.host.left_wrap.width())
@@ -656,7 +667,8 @@ class SidebarController:
         self.host._sync_rail()
 
         if not on:
-            self.host._region_sizes["left"] = list(self.host.body_split.sizes())
+            if not reversing:
+                self.host._region_sizes["left"] = list(self.host.body_split.sizes())
             new_left = self.host.LEFT_RAIL_W
         else:
             saved = self.host._region_sizes.get("left")
@@ -675,6 +687,7 @@ class SidebarController:
             self.host.left_wrap.setMaximumWidth(16777215)
             self.host.rail.hide()
             self.host.left_content.setVisible(True)
+            self.host.btn_left_dock.raise_()
             # 同样先把内容钉在最终宽度上：动画里只有"露出来的部分"在变，内部不重排
             self.host._freeze_content_width(new_left)
             self.host.status.setText("已展开设置面板。")
@@ -691,12 +704,18 @@ class SidebarController:
         if can_resize_window:
             avail = (self.host.screen() or QtGui.QGuiApplication.primaryScreen())
             max_w = (avail.availableGeometry().width() if avail is not None else 10 ** 6)
-            new_win = min(float(old_win) + (new_left - old_left), max_w)
-            new_win = max(new_win, float(self.host.MIN_SIZE[0]))
+            # Remember both endpoints. At the window minimum a fold can only
+            # shrink partway, so adding the entire sidebar width back causes drift.
+            widths = self._window_widths
+            if widths is None or (not reversing and (not on or widths[0] != old_win)):
+                other = max(self.host.MIN_SIZE[0], min(old_win + new_left - old_left, max_w))
+                widths = (old_win, other) if on else (other, old_win)
+                self._window_widths = widths
+            new_win = min(widths[int(on)], max_w)
             if animate and abs(new_win - old_win) > 1:
                 self._animate_left_toggle(
                     old_left, new_left, float(old_win), float(new_win),
-                    chrome, opening=bool(on), on_done=_finished)
+                    chrome, on_done=_finished)
                 self.host._save_ui_state()
                 return
             if abs(new_win - old_win) > 1:
@@ -711,7 +730,7 @@ class SidebarController:
             right_w = max(1, total - new_left)
 
         self.host._apply_sizes(self.host.body_split, [new_left, right_w],
-                               animate, on_done=_finished)
+                               animate, duration=style.MOTION["sidebar"], on_done=_finished)
         self.host._save_ui_state()
 
     def _stop_left_anim(self) -> None:
@@ -723,23 +742,38 @@ class SidebarController:
             anim.stop()
         except RuntimeError:                     # DeleteWhenStopped 已经删了
             pass
+        self._finish_left_resize()
+
+    def _finish_left_resize(self):
         if self.host._left_animating:
             self.host._auto_resize_depth = max(0, self.host._auto_resize_depth - 1)
             self.host._left_animating = False
+            self.host.body_split.setStretchFactor(0, 0)
+            self.host.body_split.setStretchFactor(1, 1)
+            if self.host._user_size is not None:
+                self.host._user_size = (self.host.width(), self.host._user_size[1])
 
     def _animate_left_toggle(self, old_left: int, new_left: int,
                              old_win: float, new_win: float, chrome: int,
-                             opening: bool, on_done) -> None:
+                             on_done) -> None:
         """窗口宽度与 splitter 比例同一条进度：两边一起滑，不再先跳后补。"""
         self._stop_left_anim()
         anchor = self.host._frame_anchor()
         off = self.host._client_offset()
-        duration = int(getattr(self.host, "LAYOUT_ANIM_MS", 190))
+        duration = style.MOTION["sidebar"]
+        # When the right pane can retain its width, let Qt assign all width changes
+        # to the left pane. Avoid resizing every plot twice per native window resize.
+        split = self.host.body_split
+        fixed_right = abs((new_win - old_win) - (new_left - old_left)) < 1
+        if fixed_right:
+            split.setSizes([old_left, max(1, round(old_win) - old_left - chrome)])
+            split.setStretchFactor(0, 1)
+            split.setStretchFactor(1, 0)
         anim = QtCore.QVariantAnimation(self.host)
         anim.setDuration(duration)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
         self.host._left_animating = True
         self.host._auto_resize_depth += 1
 
@@ -748,26 +782,20 @@ class SidebarController:
             win = old_win + (new_win - old_win) * t
             left = int(round(old_left + (new_left - old_left) * t))
             width = int(round(win))
-            self.host.setGeometry(anchor.x() + off.x(), anchor.y() + off.y(),
-                                  width, self.host.height())
-            self.host.body_split.setSizes(
-                [left, max(1, width - left - chrome)])
+            if width != self.host.width():
+                self.host.setGeometry(anchor.x() + off.x(), anchor.y() + off.y(),
+                                      width, self.host.height())
+            if not fixed_right and left != self.host.left_wrap.width():
+                split.setSizes([left, max(1, width - left - chrome)])
 
         def done() -> None:
             self._left_anim = None
-            if self.host._left_animating:
-                self.host._auto_resize_depth = max(0, self.host._auto_resize_depth - 1)
-                self.host._left_animating = False
+            self._finish_left_resize()
             width = int(round(new_win))
             self.host.setGeometry(anchor.x() + off.x(), anchor.y() + off.y(),
                                   width, self.host.height())
             self.host.body_split.setSizes(
                 [int(new_left), max(1, width - int(new_left) - chrome)])
-            if self.host._user_size is not None:
-                delta = width - int(round(old_win))
-                self.host._user_size = (
-                    max(1, self.host._user_size[0] + delta),
-                    self.host._user_size[1])
             self.host._hold_content_min()
             on_done()
 
@@ -780,6 +808,7 @@ class SidebarController:
         """收起动画结束：这时才真正隐藏内容，再把左栏钉在轨道宽度上。"""
         self.host.left_content.setVisible(False)
         self.host.rail.show()
+        self.host.btn_left_dock.raise_()
         self.host._freeze_content_width(None)
         self.host.left_wrap.setMinimumWidth(self.host.LEFT_RAIL_W)
         self.host.left_wrap.setMaximumWidth(self.host.LEFT_RAIL_W)

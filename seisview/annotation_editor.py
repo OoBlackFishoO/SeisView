@@ -10,7 +10,7 @@ def corners(box):
     return box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()
 
 
-def button(text, tip):
+def button(text, tip=""):
     b = QtWidgets.QPushButton(text)
     b.setAutoDefault(False)
     b.setToolTip(tip)
@@ -33,6 +33,11 @@ class ProofCanvas(QtWidgets.QWidget):
         self.defaults = {k: Mark(k) for k in ("arrow", "zoom")}
         self.selected = None
         self.drag = None
+        self.factor = 1.
+        self.pan = Point()
+        self.panning = None
+        self.proof_limit = 1200
+        self.viewport_key = None
         self.tools = QtWidgets.QWidget()
         bar = QtWidgets.QHBoxLayout(self.tools)
         bar.setContentsMargins(0, 0, 0, 0)
@@ -61,7 +66,7 @@ class ProofCanvas(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout(self.inspector)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-        self.color = button("颜色", "选择标注颜色")
+        self.color = button("颜色")
         self.color.clicked.connect(self.choose_color)
         row.addWidget(self.color)
         self.shape = combo_type()
@@ -92,6 +97,9 @@ class ProofCanvas(QtWidgets.QWidget):
         self.leader = QtWidgets.QCheckBox("引线")
         self.leader.toggled.connect(lambda v: self.modify(leader=v))
         row.addWidget(self.leader)
+        self.link = button("联动各图", "把选中的放大框复制到各图，之后可以一起移动和缩放")
+        self.link.clicked.connect(self.toggle_link)
+        row.addWidget(self.link)
         row.addStretch()
         remove = button("删除", "删除选中的标注  Delete")
         remove.clicked.connect(self.remove)
@@ -107,9 +115,15 @@ class ProofCanvas(QtWidgets.QWidget):
         key = None
         if d.content() == "slice_image":
             if d.sheet.active():
-                key = (d.sheet.shape(), tuple(d.sheet.cells()), d.sheet.residual())
-            elif d.dataset_scope() != "all":
-                key = ("single", d._active, d._mode)
+                key = (d.sheet.shape(), tuple(d.sheet.cells()), d.sheet.residual(),
+                       tuple(d.sheet.links.windows[:len(d.sheet.cells())]))
+            else:
+                k = self.studio.source_index if d.dataset_scope() == "all" else None
+                key = self.source_key(k if k is not None else d._active)
+        viewport_key = (d.content(), d.sheet.shape() if d.sheet.active() else (1, 1))
+        if self.viewport_key != viewport_key:
+            self.viewport_key = viewport_key
+            self.reset_view()
         if key != self.context:
             self.context = key
             self.panels.clear()
@@ -118,16 +132,28 @@ class ProofCanvas(QtWidgets.QWidget):
         self.tools.setVisible(key is not None)
         self.update_controls()
 
+    def source_key(self, k):
+        return ("single", k, self.studio.dialog._workspace_mode)
+
+    def source_marks(self, k):
+        return self._marks_for(self.source_key(k))
+
+    def _marks_for(self, key):
+        history = self.history.get(key)
+        return history[0][-1] if history else ()
+
     @property
     def marks(self):
-        if self.context is None:
-            return ()
-        past, _ = self.history.get(self.context, ([()], []))
-        return past[-1]
+        return self._marks_for(self.context)
 
     def commit(self, marks):
         if self.context is None or tuple(marks) == self.marks:
             return
+        if self.selected is not None and self.selected < len(marks):
+            source = marks[self.selected]
+            if source.group:
+                marks = [replace(source, panel=m.panel) if m.group == source.group else m
+                         for m in marks]
         past, future = self.history.setdefault(self.context, ([()], []))
         past.append(tuple(marks))
         del past[:-60]
@@ -143,7 +169,7 @@ class ProofCanvas(QtWidgets.QWidget):
         self.tool_changed()
 
     def tool_changed(self):
-        self.selected = self.drag = None
+        self.selected = self.drag = self.panning = None
         self.setCursor(Qt.CrossCursor if self.tool else Qt.ArrowCursor)
         self.update_controls()
 
@@ -170,6 +196,28 @@ class ProofCanvas(QtWidgets.QWidget):
         for w in (self.zoom, self.shape, self.leader):
             w.setVisible(m.kind == "zoom")
         self.delete.setEnabled(self.selected is not None)
+        sheet = self.studio.dialog.sheet
+        self.link.setVisible(sheet.active() and m.kind == "zoom" and self.selected is not None)
+        self.link.setText("取消联动" if m.group else "联动各图")
+        aligned = not sheet.active() or sheet.links.aligned()
+        self.link.setEnabled(bool(m.group) or aligned)
+        self.link.setToolTip("放大区域、位置和倍率一起调整" if aligned
+                             else "各图网格或显示范围不同，请先对齐坐标。")
+
+    def toggle_link(self):
+        if self.selected is None:
+            return
+        items = list(self.marks)
+        src = items[self.selected]
+        sheet = self.studio.dialog.sheet
+        if src.group:
+            items = [replace(m, group=0) if m.group == src.group else m for m in items]
+        elif src.kind == "zoom" and sheet.active() and sheet.links.aligned():
+            group = max(m.group for m in items)+1
+            items[self.selected] = replace(src, group=group)
+            rows, cols = sheet.shape()
+            items.extend(replace(src, panel=k, group=group) for k in range(rows*cols) if k != src.panel)
+        self.commit(items)
 
     def choose_color(self):
         m = self.marks[self.selected] if self.selected is not None else self.defaults[self.tool]
@@ -193,7 +241,9 @@ class ProofCanvas(QtWidgets.QWidget):
     def remove(self):
         if self.selected is not None:
             items = list(self.marks)
-            items.pop(self.selected)
+            removed = items.pop(self.selected)
+            if removed.group:
+                items = [m for m in items if m.group != removed.group]
             self.selected = None
             self.commit(items)
 
@@ -205,11 +255,48 @@ class ProofCanvas(QtWidgets.QWidget):
             self.tool_changed()
         self.update()
 
+    def reset_view(self):
+        self.pan = Point()
+        self.panning = None
+        self.factor = 1.
+        self._zoom_changed()
+
+    def _zoom_changed(self):
+        self.studio.fit.setText("适应" if self.factor == 1 else f"{self.factor:.0%}")
+        # Redraw at higher resolution after the wheel settles, with a memory cap.
+        limit = 1200 if self.factor <= 1 else 2400 if self.factor <= 2 else 3600
+        if limit != self.proof_limit:
+            self.proof_limit = limit
+            self.studio.timer.start()
+        self.update()
+
     def image_rect(self):
         area = self.rect().adjusted(10, 10, -10, -10)
-        box = QtCore.QRect(QtCore.QPoint(), self.image.size().scaled(area.size(), Qt.KeepAspectRatio))
-        box.moveCenter(area.center())
+        size = self.image.size().scaled(area.size(), Qt.KeepAspectRatio)*self.factor
+        box = QtCore.QRect(QtCore.QPoint(), size)
+        x = max(0, (size.width()-area.width())/2)
+        y = max(0, (size.height()-area.height())/2)
+        self.pan = Point(clamp(self.pan.x(), -x, x), clamp(self.pan.y(), -y, y))
+        box.moveCenter(area.center()+self.pan.toPoint())
         return box
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if self.image.isNull() or not delta or self.drag or self.panning:
+            return
+        target = clamp(self.factor*1.2**clamp(delta/120, -5, 5), 1., 12.)
+        cursor = event.position()-Point(self.rect().center())
+        self.pan = cursor - (cursor-self.pan)*(target/self.factor)
+        self.factor = target
+        self._zoom_changed()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and not self.tool and not self.drag:
+            self.reset_view()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
 
     def area(self, panel):
         rect, _ = self.panels[panel]
@@ -247,10 +334,13 @@ class ProofCanvas(QtWidgets.QWidget):
         return None, None
 
     def mousePressEvent(self, event):
-        if event.button() != Qt.LeftButton or self.image.isNull() or not self.panels or not self.context:
+        if self.image.isNull() or event.button() not in (Qt.LeftButton, Qt.MiddleButton):
             return
         pos = event.position()
-        if self.tool:
+        if event.button() == Qt.MiddleButton:
+            self.panning = (pos, self.pan)
+            self.setCursor(Qt.ClosedHandCursor)
+        elif self.tool:
             for n in self.panels:
                 area = self.area(n)
                 if area.contains(pos):
@@ -263,6 +353,9 @@ class ProofCanvas(QtWidgets.QWidget):
             if self.selected is not None:
                 m = self.marks[self.selected]
                 self.drag = (m, handle, pos, self.area(m.panel), m)
+            elif self.factor > 1:
+                self.panning = (pos, self.pan)
+                self.setCursor(Qt.ClosedHandCursor)
             self.update_controls()
 
     def _moved(self, pos):
@@ -303,15 +396,37 @@ class ProofCanvas(QtWidgets.QWidget):
         return replace(m, zoom=clamp(round(scale, 1), 1.1, limit)).fit(aspect)
 
     def mouseMoveEvent(self, event):
-        if self.drag:
-            self.drag = (*self.drag[:4], self._moved(event.position()))
+        if self.panning:
+            start, origin = self.panning
+            self.pan = origin + (event.position()-start)
             self.update()
-        elif not self.tool and self.context:
+        elif self.drag:
+            before = self.drag[-1]
+            after = self._moved(event.position())
+            if before == after:
+                return
+            self.drag = (*self.drag[:4], after)
+            # Repaint only the union of the old and new overlays, including handles.
+            area = self.drag[3]
+            pt = self.image_rect().width()*25.4/self.studio.dialog.spin_w_mm.value()/72
+            pad = 6 + max(after.head, 2*after.width)*pt
+            for mark in (before, after):
+                a, b = mark.geometry(area)
+                box = Rect(a, b).normalized() if mark.kind == "arrow" else a.united(b)
+                self.update(box.adjusted(-pad, -pad, pad, pad).toAlignedRect())
+        elif not self.tool:
             _, handle = self.hit(event.position())
-            self.setCursor(Qt.ArrowCursor if handle is None else
+            self.setCursor((Qt.OpenHandCursor if self.factor > 1 else Qt.ArrowCursor) if handle is None else
                            Qt.SizeAllCursor if isinstance(handle, str) else Qt.CrossCursor)
 
     def mouseReleaseEvent(self, event):
+        if self.panning:
+            start, origin = self.panning
+            self.pan = origin + (event.position()-start)
+            self.panning = None
+            self.setCursor(Qt.CrossCursor if self.tool else Qt.OpenHandCursor)
+            self.update()
+            return
         if not self.drag or event.button() != Qt.LeftButton:
             return
         # Clicking a handle selects it without changing the observed size.
@@ -339,8 +454,11 @@ class ProofCanvas(QtWidgets.QWidget):
         elif e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             self.remove()
         elif e.key() == Qt.Key_Escape:
-            self.modes.button(0).setChecked(True)
-            self.tool_changed()
+            if self.studio.expand.isChecked():
+                self.studio.expand.setChecked(False)
+            else:
+                self.modes.button(0).setChecked(True)
+                self.tool_changed()
         else:
             offsets = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
                        Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}

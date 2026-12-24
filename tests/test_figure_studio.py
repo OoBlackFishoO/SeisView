@@ -48,6 +48,97 @@ class StudioTests(unittest.TestCase):
         self.dlg.content_ctl.set_value(mode)
         self.dlg._on_content()
 
+    def test_return_to_default_resizes_each_layout(self):
+        d = self.dlg
+        for layout in range(4):
+            d.sheet.shapes.button(layout).click()
+            initial = d.figure_options()
+            for key in ("column", "paper"):
+                d.studio.buttons[key].click()
+                self.assertFalse(d.auto_frame.isChecked())
+                d.spin_font_pt.setValue(8)
+                d.spin_line_pt.setValue(2)
+                d.spin_dpi.setValue(450)
+                d.studio.buttons["default"].click()
+                self.assertTrue(d.auto_frame.isChecked() and d.auto_font.isChecked())
+                self.assertEqual(initial, d.figure_options())
+
+    def test_preview_coalesces_styles_and_waits_for_drag(self):
+        d = self.dlg
+        d.show()
+        self.app.processEvents()
+        studio = d.studio
+        studio.refresh()
+        studio.schedule()
+        short = studio.timer.interval()
+        d.sheet.shapes.button(2).click()
+        self.assertGreater(studio.timer.interval(), short)
+        studio.canvas.panning = (None, None)
+        studio.refresh()
+        self.assertTrue(studio.timer.isActive())
+        studio.canvas.panning = None
+        studio.refresh()
+        self.assertFalse(studio.timer.isActive())
+        self.assertFalse(studio.canvas.image.isNull())
+
+    def test_inline_zoom_pan_and_per_source_export(self):
+        from seisview.figure_marks import Mark
+        d = self.dlg
+        self.assertEqual(d.dataset_scope(), "all")
+        d.show()
+        self.app.processEvents()
+        d.studio.refresh()
+        canvas = d.studio.canvas
+        original = d.figure_options()
+        canvas.commit([Mark("arrow")])
+        p = QtCore.QPointF(canvas.rect().center())
+        qt = QtCore.Qt
+        self.app.sendEvent(canvas, QtGui.QWheelEvent(
+            p, canvas.mapToGlobal(p), QtCore.QPoint(), QtCore.QPoint(0, 720),
+            qt.NoButton, qt.NoModifier, qt.ScrollUpdate, False))
+        self.assertGreater(canvas.factor, 1.)
+        before = canvas.image_rect()
+        a = p.toPoint() + QtCore.QPoint(64, 23)
+        b = a + QtCore.QPoint(33, -45)
+        QtTest.QTest.mousePress(canvas, qt.LeftButton, pos=a)
+        QtTest.QTest.mouseMove(canvas, b)
+        QtTest.QTest.mouseRelease(canvas, qt.LeftButton, pos=b)
+        self.assertNotEqual(before, canvas.image_rect())
+        self.assertEqual(d.figure_options(), original)
+        d.studio.fit.click()
+        self.assertEqual(canvas.factor, 1.)
+        d.studio.source.setCurrentIndex(0)
+        self.assertFalse(canvas.marks)
+        canvas.commit([Mark("zoom")])
+        d.combo_fmt.setCurrentIndex(d.combo_fmt.findData("svg"))
+        paths = self.service.export_figures(d, lambda *_: None)
+        # One extra inset only on the first dataset.
+        self.assertEqual([Path(f).read_text(encoding="utf8").count("<image") for f in paths], [2, 1])
+
+    def test_line_scope_and_custom_legend(self):
+        d = self.dlg
+        for kind, build in (("wiggle_image", self.service.build_wiggle_plot),
+                            ("wave_image", self.service.build_wave_plot)):
+            self.select(kind)
+            d.combo_overlay.setCurrentIndex(0)
+            d.chk_legend.setChecked(True)
+            d.line_style_editor.names[0].setText("原始记录")
+            d.legend_pos.setCurrentIndex(d.legend_pos.findData("custom"))
+            d.legend_x.setValue(60)
+            d.legend_y.setValue(15)
+            self.assertEqual(d.figure_options().legend_anchor, (.6, .15))
+            plot = build(d)
+            self.assertEqual([label.text for _, label in plot.getPlotItem().legend.items],
+                             ["原始记录", "second"])
+            plot.deleteLater()
+            for enabled in (False, True):
+                d.chk_legend.setChecked(enabled)
+                if enabled:
+                    d.combo_overlay.setCurrentIndex(1)
+                plot = build(d)
+                self.assertIsNone(plot.getPlotItem().legend)
+                plot.deleteLater()
+
     def test_all_styles_leave_colorbar_opt_in(self):
         from seisview.figure_options import ExportFigureOptions
         d = self.dlg
@@ -206,6 +297,7 @@ class StudioTests(unittest.TestCase):
 
     def test_edit_annotations_and_export(self):
         d = self.dlg
+        d.combo_scope.setCurrentIndex(0)
         c = d.studio.canvas
         d.show()
         self.app.processEvents()
@@ -297,10 +389,11 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(d.line_styles(), lines)
         self.select("wave_image")
         self.assertEqual(d.fmt(), "svg")
-        d.studio.buttons["slides"].click()
+        d.studio.buttons["column"].click()
+        d.studio.buttons["default"].click()
         self.assertEqual(d.line_styles(), lines)
         self.assertEqual(d.figure_options().cmap, "gray")
-        self.assertEqual(d.figure_options().pixel_size(), (1920, 1080))
+        self.assertEqual(d.figure_options().pixel_size(), (2126, 1535))
         self.assertEqual(self.win._display_settings(), before)
         self.assertEqual(d.path(), path)
         self.assertEqual(d.title_edit.text(), "同相轴")
@@ -413,7 +506,7 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(d.auto_font.isChecked())
         d.studio.styles.buttons["difference"].click()
         self.assertEqual(d.figure_options().font_pt, 9.5)
-        d.studio.apply("slides")
+        d.studio.apply("paper")
         self.assertEqual(d.figure_options().font_pt, 9.5)
         d.auto_font.click()
         auto = d.figure_options()
@@ -494,7 +587,7 @@ class StudioTests(unittest.TestCase):
                     draw.reset_mock()
                     self.service.preview_figure(d, quick=True)
                     self.service.export_figures(d, lambda *_: None)
-                    self.assertEqual(len(draw.call_args_list), 8 if layout else 2)
+                    self.assertEqual(len(draw.call_args_list), 8 if layout else 3)
                     for call in draw.call_args_list:
                         self.assertEqual(call.args[2:4], ("gray", (-.0014, .7)))
             d.levels.reset.click()

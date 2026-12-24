@@ -19,7 +19,7 @@ from .figure_options import (DEFAULT_LINE_STYLES, ExportFigureOptions,
                              FIGURE_TEXT, figure_labels as localize_figure)
 from .safe_write import staged
 from .volume import SLICE_LABELS
-from .widgets import ExportDialog, FigurePreviewDialog
+from .widgets import ExportDialog
 
 _LOG = logging.getLogger("seisview.export")
 
@@ -42,7 +42,7 @@ class ExportService:
         self.host = host
 
     # ------------------------------------------------------------ 入口
-    def open_dialog(self) -> None:
+    def open_dialog(self, *, project=None) -> None:
         """打开「导出 / 转换」对话框并按选择执行。"""
         host = self.host
         if not host.datasets:
@@ -51,7 +51,8 @@ class ExportService:
         host.tools.flush_seek()
         playing = host._timer.isActive()
         host._stop()
-        entries = [{"label": host._dataset_label(k), "vol": ds.vol, "pos": dict(ds.pos)}
+        entries = [{"label": host._dataset_label(k), "vol": ds.vol, "pos": dict(ds.pos),
+                    "display_name": ds.display_name, "hint": ds.hint}
                    for k, ds in enumerate(host.datasets)]
         active_ds = host.datasets[host.active]
         src = Path(active_ds.path) if active_ds.path else None
@@ -66,11 +67,13 @@ class ExportService:
         dlg.output_paths = lambda: self.output_paths(dlg)
         dlg.snapshot = initial
         dlg.source_paths = [ds.path for ds in host.datasets if ds.path]
-        dlg.previewRequested.connect(lambda: self.show_preview(dlg))
         dlg.studio.bind(self.preview_figure, host.render_slots())
         dlg.content_ctl.set_value("slice_image" if host.active in host.render_slots() else "wave_image")
         dlg._on_content()
         try:
+            if project is not None:
+                from .figure_project import apply
+                apply(dlg, *project)
             if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                 if playing:
                     host._toggle_play()
@@ -214,7 +217,7 @@ class ExportService:
         if dlg.content() == "slices":
             for ds, a, b, name in self._slice_jobs(dlg):
                 if b >= ds.vol.slice_index_range(dlg.slice_axis()):
-                    raise exporter.ExportError(f"{ds.vol.name} 的片层范围不足，请缩小导出范围。")
+                    raise exporter.ExportError(f"{ds.display_name} 的片层范围不足，请缩小导出范围。")
                 for i in range(a, b + 1):
                     yield Path(dlg.path()) / exporter.slice_name(name, i, exporter.SUFFIX_OF[dlg.fmt()])
             return
@@ -318,17 +321,29 @@ class ExportService:
             title=self._figure_title(k, dlg, "slice"))
         return plot
 
-    def _wiggle_source(self):
+    def _wiggle_source(self, dlg):
         slots = self.host.render_slots()
         if not slots:
             raise exporter.ExportError("当前没有可叠加的剖面。")
         k = self.host.active if self.host.active in slots else slots[0]
         ds = self.host.datasets[k]
+        if not self._overlay(dlg):
+            return k
         for j in slots:
             other = self.host.datasets[j]
-            if other.mode != ds.mode or other.vol.extent_of(other.mode) != ds.vol.extent_of(ds.mode):
-                raise exporter.ExportError("剖面方向或采样范围不一致，无法共用波形坐标轴。请分别导出。")
+            if (other.mode != ds.mode or other.vol.extent_of(other.mode) != ds.vol.extent_of(ds.mode)
+                    or other.vol.slice_view(other.mode, 0).shape != ds.vol.slice_view(ds.mode, 0).shape
+                    or (ds.mode == "shot" and self._options_of(dlg).offset_axis
+                        and other.pos["shot"]*other.vol.ds != ds.pos["shot"]*ds.vol.ds)):
+                raise exporter.ExportError("剖面方向或采样范围不一致，无法共用波形坐标轴。请改选「仅当前数据」。")
         return k
+
+    @staticmethod
+    def _overlay(dlg):
+        return not hasattr(dlg, "overlay_enabled") or dlg.overlay_enabled()
+
+    def _legend_name(self, dlg, k, lang):
+        return dlg.legend_name(k) if hasattr(dlg, "legend_name") else self._data_label(k, lang)
 
     def build_wiggle_plot(self, dlg, *, quick=False) -> view2d.pg.PlotWidget:
         """纯 wiggle 剖面：对比模式下把所有数据源叠加在同一张图里。"""
@@ -336,7 +351,8 @@ class ExportService:
         options = self._render_options(dlg, quick)
         lang = options.language
         settings = host._display_settings()
-        active = host.datasets[self._wiggle_source()]
+        source = self._wiggle_source(dlg)
+        active = host.datasets[source]
         use_offset = bool(options.offset_axis and active.mode == "shot")
         xlabel, ylabel, _ = self.figure_labels(active.mode, lang, use_offset)
         if options.xlabel_override is not None:
@@ -351,9 +367,13 @@ class ExportService:
         styles = self._styles_of(dlg, host) or list(DEFAULT_LINE_STYLES)
         # 只叠**能出当前这个面**的数据源：对比组里可能混着低维数据（三维组里的
         # 二维剖面、二维组里的一条道），它们的切面尺寸与这张图对不上，硬叠会错位。
-        slots = host.render_slots() or (host.active,)
+        slots = host.render_slots() if self._overlay(dlg) else (source,)
         sets = [self.figure_wiggle_set(k, line_styles=styles, quick=quick) for k in slots]
-        labels = [self._data_label(k, lang) for k in slots]
+        if len(sets) > 1 and not settings.normalize_traces:
+            # Independent scales would hide amplitude differences (e.g. A vs 2A).
+            scale = max(item[2] for item in sets)
+            sets = [(img, limits, scale, pen) for img, limits, _, pen in sets]
+        labels = [self._legend_name(dlg, k, lang) for k in slots]
         return view2d.build_wiggle_figure(
             sets[0][0] if sets else np.zeros((1, 1), dtype=np.float32),
             extent, xlabel, ylabel, sets,
@@ -375,9 +395,9 @@ class ExportService:
         ylabel = (options.ylabel_override if options.ylabel_override is not None
                   else text["wave_y"])
         entries = [(t, amp, styles[k % len(styles)],
-                    self._data_label(k, lang) if multi else name)
+                    self._legend_name(dlg, k, lang) if multi else name)
                    for k, (t, amp, _screen_style, name)
-                   in enumerate(host._traces()[0])]
+                   in enumerate(host._traces()[0]) if self._overlay(dlg) or k == host.active]
         rng = getattr(dlg, "time_range", None)
         return view2d.build_trace_figure(
             entries, xlabel=xlabel, ylabel=ylabel,
@@ -417,8 +437,9 @@ class ExportService:
             try:
                 plot = self.build_slice_plot(k, dlg)
                 with staged(out) as (draft,):
-                    if hasattr(dlg, "studio") and dlg.studio.canvas.marks:
-                        montage.annotated_single(plot, dlg, options, draft)
+                    marks = dlg.studio.canvas.source_marks(k) if hasattr(dlg, "studio") else ()
+                    if marks:
+                        montage.annotated_single(plot, dlg, options, draft, marks=marks)
                     else:
                         view2d.export_figure(plot, str(draft), dlg.fmt(), options)
                 made.append(str(out))
@@ -477,7 +498,9 @@ class ExportService:
         if not quick:
             return options
         # Bound interactive redraws even for 500 mm / 600 DPI print layouts.
-        dpi = min(options.dpi, int(1200 * 25.4 / max(options.width_mm, options.height_mm)))
+        canvas = getattr(getattr(dlg, "studio", None), "canvas", None)
+        limit = getattr(canvas, "proof_limit", 1200)
+        dpi = min(options.dpi, int(limit * 25.4 / max(options.width_mm, options.height_mm)))
         return replace(options, dpi=dpi)
 
     def preview_figure(self, dlg, *, quick=False) -> QtGui.QImage:
@@ -509,16 +532,3 @@ class ExportService:
         finally:
             plot.close()
             plot.deleteLater()
-
-    def show_preview(self, dlg) -> None:
-        try:
-            image = self.preview_figure(dlg)
-        except Exception as exc:
-            self.host._error("预览失败", f"{type(exc).__name__}: {exc}")
-            return
-        options = self._options_of(dlg)
-        px_w, px_h = options.pixel_size()
-        info = (f"目标尺寸：{px_w} × {px_h} px　"
-                f"{options.width_mm:g} × {options.height_mm:g} mm　"
-                f"{options.dpi} DPI")
-        FigurePreviewDialog(image, info, dlg).exec()

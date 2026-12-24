@@ -3,6 +3,7 @@ import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import style
+from .about import show_about
 from .figure_assistant import AI_LABEL, endpoint
 from .widgets import MarkedCheckBox, SplitDefaultsDialog, WheelSafeComboBox
 
@@ -85,6 +86,9 @@ class PreferencesDialog(QtWidgets.QDialog):
         form.setVerticalSpacing(12)
         form.addRow("更多外观", self.other)
         form.addRow("字号与间距", self.density)
+        self.reduce_motion = MarkedCheckBox("减少动态效果")
+        self.reduce_motion.setChecked(style.reduce_motion)
+        form.addRow("", self.reduce_motion)
         column.addLayout(form)
         hint = QtWidgets.QLabel("主题仅改变工作区外观，导出图片保留自己的配色。")
         hint.setObjectName("Hint")
@@ -141,10 +145,23 @@ class PreferencesDialog(QtWidgets.QDialog):
         actions.addWidget(hint)
         actions.addStretch()
         self.ai = QtWidgets.QWidget()
-        self.tabs.addTab(self.ai, AI_LABEL)
+        self.tabs.addTab(self.ai, "实验性功能")
         api = QtWidgets.QFormLayout(self.ai)
         api.setContentsMargins(18, 24, 18, 18)
         api.setVerticalSpacing(16)
+        self.enable_ai = MarkedCheckBox("启用 " + AI_LABEL)
+        self.enable_ai.setChecked(parent._settings.value("figure/enable_ai", False, type=bool))
+        api.addRow(self.enable_ai)
+        hint = QtWidgets.QLabel("开启后，绘图工具栏会显示 AI 微调入口。")
+        hint.setObjectName("Hint")
+        api.addRow(hint)
+        self.api_fields = QtWidgets.QWidget()
+        api.addRow(self.api_fields)
+        api = QtWidgets.QFormLayout(self.api_fields)
+        api.setContentsMargins(0, 8, 0, 0)
+        api.setVerticalSpacing(14)
+        self.api_fields.setVisible(self.enable_ai.isChecked())
+        self.enable_ai.toggled.connect(self.api_fields.setVisible)
         api.addRow(QtWidgets.QLabel("Chat Completions 兼容服务"))
         self.url = QtWidgets.QLineEdit(parent._settings.value("figure/endpoint", "", type=str))
         self.url.setPlaceholderText("https://…/v1/chat/completions")
@@ -162,6 +179,9 @@ class PreferencesDialog(QtWidgets.QDialog):
         actions.button(QtWidgets.QDialogButtonBox.Save).setText("保存")
         actions.button(QtWidgets.QDialogButtonBox.Save).setObjectName("Primary")
         actions.button(QtWidgets.QDialogButtonBox.Cancel).setText("取消")
+        about = actions.addButton("关于 SeisView", QtWidgets.QDialogButtonBox.HelpRole)
+        about.setObjectName("Link")
+        about.clicked.connect(lambda: show_about(self))
         actions.rejected.connect(self.reject)
         actions.accepted.connect(self.accept)
         root.addWidget(actions)
@@ -196,7 +216,7 @@ class PreferencesDialog(QtWidgets.QDialog):
 
     def accept(self):
         url = self.url.text().strip()
-        if url:
+        if self.enable_ai.isChecked() and url:
             try:
                 endpoint(url)
             except ValueError as exc:

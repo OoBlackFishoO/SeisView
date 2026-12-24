@@ -10,8 +10,8 @@
 # 语言写 zh-CN（0x0804 + Unicode 码页 0x04B0），于是文件里的中文说明能正常显示。
 VSVersionInfo(
     ffi=FixedFileInfo(
-        filevers=(0, 6, 10, 0),
-        prodvers=(0, 6, 10, 0),
+        filevers=(0, 7, 8, 0),
+        prodvers=(0, 7, 8, 0),
         mask=0x3F,
         flags=0x0,
         OS=0x40004,
@@ -26,12 +26,12 @@ VSVersionInfo(
                 [
                     StringStruct("CompanyName", "OoBlackFishoO"),
                     StringStruct("FileDescription", "SeisView 地震数据可视化"),
-                    StringStruct("FileVersion", "0.6.10"),
+                    StringStruct("FileVersion", "0.7.8"),
                     StringStruct("InternalName", "SeisView"),
                     StringStruct("LegalCopyright", "MIT License"),
                     StringStruct("OriginalFilename", "SeisView.exe"),
                     StringStruct("ProductName", "SeisView"),
-                    StringStruct("ProductVersion", "0.6.10"),
+                    StringStruct("ProductVersion", "0.7.8"),
                 ],
             )
         ]),

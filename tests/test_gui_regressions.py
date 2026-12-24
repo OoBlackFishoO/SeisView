@@ -99,24 +99,27 @@ class GuiRegressionTest(unittest.TestCase):
         self.assertEqual(pos, {k: dict(ds.pos) for k, ds in enumerate(self.win.datasets)})
         self.assertEqual(picked, [])
 
+    def test_wave_fit_resumes_auto_range(self):
+        trace = self.win.trace_view
+        view = trace.plot.getViewBox()
+        view.scaleBy((.5, .5))
+        self.assertFalse(trace.fit_button.isHidden())
+        trace.fit_button.click()
+        self.assertTrue(all(view.autoRangeEnabled()))
+        self.assertTrue(trace.fit_button.isHidden())
+
     def test_auto_button_is_not_a_pick(self):
         panel = self.win.panels[0]
-        btn = panel.view.getPlotItem().autoBtn
-        btn.setVisible(True)
-        QtTest.QTest.qWait(20)
-        center = btn.mapToScene(btn.boundingRect().center())
-        local = panel.view.mapFromScene(center)
-        self.assertTrue(panel.view._on_plot_button(QtCore.QPointF(local)))
-        middle = QtCore.QPointF(panel.view.width() / 2.0, panel.view.height() / 2.0)
-        self.assertFalse(panel.view._on_plot_button(middle))
-        # 真正点一次：必须只复位视野，不能顺手取道（绿线错位的原 bug）
+        btn = panel.view.fit_button
+        self.assertTrue(btn.isHidden())
         picked = []
         panel.view.picked.connect(lambda c, r: picked.append((c, r)))
         panel.view.getViewBox().setRange(xRange=(1, 2), yRange=(1, 2))
-        QtTest.QTest.mouseClick(panel.view.viewport(),
-                                QtCore.Qt.MouseButton.LeftButton,
-                                QtCore.Qt.KeyboardModifier.NoModifier, local)
         QtTest.QTest.qWait(20)
+        self.assertFalse(btn.isHidden())
+        QtTest.QTest.mouseClick(btn, QtCore.Qt.LeftButton)
+        QtTest.QTest.qWait(20)
+        self.assertTrue(btn.isHidden())
         self.assertEqual(picked, [])
         xr, yr = panel.view.getViewBox().viewRange()
         x0, x1, y0, y1 = panel.view._extent
@@ -559,21 +562,21 @@ class GuiRegressionTest(unittest.TestCase):
         raw_key = (0, False)
         raw_before = self.win._raw_cache[raw_key][0]
         base_before = self.win._shared_base_clim()
-        calls = []
-        orig_refresh = self.win._refresh_panel
-
-        def spy(k):
-            calls.append(k)
-            return orig_refresh(k)
-
-        self.win._refresh_panel = spy
-        try:
-            self.win.contrast.set_value(200)
-            self.assertEqual(calls, [])          # 定时器未到，先不重绘
+        from unittest.mock import patch
+        from seisview import render
+        view = self.win.panels[0].view
+        with patch.object(view, "recolor", wraps=view.recolor) as paint, \
+                patch.object(view, "set_slice", wraps=view.set_slice) as full:
+            for value in range(110, 201, 10):
+                self.win.contrast.set_value(value)
+            paint.assert_not_called()
             QtTest.QTest.qWait(60)
-        finally:
-            del self.win._refresh_panel
-        self.assertGreaterEqual(len(calls), 1)
+            self.win._flush_contrast()
+            paint.assert_called_once()
+            full.assert_not_called()
+        expected_rgba = render.to_rgba(raw_before, self.win.cmap_combo.cmap(),
+                                        self.win._scale_window(base_before))
+        np.testing.assert_array_equal(view._img.image, expected_rgba)
         # 切片数组与基准窗口都没有被重算
         self.assertIs(self.win._raw_cache[raw_key][0], raw_before)
         self.assertIs(self.win._shared_base_clim(), base_before)

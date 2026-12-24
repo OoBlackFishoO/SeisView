@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pyqtgraph as pg
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from . import style, view2d
 
@@ -28,6 +28,9 @@ class TraceView(QtWidgets.QWidget):
 
         self.plot = pg.PlotWidget(background=style.GL_BG)
         self.plot.setMenuEnabled(False)
+        self.plot.hideButtons()
+        self.fit_button = view2d.FitButton(self.plot, self.reset_view, automatic=True)
+        self.plot.scene().sigMouseClicked.connect(self._click)
         self.plot.showGrid(x=True, y=True, alpha=0.14)
         self.plot.setMinimumHeight(70)
         vb = self.plot.getViewBox()
@@ -52,6 +55,13 @@ class TraceView(QtWidgets.QWidget):
         self._curves: list[pg.PlotDataItem] = []
         lay.addWidget(self.plot)
 
+    def _click(self, ev):
+        if ev.double() and ev.button() == QtCore.Qt.LeftButton:
+            self.reset_view()
+
+    def reset_view(self):
+        self.plot.getViewBox().enableAutoRange()
+
     def set_traces(self, traces: list) -> None:
         """``traces`` = ``[(时间, 振幅, (颜色, 线型), 名称), ...]``，按数据顺序叠加。"""
         while len(self._curves) < len(traces):
@@ -63,11 +73,13 @@ class TraceView(QtWidgets.QWidget):
             curve.setData([], [])
 
     def clear(self) -> None:
+        self.reset_view()
         for curve in self._curves:
             curve.setData([], [])
 
     def restyle(self) -> None:
         """换主题：画布底、坐标轴、零基准线重刷（屏上没有图例）。"""
+        self.fit_button.restyle()
         self.plot.setBackground(style.GL_BG)
         self.plot.setLabel("bottom", "时间 T (s)", color=style.TEXT_DIM)
         self.plot.setLabel("left", "振幅", color=style.TEXT_DIM)

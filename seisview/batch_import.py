@@ -68,7 +68,6 @@ class ImportRow:
 
     def update_axes(self):
         info = self.variable.currentData()
-        self.variable.setToolTip(self.variable.currentText())
         memory = loaders.get_axis_memory(f"{loaders.file_fingerprint(self.path)}:{info.key}")
         guess = list(info.roles or memory or loaders.guess_roles(info.shape))
         self.axes.clear()
@@ -81,7 +80,7 @@ class ImportRow:
                 self.axes.setCurrentIndex(self.axes.count() - 1)
         self.axes.setEnabled(not info.roles and info.ndim > 1)
         self.source.setText("道头" if info.roles else "已记住" if memory else "请核对")
-        self.source.setToolTip(self.extra.get("meta", {}).get("summary", "无道头时沿用当前标尺，请核实单位。"))
+        self.source.setToolTip(self.extra.get("meta", {}).get("summary", "沿用当前标尺，请核对单位"))
         self.ds.setEnabled(info.ndim == 3)
         self.dx.setEnabled(info.ndim >= 2)
 
@@ -102,7 +101,7 @@ class BatchImport(QtWidgets.QDialog):
         layout.addWidget(title)
         guide = QtWidgets.QLabel("S 炮点　 R 检波点　 T 时间")
         guide.setObjectName("Hint")
-        guide.setToolTip("轴序按原始维度填写。无道头时使用当前标尺作为初值。")
+        guide.setToolTip("轴序按文件原始维度填写")
         layout.addWidget(guide)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -124,7 +123,7 @@ class BatchImport(QtWidgets.QDialog):
         self.share = QtWidgets.QPushButton("沿用首份标尺")
         self.share.setAutoDefault(False)
         self.share.setVisible(len(self.rows) > 1)
-        self.share.setToolTip("用第一行的采样间隔覆盖其余行的对应项，保留各自的变量与轴序。")
+        self.share.setToolTip("将首行的采样间隔应用到其余行")
         self.share.clicked.connect(self.share_scales)
         actions.addWidget(self.share)
         layout.addLayout(actions)

@@ -71,6 +71,7 @@ class ExportFigureOptions:
     colorbar_pos: str = "right"       # right / bottom
     colorbar_label: bool = False      # 论文插图通常只留刻度数字，不加“振幅”
     legend: bool = True               # wiggle / 波形图：多份数据叠加时显示图例
+    legend_anchor: tuple[float, float] = (1., 0.)
     ticks_inside: bool = True         # True 刻度朝图内 / False 朝图外
     x_tick_major: float = 0.0         # >0 = 自定义横轴主刻度间隔（s 或 m）
     y_tick_major: float = 0.0         # >0 = 自定义纵轴主刻度间隔
@@ -122,12 +123,10 @@ class ExportFigureOptions:
 
 # Output styles never change the active slice, data range, captions or destination.
 FIGURE_PRESETS = {
+    "default": ("默认", ExportFigureOptions()),
     "paper": ("论文双栏", ExportFigureOptions()),
     "column": ("论文单栏", ExportFigureOptions(
         width_mm=90, height_mm=70, dpi=600, font_pt=8, line_width_pt=0.6)),
-    "slides": ("宽屏 16∶9", ExportFigureOptions(
-        width_mm=254, height_mm=142.9, dpi=192, font_pt=18, line_width_pt=1.5,
-        colorbar_label=True)),
 }
 
 
@@ -143,11 +142,13 @@ def panel_typography(width_mm, height_mm, shape, *, title=False, bar=None, bar_l
     Limit the effective width for very short panels to the 16:9 aspect ratio.
     '''
     rows, cols = shape
-    column, paper, slides = (FIGURE_PRESETS[k][1] for k in ("column", "paper", "slides"))
+    column, paper = (FIGURE_PRESETS[k][1] for k in ("column", "paper"))
+    # Keep the previous interpolation for manually specified large figures.
+    large = ExportFigureOptions(width_mm=254, font_pt=18, line_width_pt=1.5)
 
     def interpolate(width, height):
         size = min(width, height * 16 / 9)
-        a, b = (column, paper) if size <= paper.width_mm else (paper, slides)
+        a, b = (column, paper) if size <= paper.width_mm else (paper, large)
         fraction = (size - a.width_mm) / (b.width_mm - a.width_mm)
         font = a.font_pt + fraction * (b.font_pt - a.font_pt)
         stroke = a.line_width_pt + fraction * (b.line_width_pt - a.line_width_pt)

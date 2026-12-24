@@ -31,7 +31,7 @@ _OWN_ATTRS = {
         "raw_cache", "panel_cache", "shared_base_cache", "face_clim_cache",
         "base_clims", "clims", "active_clim", "stats", "has_valid_stats", "host",
     },
-    "sidebar": {"_jump_guard_until", "_anchor_revision", "_jump_token", "_left_anim", "host"},
+    "sidebar": {"_jump_guard_until", "_anchor_revision", "_jump_token", "_left_anim", "_window_widths", "host"},
 }
 
 

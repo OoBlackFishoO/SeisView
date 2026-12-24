@@ -104,14 +104,14 @@ class FigureLevels(QtWidgets.QWidget):
         for name, key in (("跟随主视图", "screen"), ("P95", "p95"), ("P98", "p98"),
                           ("P99", "p99"), ("手动 ±", "symmetric"), ("自定上下限", "manual")):
             self.mode.addItem(name, key)
-        self.mode.setToolTip("色限决定振幅到颜色的映射。P95、P98、P99 按采样振幅绝对值的百分位估算。超出范围的值显示为端色，原始数据不变。")
+        self.mode.setToolTip("按绝对振幅的百分位设定色限，原值不变")
         row.addWidget(self.mode, 1)
         self.adjust = slider_type(QtCore.Qt.Orientation.Horizontal)
         self.adjust.setRange(-40, 40)
         self.adjust.setValue(0)
         self.adjust.setMinimumWidth(75)
         self.adjust.setAccessibleName("导出对比度")
-        self.adjust.setToolTip("向右增强对比度，向左减弱。中点保持原色限。")
+        self.adjust.setToolTip("向右增强对比度，中点复位")
         self.low = QtWidgets.QLineEdit()
         self.high = QtWidgets.QLineEdit()
         for edit, name in ((self.low, "下限"), (self.high, "上限")):
@@ -213,14 +213,14 @@ class ShotSheet(QtWidgets.QWidget):
         self.shapes.idToggled.connect(self._layout_changed)
         from .widgets import MarkedCheckBox
         self.share_axes = MarkedCheckBox("共享坐标轴")
-        self.share_axes.setToolTip("同一行共用纵轴，同一列共用横轴。仅合并范围和采样一致的坐标，保留各图刻度线。")
+        self.share_axes.setToolTip("仅共享范围和采样一致的坐标轴")
         self.share_axes.toggled.connect(lambda _: self.edited.emit())
         self.delta = MarkedCheckBox("C = B − A")
         self.delta.setEnabled(len(self.eligible) >= 2)
-        self.delta.setToolTip("要求两格为同一炮且网格一致。按原始振幅相减，三格均不应用 AGC。")
+        self.delta.setToolTip("同炮、同网格相减，三图均不使用 AGC")
         self.delta.toggled.connect(lambda _: self.changed.emit())
         self.enhance = MarkedCheckBox("增强残差")
-        self.enhance.setToolTip("只改变 C 的色限，按残差的对称 P98 显示。三幅共用配色。")
+        self.enhance.setToolTip("仅将 C 的色限改为残差的对称 P98")
         self.enhance.toggled.connect(lambda _: self.changed.emit())
 
         grid = QtWidgets.QGridLayout(self.controls)
@@ -232,6 +232,13 @@ class ShotSheet(QtWidgets.QWidget):
         diff.addWidget(self.enhance)
         diff.addStretch()
         grid.addLayout(diff, 4, 0)
+        from .panel_links import Links
+        self.links = Links(self)
+        self.link_button = QtWidgets.QPushButton("联动与范围…")
+        self.link_button.setObjectName("Ghost")
+        self.link_button.setAutoDefault(False)
+        self.link_button.clicked.connect(self.links.edit)
+        grid.addWidget(self.link_button, 5, 0)
         for n, letter in enumerate("ABCD"):
             cell = QtWidgets.QWidget()
             line = QtWidgets.QHBoxLayout(cell)
@@ -244,9 +251,9 @@ class ShotSheet(QtWidgets.QWidget):
             source.setAccessibleName(f"{letter} 数据源")
             source.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             for k in self.eligible:
-                name = dialog._entries[k]["vol"].name
-                source.addItem(f"{k+1}  {name}", k)
-                source.setItemData(source.count()-1, name, QtCore.Qt.ItemDataRole.ToolTipRole)
+                name = dialog._entries[k]["display_name"]
+                source.addItem(style.source_icon(k), f"{k+1}  {name}", k)
+                source.setItemData(source.count()-1, dialog._entries[k]["hint"], QtCore.Qt.ItemDataRole.ToolTipRole)
             line.addWidget(source, 1)
             shot = spin_type()
             shot.setAccessibleName(f"{letter} 炮索引")
@@ -259,8 +266,12 @@ class ShotSheet(QtWidgets.QWidget):
                 source.setCurrentIndex(n % len(self.eligible))
                 self._source(n, initial=True)
             source.currentIndexChanged.connect(lambda index, n=n: self._source(n))
-            shot.valueChanged.connect(lambda _: self.edited.emit())
+            shot.valueChanged.connect(lambda _, n=n: self._shot_changed(n))
         self.controls.hide()
+
+    def _shot_changed(self, n):
+        self.links.sync(n)
+        self.edited.emit()
 
     def _source(self, n, initial=False):
         _, source, spin = self.fields[n]
@@ -269,13 +280,15 @@ class ShotSheet(QtWidgets.QWidget):
         offset = n//len(self.eligible) if initial else 0
         current = int(entry["pos"].get("shot", 0))
         index = (current + offset) % vol.ns if initial else min(spin.value(), vol.ns-1)
-        source.setToolTip(vol.name)
+        source.setToolTip(entry["hint"])
         spin.setToolTip(f"炮索引 0 – {vol.ns-1}")
         with QtCore.QSignalBlocker(spin):
             spin.setRange(0, vol.ns-1)
             spin.setValue(index)
             spin.setEnabled(vol.ns > 1)
-        self.edited.emit()
+        if not initial:
+            self.links.sync()
+            self.edited.emit()
 
     def _layout_changed(self, index, checked):
         if checked:
@@ -304,8 +317,11 @@ class ShotSheet(QtWidgets.QWidget):
         self.setVisible(bool(self.eligible) and self.d.content() in ("slice_image", "wiggle_image"))
         self.controls.setVisible(self.active())
         rows, cols = self.shape()
+        if self.residual():
+            self.links.windows[1] = self.links.windows[0]
+        self.links.sync()
         self.enhance.setVisible(self.residual())
-        self.delta.setVisible(self.d.content() == "slice_image" and (rows, cols) == (1, 3))
+        self.delta.setVisible(len(self.eligible) >= 2 and self.d.content() == "slice_image" and (rows, cols) == (1, 3))
         for i, (cell, _, _) in enumerate(self.fields):
             cell.setVisible(i < (2 if self.residual() else rows * cols))
 
@@ -332,6 +348,8 @@ class DataReceipt(QtWidgets.QFrame):
         layout.addWidget(self.info)
         self.sample_title = QtWidgets.QLabel()
         self.sample_title.setObjectName("SourceName")
+        self.sample_title.setTextFormat(QtCore.Qt.PlainText)
+        self.sample_title.setWordWrap(True)
         layout.addWidget(self.sample_title)
         self.samples = QtWidgets.QTableWidget()
         self.samples.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -353,7 +371,7 @@ class DataReceipt(QtWidgets.QFrame):
         details = []
         for i in indices:
             v = d._entries[i]["vol"]
-            details.append(f"{i+1}    {v.name}\n      {v.ns} 炮  ×  {v.nr} 道  ×  {v.nt} 采样")
+            details.append(f"{i+1}    {d._entries[i]['display_name']}\n      {v.ns} 炮  ×  {v.nr} 道  ×  {v.nt} 采样")
         self.files.setText("\n\n".join(details))
         self.info.setText(d.scale_label.text() if d.content() == "slices"
                           else d.scale_label.text().split("\n")[-1])
@@ -370,7 +388,7 @@ class DataReceipt(QtWidgets.QFrame):
             return
         sample = vol.slice_view(axis, index)[:10, :4]
         name = {"shot": "共炮点", "recv": "共检波点", "time": "时间切片"}[axis]
-        self.sample_title.setText(f"原值节选     ·     数据 {i+1}    ·    {name} {index}")
+        self.sample_title.setText(f"原值节选     ·     {i+1} · {entry['display_name']}    ·    {name} {index}")
         self.samples.setRowCount(sample.shape[0])
         self.samples.setColumnCount(sample.shape[1])
         self.samples.setHorizontalHeaderLabels([f"列 {j}" for j in range(sample.shape[1])])

@@ -8,6 +8,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import style, view2d
+from .recent_files import RecentRow
 from .widgets import ArrayViewDialog, ColormapCombo, MarkedCheckBox, PlayheadTrack, WheelSafeComboBox
 from .volume import SeisVolume
 
@@ -57,24 +58,21 @@ class RecentShortcuts(QtWidgets.QWidget):
         label = QtWidgets.QLabel("最近打开")
         label.setObjectName("Hint")
         column.addWidget(label, 0, QtCore.Qt.AlignHCenter)
-        self.buttons = []
-        for i in range(3):
-            button = QtWidgets.QPushButton()
-            button.setObjectName("Link")
-            button.setCursor(QtCore.Qt.PointingHandCursor)
-            button.clicked.connect(lambda checked=False, n=i: host._open_recent(self.entries[n]))
+        self.setMinimumWidth(320)
+        self.setMaximumWidth(420)
+        self.buttons = [RecentRow(host) for _ in range(3)]
+        for button in self.buttons:
             column.addWidget(button)
-            self.buttons.append(button)
+
+    def sizeHint(self):
+        return QtCore.QSize(420, super().sizeHint().height())
 
     def refresh(self, entries):
         self.entries = entries[:len(self.buttons)]
         for i, button in enumerate(self.buttons):
             button.setVisible(i < len(self.entries))
             if i < len(self.entries):
-                item = self.entries[i]
-                text = self.host._recent_text(item, "", button.fontMetrics())
-                button.setText(text.replace("&", "&&"))
-                button.setToolTip(item.path + (f"\n变量 {item.key}" if item.key else ""))
+                button.bind(self.entries[i], self.entries)
         self.setVisible(bool(self.entries))
 
 
@@ -83,13 +81,21 @@ def open_button(host, primary=False):
     button.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
     button.setObjectName("OpenStart" if primary else "OpenFile")
     button.setText("打开文件")
-    button.setMinimumSize(142 if primary else 98, 34 if primary else 30)
-    button.setToolTip("打开文件  ·  Ctrl+O     新建窗口  ·  Ctrl+N")
+    button.setMinimumSize(146 if primary else 104, 34 if primary else 30)
+    button.setCursor(QtCore.Qt.PointingHandCursor)
+    button.setAccessibleDescription("点击打开文件，右侧箭头展开更多操作")
     button.clicked.connect(host.open_file)
     menu = QtWidgets.QMenu(button)
-    menu.addAction("打开文件\\tCtrl+O", host.open_file)
-    menu.addAction("新建窗口\\tCtrl+N", lambda: host.new_window())
+    menu.addAction("打开数据文件\tCtrl+O", host.open_file)
+    menu.addAction("打开绘图工程…", host.open_figure_project)
+    if not primary:
+        reload = menu.addAction("重新载入当前数据\tF5", lambda: host.file_refresh.reload())
+        menu.aboutToShow.connect(lambda: reload.setVisible(
+            bool(host.datasets and host.datasets[host.active].path)))
+    menu.addAction("新建窗口\tCtrl+N", lambda: host.new_window())
     button.setMenu(menu)
+    button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+    button.customContextMenuRequested.connect(lambda _: menu.popup(button.mapToGlobal(QtCore.QPoint(0, button.height()))))
     return button
 
 
@@ -120,10 +126,8 @@ def welcome(host):
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(12)
     host.btn_sample = SampleButton("浏览一份数据", "选道与逐炮播放")
-    host.btn_sample.setToolTip("载入合成数据，点击剖面选道或播放 24 炮记录")
     host.btn_sample.clicked.connect(host.load_sample)
     host.btn_compare_sample = SampleButton("对比两份数据", "原始振幅与 2 倍增益", compare=True)
-    host.btn_compare_sample.setToolTip("并排查看同一份数据放大前后的波形，可点「差值」比较")
     host.btn_compare_sample.clicked.connect(lambda: demo(host))
     row.addWidget(host.btn_sample, 1)
     row.addWidget(host.btn_compare_sample, 1)
@@ -142,9 +146,9 @@ def demo(host):
     base = host.vol
     base.name = "A · 原始振幅"
     host._append_dataset(SeisVolume("B · 2 倍增益", base.data * 2,
-                                    dt=base.dt, dx=base.dx, ds=base.ds), "", "B")
+                                    dt=base.dt, dx=base.dx, ds=base.ds, meta={"demo_gain": 2}), "", "B")
     host._apply_layout("ST")
-    host.status.setText("B 是 A 的 2 倍。点「差值」查看 B − A，或点剖面比较同一道波形。")
+    host.status.setText("B 是 A 的 2 倍。点「分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
 
 
 SPEEDS = (("慢速", 150), ("中速", 70), ("快速", 35), ("极快", 16))
@@ -155,7 +159,7 @@ _VALUES = ("spin_manual", "spin_wig", "contrast", "gain")
 
 def display_state(host):
     state = {k: getattr(host, k).isChecked() for k in _FLAGS}
-    # 保持旧书签的两个布尔字段，界面用一个互斥选项表示。
+    # 保留工作区的两个布尔字段，界面用一个互斥选项表示。
     state["chk_wiggle"] = host.wave_mode.value() != "off"
     state["chk_pure"] = host.wave_mode.value() == "pure"
     state.update({k: getattr(host, k).currentData() for k in _COMBOS})
@@ -201,6 +205,52 @@ def apply_display(host, state):
         host._relayout_content(animate=False)
 
 
+class SourceButton(QtWidgets.QPushButton):
+    """独立的更多操作按钮，点击时不切换数据。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.setMinimumHeight(30)
+        self.full_name = self.source_tip = ""
+        self.more = QtWidgets.QToolButton(self)
+        self.more.setText("…")
+        self.more.setCursor(QtCore.Qt.PointingHandCursor)
+        self.more.setFixedSize(26, 22)
+        self.more.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.more.hide()
+
+    def bind(self, number, ds):
+        self.full_name = f"{number}    {ds.display_name}"
+        self.more.setAccessibleName(f"管理数据 {number}")
+        self.setAccessibleName(self.full_name)
+        self.source_tip = ds.hint
+        self._elide()
+
+    def _elide(self):
+        text = self.fontMetrics().elidedText(self.full_name, QtCore.Qt.ElideMiddle, max(1, self.width()-46))
+        self.setText(text.replace("&", "&&"))
+        self.setToolTip(self.source_tip or (self.full_name if text != self.full_name else ""))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.more.move(self.width()-31, (self.height()-self.more.height())//2)
+        self._elide()
+
+    def enterEvent(self, ev):
+        super().enterEvent(ev)
+        self.more.show()
+
+    def leaveEvent(self, ev):
+        super().leaveEvent(ev)
+        self.more.hide()
+        QtWidgets.QToolTip.hideText()
+
+    def hideEvent(self, ev):
+        self.more.hide()
+        super().hideEvent(ev)
+
+
 class Workbench(QtWidgets.QFrame):
     """Single navigation strip beneath the panel splitter."""
     def __init__(self, host):
@@ -216,7 +266,6 @@ class Workbench(QtWidgets.QFrame):
         host.btn_play.clicked.connect(host._toggle_play)
         host.speed_combo = WheelSafeComboBox()
         host.speed_combo.setAccessibleName("播放速度")
-        host.speed_combo.setToolTip("播放速度 · 播放中可直接切换")
         for name, interval in SPEEDS:
             host.speed_combo.addItem(name, interval)
         host.speed_combo.setCurrentIndex(1)
@@ -224,7 +273,6 @@ class Workbench(QtWidgets.QFrame):
         host.speed_combo.currentIndexChanged.connect(host._on_speed)
         host.chk_loop = MarkedCheckBox("循环")
         host.chk_loop.setChecked(True)
-        host.chk_loop.setToolTip("播放到最后一片后从头开始")
         host.btn_prev = QtWidgets.QPushButton("‹")
         host.btn_next = QtWidgets.QPushButton("›")
         host.btn_prev.clicked.connect(lambda: host._step(-1))
@@ -244,7 +292,6 @@ class Workbench(QtWidgets.QFrame):
         seek.setSpacing(5)
         self.wrapped = False
         for btn, tip in [(host.btn_prev, "上一切片"), (host.btn_next, "下一切片")]:
-            btn.setToolTip(tip)
             btn.setAccessibleName(tip)
             btn.setFixedWidth(28)
         self.transport = (host.btn_play, host.speed_combo, host.chk_loop,
@@ -262,25 +309,71 @@ class Workbench(QtWidgets.QFrame):
         seek.addStretch(0)
         self.gradient = QtWidgets.QLabel()
         seek.addWidget(self.gradient)
-        self.diff = QtWidgets.QPushButton("差值")
-        self.diff.clicked.connect(self.compare)
-        row.addWidget(self.diff, 0, 4)
-        self.bookmarks = QtWidgets.QPushButton("书签")
-        self.bookmark_menu = QtWidgets.QMenu(self)
-        self.bookmarks.setMenu(self.bookmark_menu)
-        self.bookmark_menu.aboutToShow.connect(self.menu)
-        row.addWidget(self.bookmarks, 0, 5)
-        self._marks = {}
         self._cmap = None
         self.has_gradient = False
         self.source_buttons = []
         for i in range(3):
-            button = QtWidgets.QPushButton()
-            button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-            button.setMinimumHeight(29)
+            button = SourceButton()
+            button.more.clicked.connect(
+                lambda checked=False, k=i, b=button: self.source_menu(k, b, b.more.geometry().bottomLeft()))
             button.clicked.connect(lambda _checked=False, k=i: host._on_active_changed(k))
+            button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            button.customContextMenuRequested.connect(
+                lambda pt, k=i, b=button: self.source_menu(k, b, pt))
             host.source_rows.addWidget(button)
             self.source_buttons.append(button)
+
+        for widget in (host.file_label, host.dataset_combo):
+            widget.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(
+                lambda pt, item=widget: self.source_menu(host.active, item, pt))
+
+    def source_menu(self, index, widget, point):
+        h = self.host
+        if not 0 <= index < len(h.datasets):
+            return
+        ds = h.datasets[index]
+        menu = QtWidgets.QMenu()
+        rename = menu.addAction("重命名显示名称…")
+        copy = menu.addAction("复制文件路径")
+        folder = menu.addAction("打开所在文件夹")
+        copy.setVisible(bool(ds.path))
+        folder.setVisible(bool(ds.path))
+        remove = None
+        if len(h.datasets) > 1:
+            menu.addSeparator()
+            remove = menu.addAction("从对比移除这份数据")
+        chosen = menu.exec(widget.mapToGlobal(point))
+        if not chosen or index >= len(h.datasets) or h.datasets[index] is not ds:
+            return
+        if chosen is rename:
+            dialog = QtWidgets.QInputDialog(h)
+            dialog.setWindowTitle("重命名显示名称")
+            dialog.setLabelText("仅修改显示名称，留空恢复自动命名。")
+            dialog.setTextValue(ds.alias)
+            field = dialog.findChild(QtWidgets.QLineEdit)
+            field.setMaxLength(48)
+            field.setPlaceholderText(ds.auto_name)
+            if dialog.exec() and index < len(h.datasets) and h.datasets[index] is ds:
+                self.set_alias(index, dialog.textValue())
+            dialog.deleteLater()
+        elif chosen is copy:
+            QtWidgets.QApplication.clipboard().setText(ds.path)
+        elif chosen is folder:
+            directory = str(Path(ds.path).absolute().parent)
+            if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(directory)):
+                h.status.setText(f"无法打开目录 {directory}")
+        elif chosen is remove:
+            h.dataset_service.remove_dataset(index)
+
+    def set_alias(self, index, name):
+        h = self.host
+        ds = h.datasets[index]
+        name = name.strip()[:48]
+        if ds.alias != name:
+            ds.alias = name
+            h._refresh_all()
+            h._remember_session()
 
     def focus_view(self, enabled):
         """Temporarily hide sibling branches without changing the layout model."""
@@ -290,7 +383,7 @@ class Workbench(QtWidgets.QFrame):
             target = next((w for k, w in (("slice", h.slice_holder), ("trace", h.trace_holder),
                                             ("right", h.right_holder)) if available[k]), None)
             if target is None or h._drag or h._left_animating:
-                h.btn_focus.setChecked(False)
+                h.focus_action.setChecked(False)
                 return
             h._stop_all_size_anims()
             h._stop_layout_anim()
@@ -305,7 +398,6 @@ class Workbench(QtWidgets.QFrame):
             self._focus_state = (hidden, splits)
             for widget in hidden:
                 widget.hide()
-            h.btn_focus.setText("退出专注")
         elif self._focus_state:
             hidden, splits = self._focus_state
             self._focus_state = None
@@ -313,7 +405,6 @@ class Workbench(QtWidgets.QFrame):
                 widget.show()
             for sp, sizes in splits:
                 sp.setSizes(sizes)
-            h.btn_focus.setText("专注")
             h._hold_content_min()
 
     def seek(self, pos):
@@ -350,12 +441,18 @@ class Workbench(QtWidgets.QFrame):
         h.btn_load.setVisible(multi or bool(h.src_path and h.table.infos() and h.table.infos()[0].ndim > 1
                                            and not h.table.infos()[0].roles))
         h.btn_load.setText("载入所选变量" if multi else "重新确认轴序")
-        h.btn_values.setVisible(bool(h.datasets))
+        self.sync_variable_values()
+
+    def sync_variable_values(self):
+        h = self.host
+        info = h.table.current_info()
+        h.btn_values.setVisible(bool(h.datasets and h.src_path and info and info.ndim == 1
+                                     and info.key != h.datasets[h.active].key))
 
     def sync_source(self):
         h = self.host
         ds = h.datasets[h.active]
-        name = Path(ds.path).name if ds.path else ds.vol.name
+        name = ds.display_name
         count = f" 等 {len(h.datasets)} 份数据" if len(h.datasets) > 1 else ""
         h.setWindowTitle(f"{name}{count}")
         h.sources.setVisible(len(h.datasets) > 1)
@@ -364,23 +461,22 @@ class Workbench(QtWidgets.QFrame):
             button.setVisible(k < len(h.datasets))
             if k >= len(h.datasets):
                 continue
-            v = h.datasets[k].vol
-            label = f"{k+1}    {v.name}"
-            button.setText(button.fontMetrics().elidedText(label, QtCore.Qt.TextElideMode.ElideMiddle, 196).replace("&", "&&"))
-            button.setToolTip(f"{v.name}   ·   {v.dt * 1000:g} ms")
+            button.bind(k+1, h.datasets[k])
             bg = style.CARD if k == h.active else style.PANEL
             color = colors[k][0]
             border = color if k == h.active else style.LINE
             sheet = (f"QPushButton {{text-align:left; color:{color}; background:{bg};"
-                                 f"border:1px solid {border}; padding:4px 9px; border-radius:5px;}}"
-                                 f"QPushButton:hover {{background:{style.BTN_HOVER};}}")
+                                 f"border:1px solid {border}; padding:4px 32px 4px 9px; border-radius:5px;}}"
+                                 f"QPushButton:hover {{background:{style.BTN_HOVER};}}"
+                                 f"QToolButton {{background:transparent; color:{color}; font-size:16px;"
+                                 f"padding:0 0 4px; border:0; border-radius:4px;}}"
+                                 f"QToolButton:hover {{background:{style.LINE_HI};}}")
             if sheet != button.styleSheet():
                 button.setStyleSheet(sheet)
         path = str(ds.path or "")
+        h.file_label.setText(name)
+        h.file_label.setToolTip(ds.hint)
         if path:
-            p = Path(path)
-            h.file_label.setText(f"{p.name}   /   {ds.key}")
-            h.file_label.setToolTip(path)
             if path in self.sources:
                 if h.src_path != path or not h.table.infos():
                     h.table.fill(self.sources[path])
@@ -391,8 +487,6 @@ class Workbench(QtWidgets.QFrame):
             h.src_path = ""
             h.table.fill([])
             h.btn_load.setEnabled(False)
-            h.file_label.setText("示例数据")
-            h.file_label.setToolTip(ds.vol.name)
         vol = ds.vol
         h.src_info.setText(vol.meta.get("summary") or
                            f"{vol.ns} 炮 × {vol.nr} 道 × {vol.nt} 采样")
@@ -408,7 +502,7 @@ class Workbench(QtWidgets.QFrame):
             h._show_variable_values(h.src_path, info.key)
             return
         s, r = h.pos["shot"], h.pos["recv"]
-        ArrayViewDialog(f"{h.vol.name}   S={s}   R={r}", h.vol.take_trace(s, r), h).exec()
+        ArrayViewDialog(f"{h.datasets[h.active].display_name}   S={s}   R={r}", h.vol.take_trace(s, r), h).exec()
 
     def sync(self):
         h = self.host
@@ -418,10 +512,11 @@ class Workbench(QtWidgets.QFrame):
         if not can_step and h._timer.isActive():
             h._stop()
         for w in self.transport:
-            w.setVisible(bool(slots) or can_step)
+            w.setVisible(can_step)
             w.setEnabled(can_step)
         lo, hi = h._clim
-        text = ("共享 " if len(slots) > 1 else "") + f"{lo:.3g} … {hi:.3g}"
+        limits = f"±{hi:.3g}" if -lo == hi and hi > 0 else f"{lo:.3g} … {hi:.3g}"
+        text = ("共享 " if len(slots) > 1 else "") + limits
         if h.chk_agc.isChecked() and h.mode != "time":
             text = "AGC  " + text
         self.scale.setText(text if slots else "单道波形")
@@ -434,11 +529,7 @@ class Workbench(QtWidgets.QFrame):
             intervals = {(d.vol.dt, d.vol.dx, d.vol.ds) for d in h.datasets}
             if len(intervals) > 1:
                 self.scale.setText("标尺不同 · " + text)
-        self.scale.setToolTip(self.scale.text())
-        self.gradient.setToolTip(self.scale.text())
-        self.diff.setVisible(len(slots) >= 2)
         self.fit_legend()
-        self.diff.setToolTip("按原始振幅计算两幅剖面之差。三幅剖面时可切换比较对象。")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -453,7 +544,7 @@ class Workbench(QtWidgets.QFrame):
             return sum(w.minimumSizeHint().boundedTo(w.maximumSize()).expandedTo(w.minimumSize()).width()
                        + spacing for w in items if not w.isHidden())
 
-        buttons = occupied((*self.transport[:3], self.diff, self.bookmarks), grid.horizontalSpacing())
+        buttons = occupied(self.transport[:3], grid.horizontalSpacing())
         spacing = self.navigation.layout().spacing()
         seek = occupied((self.host.slice_slider, self.host.btn_prev, self.host.btn_next), spacing)
         wrap = bool(seek) and width < buttons + seek + 105
@@ -474,7 +565,7 @@ class Workbench(QtWidgets.QFrame):
             self.wrapped = wrap
             grid.removeWidget(self.navigation)
             if wrap:
-                grid.addWidget(self.navigation, 1, 0, 1, 6)
+                grid.addWidget(self.navigation, 1, 0, 1, 4)
             else:
                 grid.addWidget(self.navigation, 0, 3)
 
@@ -482,14 +573,7 @@ class Workbench(QtWidgets.QFrame):
         if self.has_gradient:
             room -= self.gradient.sizeHint().width() + spacing
         self.gradient.setVisible(self.has_gradient and room >= 0)
-        self.scale.setVisible(room >= self.scale.sizeHint().width() + spacing)
-
-    def compare(self):
-        from .quality import compare_faces
-        self.host._stop()
-        self.flush_seek()
-        compare_faces(self.host)
-
-    def menu(self):
-        from .quality import bookmark_menu
-        bookmark_menu(self.host, self.bookmark_menu, self._marks)
+        # Reserve a little room for fractional-DPI rounding and fallback glyphs.
+        needed = self.scale.sizeHint().width() + 6
+        self.scale.setMinimumWidth(needed)
+        self.scale.setVisible(room >= needed + spacing)

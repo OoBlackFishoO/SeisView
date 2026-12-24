@@ -44,10 +44,13 @@ class Entry:
     pos: dict = field(default_factory=lambda: {"shot": 0, "recv": 0, "time": 0})
     scales: tuple = ()
     fingerprint: str = ""
+    alias: str = ""
 
     def label(self) -> str:
         """菜单里显示的名字：文件名 + 变量名（同一文件多个变量时才加）。"""
         base = Path(self.path).name or self.path or "（未知文件）"
+        if self.alias:
+            base = f"{self.alias} · {base}"
         if self.key and self.key not in base:
             return f"{base} · {self.key}"
         return base
@@ -85,12 +88,13 @@ def _entry_from_dict(raw) -> Entry | None:
             type(v) in (int, float) and 0 < v <= 1e9 for v in scales)):
         scales = []
     return Entry(path=path, key=key or "", name=name or "", scales=tuple(scales),
+                 alias=raw["alias"].strip()[:48] if isinstance(raw.get("alias"), str) else "",
                  fingerprint=str(raw.get("fingerprint", "")),
                  mode=mode, pos=_clip_pos(raw.get("pos")))
 
 
 def _entry_to_dict(entry: Entry) -> dict:
-    return {"path": entry.path, "key": entry.key, "name": entry.name,
+    return {"path": entry.path, "key": entry.key, "alias": entry.alias, "name": entry.name,
             "mode": entry.mode, "pos": _clip_pos(entry.pos),
             "scales": list(entry.scales), "fingerprint": entry.fingerprint}
 

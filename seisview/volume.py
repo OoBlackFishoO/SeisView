@@ -196,7 +196,7 @@ def agc(arr: np.ndarray, window: int = 0, axis: int = 0) -> np.ndarray:
 
 def display_face(vol: SeisVolume, mode: str, index: int, *,
                  max_side: int | None = None,
-                 agc_window: int | None = None) -> np.ndarray:
+                 agc_window: int | None = None, window=None) -> np.ndarray:
     """**二维剖面与三维贴图共用的唯一显示数组入口。**
 
     先选取需要显示的道，按原始时间采样做 AGC，最后抽稀时间轴。
@@ -214,19 +214,25 @@ def display_face(vol: SeisVolume, mode: str, index: int, *,
         assert agc_window % 2 == 1, f"AGC 滑动窗口必须是奇数，收到 {agc_window}"
 
     img = vol.slice_view(mode, index)
+    first, end = 0, len(img)
+    if window is not None:
+        left, right, first, last = window
+        img = img[:, left:right+1]
+        end = last+1
     if agc_window is None or mode == "time":
+        img = img[first:end]
         if max_side:
             return decimate(img, max_cols=int(max_side), max_rows=int(max_side))
         return np.ascontiguousarray(img)
     rows, cols = img.shape
-    sr = max(1, -(-rows // max_side)) if max_side else 1
+    sr = max(1, -(-(end-first) // max_side)) if max_side else 1
     sc = max(1, -(-cols // max_side)) if max_side else 1
     selected = img[:, ::sc]
     # Bound temporary AGC buffers on long records.
     chunk = max(1, 1_000_000 // max(1, rows))
-    out = np.empty((len(range(0, rows, sr)), selected.shape[1]), dtype=np.float32)
+    out = np.empty((len(range(first, end, sr)), selected.shape[1]), dtype=np.float32)
     for j in range(0, selected.shape[1], chunk):
-        out[:, j:j+chunk] = agc(selected[:, j:j+chunk], int(agc_window), axis=0)[::sr]
+        out[:, j:j+chunk] = agc(selected[:, j:j+chunk], int(agc_window), axis=0)[first:end:sr]
     return out
 
 

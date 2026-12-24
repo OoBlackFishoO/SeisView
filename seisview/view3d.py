@@ -351,7 +351,7 @@ class VolumeView3D(gl.GLViewWidget):
         az, el = _FOCUS.get(mode, (40.0, 22.0))
         dist = self._fit_distance(az, el)
         self._auto_fit = True               # 换面就是重新取景，之后继续跟着面板尺寸走
-        if not animate:
+        if not animate or style.reduce_motion:
             self.opts["azimuth"], self.opts["elevation"] = az, el
             self.opts["distance"] = dist
             self.update()
@@ -363,7 +363,7 @@ class VolumeView3D(gl.GLViewWidget):
         ]
 
     def _run_anim(self, obj, prop: bytes, target: float, angular: bool = True,
-                  duration: int = 520) -> QtCore.QPropertyAnimation:
+                  duration: int = style.MOTION["camera"]) -> QtCore.QPropertyAnimation:
         cur = float(obj.property(prop.decode()))
         end = cur + (((target - cur + 180.0) % 360.0) - 180.0) if angular else target
         anim = QtCore.QPropertyAnimation(obj, prop, self)

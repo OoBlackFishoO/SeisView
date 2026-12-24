@@ -37,6 +37,99 @@ class StartupTests(unittest.TestCase):
         w.router = SimpleNamespace(secondary=secondary, publish=lambda paths: None, folder=self.folder)
         return w
 
+    def test_splash_keeps_moving_during_restore_without_progress(self):
+        from seisview.startup import Startup
+        splash = Startup()
+        self.addCleanup(splash.close)
+        splash.show()
+        splash.restoring()
+        splash.timer.stop()
+        splash.setValue(20)
+        frames = []
+        for t in (2.8, 3.45, 2.8+2.45):
+            splash.elapsed = t
+            frames.append(splash.grab().toImage())
+        self.assertNotEqual(frames[0], frames[1])
+        self.assertEqual(frames[0], frames[2])
+        self.assertEqual(splash.percent, 20)
+
+    def test_splash_restores_before_workspace_and_can_skip(self):
+        from seisview.startup import Startup
+        w = self.w
+        with patch("seisview.main_window._PERSIST_UI", True):
+            w.open_path(self.files[0])
+            w._remember_session()
+            for cancel in (True, False):
+                child = self.window()
+                child.hide()
+                splash = Startup()
+                self.addCleanup(splash.close)
+                splash.show()
+                splash.restoring()
+                if cancel:
+                    splash.skip.click()
+                with patch.object(QtWidgets, "QProgressDialog", side_effect=AssertionError):
+                    self.assertEqual(child.restore_last_session(child.startup_session(), progress=splash),
+                                     not cancel)
+                self.assertTrue(splash.isVisible())
+                self.assertFalse(child.isVisible())
+                self.assertEqual(len(child.datasets), int(not cancel))
+                child.show()
+                splash.finish()
+                self.assertLessEqual(splash.fade.duration(), 125)
+                # First layout may occupy an entire event-loop turn on a busy host.
+                for _ in range(50):
+                    if not splash.isVisible():
+                        break
+                    QtTest.QTest.qWait(10)
+                self.assertFalse(splash.isVisible())
+
+    def test_alias_session_recent_and_clear_keep_source(self):
+        w = self.w
+        with patch("seisview.main_window._PERSIST_UI", True):
+            w.open_path(self.files[0])
+            physical = w.vol.name
+            w.tools.set_alias(0, "自定义名称")
+            self.assertEqual(w.vol.name, physical)
+            recent = w._recent_entries()[0]
+            self.assertEqual(recent.alias, "自定义名称")
+            saved = session.parse(w._settings.value("session/last"))
+            other = self.window()
+            self.assertTrue(other.restore_last_session(saved))
+            self.assertEqual(other.datasets[0].display_name, recent.alias)
+            w.clear_data()
+            self.assertIn("最近文件", w.status.text())
+            QtTest.QTest.keyClick(w, QtCore.Qt.Key_Z, QtCore.Qt.ControlModifier)
+            self.assertEqual(w.datasets[0].alias, recent.alias)
+            w.clear_data()
+            w._open_recent(recent)
+            self.assertEqual(w.datasets[0].alias, recent.alias)
+            w.tools.set_alias(0, "")
+            self.assertIn("先打开 A.npz", w.file_label.text())
+            self.assertEqual(w.datasets[0].path, self.files[0])
+
+    def test_restore_cleared_changed_file_and_retry(self):
+        w = self.w
+        w.open_path(self.files[0])
+        w.clear_data()
+        self.assertFalse(hasattr(w, "btn_restore_clear"))
+        self.assertTrue(w._cleared)
+        with patch.object(tasks, "run_offthread", side_effect=tasks.Cancelled):
+            QtTest.QTest.keyClick(w, QtCore.Qt.Key_Z, QtCore.Qt.ControlModifier)
+        self.assertFalse(w.datasets)
+        self.assertTrue(w._cleared)
+        w._fill_recent_menu()
+        w.recent_menu.actions()[0].trigger()
+        self.assertEqual(w.datasets[0].path, self.files[0])
+        w.btn_clear.click()
+        np.savez(self.files[0], trace=np.zeros(91))
+        with patch.object(w, "_error") as error:
+            QtTest.QTest.keyClick(w, QtCore.Qt.Key_Z, QtCore.Qt.ControlModifier)
+        error.assert_called_once()
+        self.assertFalse(w.datasets)
+        self.assertFalse(hasattr(w, "btn_restore_clear"))
+        self.assertTrue(w._cleared)
+
     def test_repeat_mode_and_animation_are_saved_only_on_accept(self):
         w = self.w
 

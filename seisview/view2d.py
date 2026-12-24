@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+from html import escape
+
 import re
 from pathlib import Path
 
@@ -232,9 +234,56 @@ class _TitleLabel(QtWidgets.QLabel):
         self.setToolTip(self._full if shown != self._full else "")
 
 
+class FitButton(QtWidgets.QToolButton):
+    """复位视窗的浮动按钮，独立于绘图场景和导出的图像。"""
+
+    def __init__(self, plot, reset, *, automatic=False):
+        super().__init__(plot.viewport())
+        self.vb = plot.getViewBox()
+        self.full = None
+        self.automatic = automatic
+        self.setFixedSize(26, 26)
+        self.setAccessibleName("恢复全图")
+        self.setToolTip("恢复全图 · 双击图像也可复位")
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.clicked.connect(reset)
+        self.restyle()
+        self.hide()
+        self.parentWidget().installEventFilter(self)
+        if automatic:
+            self.vb.sigStateChanged.connect(self.sync)
+        else:
+            self.vb.sigRangeChanged.connect(self.sync)
+
+    def restyle(self):
+        self.setIcon(QtGui.QIcon(icons.reset_view(16, style.TEXT)))
+        self.setStyleSheet(f"QToolButton {{background:{style.CARD}; border:1px solid {style.LINE_HI};"
+                           f"border-radius:6px; padding:0;}} QToolButton:hover {{background:{style.BTN_HOVER};}}")
+
+    def eventFilter(self, obj, event):
+        if event.type() == QtCore.QEvent.Resize:
+            self.move(obj.width() - self.width() - 10, 12)
+        return False
+
+    def set_home(self, bounds):
+        self.full = bounds
+        self.sync()
+
+    def sync(self):
+        if self.automatic:
+            self.setVisible(not all(self.vb.autoRangeEnabled()))
+            return
+        changed = self.full is not None and any(
+            abs(current - target) > abs(home[1] - home[0]) * 1e-6
+            for actual, home in zip(self.vb.viewRange(), self.full)
+            for current, target in zip(actual, home))
+        self.setVisible(changed)
+
+
 class SliceView(pg.PlotWidget):
     """一个切片面的显示控件。"""
 
+    rangeEdited = QtCore.Signal()
     picked = QtCore.Signal(int, int)            # (列号, 行号)，原始数据网格索引
     hovered = QtCore.Signal(int, int)           # (列号, 行号)，原始数据网格索引
     hover_left = QtCore.Signal()               # 鼠标离开画面 / 移到复位按钮上
@@ -256,15 +305,9 @@ class SliceView(pg.PlotWidget):
         self._img = pg.ImageItem(axisOrder="row-major", autoDownsample=False)
         self.addItem(self._img)
 
-        # 左下角那个 "A" 是 pyqtgraph 自带的自动范围按钮。把它改造成“复位视野”，
-        # 并且下面会阻止它被误判成一次取道（绿线错位的根因）。
-        self._fit_btn = self.getPlotItem().autoBtn
-        try:
-            self._fit_btn.setToolTip("复位视野")
-            self._fit_btn.clicked.disconnect()
-        except (RuntimeError, TypeError):        # pragma: no cover
-            pass
-        self._fit_btn.clicked.connect(self._fit_range)
+        self.hideButtons()
+        self.fit_button = FitButton(self, self._reset_view)
+        vb.sigRangeChangedManually.connect(lambda *_: self.rangeEdited.emit())
 
         # 单道波形取自哪一道的提示线：竖线 + 文字标签
         self._wiggles: list[pg.PlotDataItem] = []
@@ -274,6 +317,12 @@ class SliceView(pg.PlotWidget):
         self._tag = pg.TextItem("", color=style.OK, anchor=(0, 0), fill=_tag_brush())
         self._tag.setVisible(False)
         self.addItem(self._tag, ignoreBounds=True)
+        self._tag.setZValue(20)
+        self._tag.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self._pointer = None
+        self._reference_text = ""
+        vb.sigRangeChanged.connect(self._position_tag)
+        vb.sigResized.connect(self._position_tag)
 
         self._shape = (0, 0)      # (行=纵轴, 列=横轴)，当前显示数组
         self._full = (0, 0)       # 抽稀前的原始网格尺寸
@@ -286,6 +335,9 @@ class SliceView(pg.PlotWidget):
         self._apply_style(grid=True)
 
     # ------------------------------------------------------------ 数据
+    def recolor(self, img, cmap, clim):
+        self._img.setImage(render.to_rgba(img, cmap, clim), autoLevels=False, levels=None)
+
     def set_slice(self, img: np.ndarray, extent: tuple[float, float, float, float],
                   cmap: str, clim: tuple[float, float],
                   xlabel: str, ylabel: str,
@@ -313,8 +365,7 @@ class SliceView(pg.PlotWidget):
         self._extent = extent
 
         self._apply_style(grid)
-        rgba = render.to_rgba(img, cmap, clim)
-        self._img.setImage(rgba, autoLevels=False, levels=None)
+        self.recolor(img, cmap, clim)
         self._img.setVisible(show_image)
         # The preview may skip samples. Give pixel centres their true spacing
         # even when the input length isn't divisible by the stride.
@@ -354,21 +405,16 @@ class SliceView(pg.PlotWidget):
                 pass
 
     def restyle(self) -> None:
-        """换主题：底色 / 坐标轴 / 提示线与标签全部重刷。
-
-        提示线那一对（``_line`` / ``_tag``）没有单独改色的接口，直接换一对新的，
-        可见性与当前值照抄过来，免得换主题把提示线弄丢。
-        """
         self._apply_style(self._grid_on)
-        line_on, tag_on = self._line.isVisible(), self._tag.isVisible()
-        self.removeItem(self._line)
-        self.removeItem(self._tag)
-        self._line = pg.InfiniteLine(angle=90, movable=False, pen=_line_pen())
-        self._tag = pg.TextItem("", color=style.OK, anchor=(0, 0), fill=_tag_brush())
-        self.addItem(self._line, ignoreBounds=True)
-        self.addItem(self._tag, ignoreBounds=True)
-        self._line.setVisible(line_on)
-        self._tag.setVisible(tag_on)
+        self._line.setPen(_line_pen())
+        self.fit_button.restyle()
+        self._tag.setColor(style.OK)
+        self._tag.fill = _tag_brush()
+        self._tag.update()
+
+    def _reset_view(self):
+        self._fit_range()
+        self.rangeEdited.emit()
 
     def _fit_range(self) -> None:
         """把视野复位到整幅数据。
@@ -386,6 +432,7 @@ class SliceView(pg.PlotWidget):
         vb.setLimits(xMin=x0, xMax=x1, yMin=y0, yMax=y1)
         vb.disableAutoRange()
         vb.setRange(rect=QtCore.QRectF(x0, y0, x1 - x0, y1 - y0), padding=0.0)
+        self.fit_button.set_home(((x0, x1), (y0, y1)))
 
     def slice_shape(self) -> tuple[int, int]:
         return self._shape
@@ -427,21 +474,6 @@ class SliceView(pg.PlotWidget):
         row = int(np.clip(fy * rows, 0, rows - 1))
         return col, row
 
-    def _on_plot_button(self, pos: QtCore.QPointF) -> bool:
-        """控件坐标是否落在 pyqtgraph 的复位按钮上（点按钮不能算取道）。
-
-        **不能要求按钮当前可见**：按钮只在鼠标悬停时才显示，按下那一刻可能还没
-        来得及显示。几何位置始终固定在左下角，按位置判断才可靠。
-        """
-        btn = getattr(self, "_fit_btn", None)
-        if btn is None:
-            return False
-        try:
-            scene_pt = self.mapToScene(pos.toPoint())
-            return btn.contains(btn.mapFromScene(scene_pt))
-        except (RuntimeError, TypeError):        # pragma: no cover
-            return False
-
     def _line_pixel_x(self) -> float | None:
         """绿线在控件坐标里的 x；线不可见时返回 None。"""
         if not self._line.isVisible():
@@ -453,7 +485,38 @@ class SliceView(pg.PlotWidget):
 
     def _on_reference_line(self, pos: QtCore.QPointF) -> bool:
         x = self._line_pixel_x()
-        return x is not None and abs(pos.x() - x) <= 6.0
+        return (x is not None and abs(pos.x()-x) <= 6
+                and self.image_rect().contains(pos.toPoint()))
+
+    def _position_tag(self, *_):
+        # Place the label in screen pixels, including after zooming a linked panel.
+        if (not self._reference_text or self._pointer is None or
+                not (self._ref_drag or self._on_reference_line(self._pointer))):
+            self._tag.hide()
+            return
+        vb = self.getViewBox()
+        box = vb.sceneBoundingRect()
+        x = vb.mapViewToScene(QtCore.QPointF(self._line.getXPos(), 0)).x()
+        if not box.left() <= x <= box.right():
+            self._tag.hide()
+            return
+        left, right = x-box.left(), box.right()-x
+        tag = self._tag
+        if tag.toPlainText() != self._reference_text:
+            tag.setText(self._reference_text)
+        width = tag.boundingRect().width()
+        if max(left, right) < width+10:
+            tag.setText(self._reference_text.replace("  ", "\n"))
+            width = tag.boundingRect().width()
+        start = x+6 if right >= width+10 or right >= left else x-width-6
+        start = max(box.left()+2, min(start, box.right()-width-2))
+        top = box.top()+5
+        if self.fit_button.isVisible() and start + width + 3 >= self.fit_button.x():
+            top = max(top, self.fit_button.geometry().bottom() + 4)
+        tag.setPos(vb.mapSceneToView(QtCore.QPointF(start, top)))
+        # TextItem.setVisible updates its device transform immediately, before the
+        # first frame after a range change. QGraphicsItem.show bypasses that hook.
+        tag.setVisible(True)
 
     def keyPressEvent(self, ev) -> None:                # noqa: N802 （Qt 接口名）
         if (ev.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier
@@ -466,18 +529,16 @@ class SliceView(pg.PlotWidget):
         super().keyPressEvent(ev)
 
     def mouseMoveEvent(self, ev) -> None:
+        self._pointer = ev.position()
         if self._ref_drag:
             cell = self._to_cell(self.mapToView(ev.position()))
             if cell is not None and cell[0] != self._ref_last_col:
                 self._ref_last_col = cell[0]
                 self.referenceDragged.emit(cell[0])
+            self._position_tag()
             return
         super().mouseMoveEvent(ev)
-        if self._on_plot_button(ev.position()):
-            # 指针停在复位按钮上时没有“剖面坐标”可言，别让右上角读数停在按钮位置
-            self.hover_left.emit()
-            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
-            return
+        self._position_tag()
         self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor
                        if self._on_reference_line(ev.position())
                        else QtCore.Qt.CursorShape.ArrowCursor)
@@ -486,22 +547,17 @@ class SliceView(pg.PlotWidget):
             self.hovered.emit(cell[0], cell[1])
 
     def mousePressEvent(self, ev) -> None:
-        on_btn = self._on_plot_button(ev.position())
         is_left = ev.button() == QtCore.Qt.MouseButton.LeftButton
-        if (is_left and not on_btn and self._on_reference_line(ev.position())):
+        if is_left and self._on_reference_line(ev.position()):
             # 拖动绿线：不启动视野平移，也不要在松手时被当成一次取道
             self._ref_drag = True
+            self._pointer = ev.position()
+            self._position_tag()
             self._ref_last_col = None
             self._press = None
             self.setFocus()
             return
-        self._press = (ev.position()
-                       if (is_left and self._shape[0] and not on_btn)
-                       else None)
-        if on_btn and is_left:
-            # 按钮可能还没因悬停而显示出来；这里主动复位一次，保证“按了就复位”，
-            # 且绝不会被后面的 release 当成取道。
-            self._fit_range()
+        self._press = ev.position() if is_left and self._shape[0] else None
         if is_left:
             self.setFocus()
         super().mousePressEvent(ev)            # 交给 ViewBox 做平移
@@ -512,12 +568,14 @@ class SliceView(pg.PlotWidget):
         拖动是平移，若在按下时就取点，每次拖完都会顺手把下方单道波形换掉。
         按在复位按钮上的那次点击不算 —— 否则复位会顺手把绿线挪到左下角。
         """
+        self._pointer = ev.position()
         if self._ref_drag:
             cell = self._to_cell(self.mapToView(ev.position()))
             self._ref_drag = False
             self._ref_last_col = None
             if cell is not None:
                 self.referenceDragged.emit(cell[0])
+            self._position_tag()
             return
         pressed, self._press = self._press, None
         if (pressed is not None
@@ -533,10 +591,12 @@ class SliceView(pg.PlotWidget):
         if ev.button() == QtCore.Qt.MouseButton.LeftButton:
             self._press = None                 # 别让随后的 release 又取一次点
             self.doubleClicked.emit()          # 主窗口据此撤销第一次 release 的取道
-            self._fit_range()
+            self._reset_view()
         super().mouseDoubleClickEvent(ev)
 
     def leaveEvent(self, ev) -> None:          # noqa: N802 （Qt 接口名）
+        self._pointer = None
+        self._tag.hide()
         self.hover_left.emit()
         super().leaveEvent(ev)
 
@@ -556,19 +616,11 @@ class SliceView(pg.PlotWidget):
         ``value`` 是横轴上的位置，``text`` 是要贴在线上的说明（如 ``S=200 R=200``）。
         传 ``None`` 表示整体隐藏（例如单道面板被收起时）。
         """
-        if value is None:
-            self._line.setVisible(False)
-            self._tag.setVisible(False)
-            return
-        self._line.setValue(value)
-        self._line.setVisible(True)
-        if not text:
-            self._tag.setVisible(False)
-            return
-        x0, x1, y0, y1 = self._extent
-        self._tag.setText(text)
-        self._tag.setPos(value + (x1 - x0) * 0.004, y0 + (y1 - y0) * 0.012)
-        self._tag.setVisible(True)
+        self._reference_text = (text or "") if value is not None else ""
+        self._line.setVisible(value is not None)
+        if value is not None:
+            self._line.setValue(value)
+        self._position_tag()
 
     def reset(self) -> None:
         """清空显示内容。
@@ -579,13 +631,14 @@ class SliceView(pg.PlotWidget):
         """
         self._shape = (0, 0)
         self._full = (0, 0)
+        self.fit_button.set_home(None)
         self._img.clear()
         self._img.setVisible(True)
         for item in self._wiggles:
             self.removeItem(item)
         self._wiggles.clear()
-        self._line.setVisible(False)
-        self._tag.setVisible(False)
+        self._pointer = None
+        self.set_reference(None)
         self.hover_left.emit()
 
 
@@ -635,6 +688,12 @@ class SlicePanel(QtWidgets.QFrame):
         self.title = _TitleLabel()
         self.title.setObjectName("PanelTitle")
         head.addWidget(self.title, 1)
+        self.remove_source = QtWidgets.QToolButton()
+        self.remove_source.setObjectName("RailBtn")
+        self.remove_source.setFixedSize(22, 22)
+        self.remove_source.setText("×")
+        self.remove_source.setCursor(QtCore.Qt.PointingHandCursor)
+        head.addWidget(self.remove_source)
         lay.addWidget(self.header)
 
         self.view = SliceView()
@@ -662,6 +721,9 @@ class SlicePanel(QtWidgets.QFrame):
                   line_style: tuple[str, str] | None = None) -> None:
         self.title.setText(text)
         self.title.setVisible(bool(show) and bool(text))
+        self.remove_source.setVisible(bool(show) and bool(text))
+        if show and text:
+            self.remove_source.setAccessibleName(f"从对比移除 {text.split('　')[0]}")
         css = f"color: rgb({color[0]}, {color[1]}, {color[2]});" if color else ""
         if self.title.styleSheet() != css:
             self.title.setStyleSheet(css)
@@ -1351,6 +1413,16 @@ def build_slice_figure(img: np.ndarray, extent: tuple[float, float, float, float
     return plot
 
 
+def _add_figure_legend(plot, opt, out_fmt):
+    legend = plot.addLegend(offset=None, brush=pg.mkBrush(255, 255, 255, 215),
+                            pen=pg.mkPen("#BBBBBB"), labelTextColor=_FIG_INK,
+                            labelTextSize=_figure_css_size(opt, out_fmt))
+    pos = opt.legend_anchor
+    inset = max(3, round(opt.font_px() * .32))
+    legend.anchor(itemPos=pos, parentPos=pos, offset=tuple((1-2*v)*inset for v in pos))
+    return legend
+
+
 def build_wiggle_figure(img: np.ndarray, extent: tuple[float, float, float, float],
                         xlabel: str, ylabel: str, sets: list,
                         n_traces: int = 60, gain: float = 1.0,
@@ -1367,15 +1439,7 @@ def build_wiggle_figure(img: np.ndarray, extent: tuple[float, float, float, floa
     vb.setDefaultPadding(0.01)
     vb.invertY(bool(invert_y))
 
-    legend = None
-    if opt.legend and len(sets) > 1:
-        try:
-            legend = plot.addLegend(
-                offset=(-14, 12), brush=pg.mkBrush(255, 255, 255, 215),
-                pen=pg.mkPen("#BBBBBB"), labelTextColor=_FIG_INK,
-                labelTextSize=_figure_css_size(opt, out_fmt))
-        except Exception:                        # pragma: no cover
-            legend = None
+    legend = _add_figure_legend(plot, opt, out_fmt) if opt.legend and len(sets) > 1 else None
     width = opt.line_width_px()          # 场景像素：SVG 的用户单位也是场景像素
     for i, (src_img, clim, scale, style_pair) in enumerate(sets):
         pen = line_pen(style_pair, width)
@@ -1383,9 +1447,8 @@ def build_wiggle_figure(img: np.ndarray, extent: tuple[float, float, float, floa
             plot.plot(xs, ys, pen=pen)
         if legend is not None:
             # 图例只登记一条代理线，而不是给几十条曲线各写一行
-            legend.addItem(pg.PlotDataItem([], [], pen=line_pen(style_pair, width * 1.8)),
-                           (labels[i] if labels and i < len(labels)
-                            else FIGURE_CODE_LABELS[i % len(FIGURE_CODE_LABELS)]))
+            name = labels[i] if labels and i < len(labels) else FIGURE_CODE_LABELS[i % len(FIGURE_CODE_LABELS)]
+            legend.addItem(pg.PlotDataItem([], [], pen=line_pen(style_pair, width * 1.8)), escape(name))
 
     x0, x1, y0, y1 = (float(v) for v in extent)
     plot.addItem(pg.InfiniteLine(pos=0.0, angle=0, movable=False,
@@ -1443,16 +1506,10 @@ def build_trace_figure(entries: list, xlabel: str = "Time T (s)",
     # 图例必须在画曲线**之前**建：pyqtgraph 的图例只登记之后通过 plot(name=…)
     # 加进来的条目，反过来建就会得到一个空白的图例框。
     if opt.legend and len(entries) > 1:
-        try:
-            plot.addLegend(
-                offset=(-14, 12), brush=pg.mkBrush(255, 255, 255, 215),
-                pen=pg.mkPen("#BBBBBB"), labelTextColor=_FIG_INK,
-                labelTextSize=_figure_css_size(opt, out_fmt))
-        except Exception:                        # pragma: no cover
-            pass
+        _add_figure_legend(plot, opt, out_fmt)
     width = opt.line_width_px()          # 场景像素：SVG 的用户单位也是场景像素
     for t, amp, style_pair, name in entries:
-        plot.plot(t, amp, pen=line_pen(style_pair, width), name=name)
+        plot.plot(t, amp, pen=line_pen(style_pair, width), name=escape(name))
     plot.addItem(pg.InfiniteLine(pos=0.0, angle=0, movable=False,
                                  pen=pg.mkPen("#999999",
                                               width=max(1.0, opt.line_width_px() * 0.6))),

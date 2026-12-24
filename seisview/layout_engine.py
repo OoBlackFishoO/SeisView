@@ -428,6 +428,7 @@ class LayoutEngine:
             on = self.host._content_shown[key]
             allowed = key in avail
             btn.setEnabled(allowed)
+            btn.setVisible(allowed)
             btn.setIcon(QtGui.QIcon(icons.kind(
                 kind, 20, style.TEXT if on and allowed else style.TEXT_MUTE,
                 style.ACCENT, on and allowed)))
@@ -442,6 +443,8 @@ class LayoutEngine:
         self.host.capsule.swap_btn.setIcon(QtGui.QIcon(
             icons.swap(18, dim if can_swap else style.TEXT_MUTE)))
         self.host.capsule.swap_btn.setEnabled(can_swap)
+        self.host.capsule.swap_btn.setVisible(can_swap)
+        self.host.workspace.place_capsule()
         self.host.capsule.swap_btn.setToolTip(
             f"交换：「{PANEL_LABELS[f1]}」↔「{PANEL_LABELS[f2]}」" if can_swap
             else "交换先后")
@@ -459,7 +462,7 @@ class LayoutEngine:
         if getattr(self.host, "_reset_anim", None) is not None:
             return                      # 旋转动画在跑：图标交给它逐帧画，别抢
         cap.reset_btn.setIcon(self._reset_icon())
-        cap.reset_btn.setToolTip("复位布局／找回所有面板／对比剖面等宽")
+        cap.reset_btn.setToolTip("恢复默认布局")
 
     def _animate_reset_button(self) -> None:
         """刷新键"绕一圈"：把回转弧从 70° 转到 430°。
@@ -475,6 +478,8 @@ class LayoutEngine:
         if cap is None:
             return
         self._stop_reset_anim()
+        if style.reduce_motion:
+            return
         anim = QtCore.QVariantAnimation(self.host)
         anim.setDuration(style.MOTION["sweep"])
         anim.setStartValue(0.0)
@@ -1078,6 +1083,10 @@ class LayoutEngine:
         if abs(tw - self.host.width()) < 8 and abs(th - self.host.height()) < 8:
             return
         self.host._stop_layout_anim()
+        if style.reduce_motion:
+            self.host._resize_keeping_anchor(tw, th)
+            self.host._ensure_on_screen()
+            return
         # 终值也用**外框锚点**算：不能用 self.host.x()/self.host.y()（客户区坐标）——
         # 尺寸一变 Qt 就重算外框偏移，拿客户区坐标当落点会让外框每轮挪一个边框宽度。
         anchor, off = self.host._frame_anchor(), self.host._client_offset()
@@ -1150,7 +1159,7 @@ class LayoutEngine:
             return
         target = (list(target) + [0] * n)[:n]
         self.host._stop_size_anim(splitter)
-        if not animate:
+        if not animate or style.reduce_motion:
             splitter.setSizes(target)
             if on_done is not None:
                 on_done()
@@ -1165,6 +1174,7 @@ class LayoutEngine:
         def _finish(sp=splitter, t=target, cb=on_done):
             if not _qt_valid(sp):              # 旧 splitter 已被换摆法销毁
                 return
+            self.host._size_anims.pop(id(sp), None)
             sp.setSizes(list(t))
             if cb is not None:
                 cb()
@@ -1184,6 +1194,10 @@ class LayoutEngine:
         anim.valueChanged.connect(_frame)
         anim.finished.connect(_finish)
         self.host._size_anims[id(splitter)] = anim
+        if (splitter is self.host.body_split and self.host.work_host.isVisible()
+                and not self.host._timer.isActive() and not self.host._content_shown.get("right")):
+            from .workspace import ResizePreview
+            ResizePreview(self.host.work_host, anim)
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _stop_all_size_anims(self) -> None:
@@ -1231,6 +1245,9 @@ class LayoutEngine:
             hl.setSpacing(0)
             panel = SlicePanel()
             panel.slot = 0
+            panel.remove_source.clicked.connect(
+                lambda checked=False, p=panel: self.host.dataset_service.remove_dataset(p.slot))
+            panel.view.rangeEdited.connect(lambda p=panel: self.host.sync_viewports(p.slot))
             panel.picked.connect(lambda c, r, p=panel: self.host._on_pick(p.slot, c, r))
             panel.hovered.connect(lambda c, r, p=panel: self.host._on_hover(p.slot, c, r))
             panel.view.referenceDragged.connect(

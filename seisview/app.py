@@ -72,11 +72,20 @@ def main(argv: list[str] | None = None) -> int:
     # 三维面板可以整块拉到独立窗口 / 再放回来，控件会被 reparent、GL 上下文随之重建；
     # 不共享的话，pyqtgraph 缓存在类上的着色器程序在新上下文里全部失效，三维面板
     # 会变成一片空白并刷一屏 GLError。共享之后程序与顶点缓冲跨上下文仍有效。
-    QtWidgets.QApplication.setAttribute(
-        QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+    surface = len(argv) == 4 and argv[1] == "--startup-surface"
+    if not surface:
+        QtWidgets.QApplication.setAttribute(
+            QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     app = QtWidgets.QApplication(argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
+
+    if surface:
+        from .startup import run_surface
+        icon = asset_path("seisview.ico") or asset_path("seisview.png")
+        if icon:
+            app.setWindowIcon(QtGui.QIcon(str(icon)))
+        return run_surface(app, argv[2], argv[3])
 
     from .instances import WindowRouter, settings
     prefs = settings()
@@ -107,27 +116,37 @@ def main(argv: list[str] | None = None) -> int:
 
     splash = None
     if not os.getenv("SEISVIEW_NO_SPLASH") and prefs.value("startup/animate", True, type=bool):
-        from .startup import Startup
-        splash = Startup()
-        splash.show()
-        app.processEvents()
-        _LOG.info("动画首帧 %.0f ms", (time.perf_counter()-_START)*1000)
+        from .startup import SplashProcess, Startup
+        try:
+            splash = SplashProcess(app, theme_key)
+        except OSError:
+            _LOG.warning("独立启动画面不可用，改用窗口内动画", exc_info=True)
+            splash = Startup()
+            splash.show()
+            app.processEvents()
     _prepare(app, splash)
     from .main_window import MainWindow
     diagnostics.log_banner({"版本": __version__, "主题": theme_key})
     win = MainWindow()
     if router:
         router.attach(win)
-    win.show()
+    saved = None
+    if router and not paths and not router.secondary and not any(router.pending):
+        saved = win.startup_session()
+    restoring = bool(saved and splash)
+    if restoring:
+        splash.restoring()
+    else:
+        win.show()
 
     def begin():
         _LOG.info("工作区就绪 %.0f ms，独立窗口 %s", (time.perf_counter()-_START)*1000,
                   bool(router and router.secondary))
-        if splash:
+        if splash and not restoring:
             splash.finish()
         if check:
             from .desktop_check import run
-            QtCore.QTimer.singleShot(650, lambda: run(win, folder))
+            QtCore.QTimer.singleShot(650, lambda: run(win, folder, splash))
             return
         try:
             selected = os.environ.pop("SEISVIEW_SELECTIONS", "") if explicit else ""
@@ -138,16 +157,20 @@ def main(argv: list[str] | None = None) -> int:
                     win.open_path(paths[0])
                 else:
                     win._import_paths(paths)
-            elif not router.secondary and not any(router.pending):
-                win.restore_last_session()
+            elif saved and not any(router.pending):
+                win.restore_last_session(saved, progress=splash)
         except Exception as exc:
             _LOG.exception("启动载入失败")
             win.status.setText(f"载入失败，可重新打开文件。{exc}")
         finally:
+            if restoring:
+                win.show()
+                # Finish only after the first layout, including cancellation and missing files.
+                QtCore.QTimer.singleShot(0, splash.finish)
             router.publish([ds.path for ds in win.datasets])
             router.resume()
 
-    # Return to the event loop for initial layout and paint before any disk work.
+    # Keep the startup surface responsive during automatic restore.
     QtCore.QTimer.singleShot(0, begin)
     return app.exec()
 

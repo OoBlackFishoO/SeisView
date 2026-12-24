@@ -152,8 +152,9 @@ class ElidedLabel(QtWidgets.QLabel):
     所以窗口或左栏宽度变了以后也会重新算，而不是一开始就固定截断。
     """
 
-    def __init__(self, text: str = "", parent=None):
+    def __init__(self, text: str = "", parent=None, *, tip_if_elided=False):
         super().__init__("", parent)
+        self._tip_if_elided = tip_if_elided
         self._full = ""
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                            QtWidgets.QSizePolicy.Policy.Preferred)
@@ -188,6 +189,8 @@ class ElidedLabel(QtWidgets.QLabel):
         fm = self.fontMetrics()
         super().setText(fm.elidedText(self._full, QtCore.Qt.TextElideMode.ElideRight,
                                       width) if width else self._full)
+        if self._tip_if_elided:
+            self.setToolTip(self._full if self.text() != self._full else "")
 
 
 # ==================================================================== 分段控件
@@ -579,11 +582,20 @@ class VariableTable(QtWidgets.QTableWidget):
                 item = QtWidgets.QTableWidgetItem(text)
                 if c >= 1:
                     item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                item.setToolTip(f"{info.key}\n形状 {' × '.join(str(v) for v in info.shape) or '标量'}"
-                                f"\n类型 {info.dtype}\n大小 {info.size_text}")
                 self.setItem(r, c, item)
         if infos:
             self.selectRow(0)
+
+    def viewportEvent(self, event):
+        if event.type() == QtCore.QEvent.ToolTip:
+            item = self.itemAt(event.pos())
+            if item and self.fontMetrics().horizontalAdvance(item.text()) > self.visualItemRect(item).width()-8:
+                QtWidgets.QToolTip.showText(event.globalPos(), item.text(), self.viewport(), self.visualItemRect(item))
+            else:
+                QtWidgets.QToolTip.hideText()
+                event.ignore()
+            return True
+        return super().viewportEvent(event)
 
     def keys(self) -> list[str]:
         return [i.key for i in self._infos]
@@ -818,7 +830,7 @@ class ChevronButton(QtWidgets.QToolButton):
         self._expanded = bool(expanded)
         on, off = self._GLYPH[self._direction]
         self.setText(on if self._expanded else off)
-        self.setToolTip("折叠此面板" if self._expanded else "展开此面板")
+        self.setAccessibleName("折叠此面板" if self._expanded else "展开此面板")
 
 
 # ==================================================================== 数组数值
@@ -1012,6 +1024,7 @@ class LineStyleEditor(QtWidgets.QWidget):
         super().__init__(parent)
         self._rows: list[tuple[QtWidgets.QWidget, "WheelSafeComboBox",
                                "WheelSafeComboBox", QtWidgets.QLabel]] = []
+        self.names = []
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
@@ -1020,9 +1033,12 @@ class LineStyleEditor(QtWidgets.QWidget):
             row = QtWidgets.QHBoxLayout(holder)
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(6)
-            lab = QtWidgets.QLabel(f"数据 {i + 1}")
-            lab.setObjectName("Hint")
-            lab.setFixedWidth(44)
+            lab = QtWidgets.QLineEdit()
+            lab.setAccessibleName(f"数据 {i+1} 图例名称")
+            lab.setMaxLength(48)
+            lab.setMinimumWidth(65)
+            lab.setClearButtonEnabled(True)
+            self.names.append(lab)
             combo_color = WheelSafeComboBox()
             for name, hexv in LINE_COLORS:
                 combo_color.addItem(name, hexv)
@@ -1033,7 +1049,7 @@ class LineStyleEditor(QtWidgets.QWidget):
             swatch.setFixedSize(26, 12)
             combo_color.currentIndexChanged.connect(self._on_change)
             combo_style.currentIndexChanged.connect(self._on_change)
-            row.addWidget(lab)
+            row.addWidget(lab, 2)
             row.addWidget(combo_color, 1)
             row.addWidget(combo_style, 1)
             row.addWidget(swatch)
@@ -1086,85 +1102,6 @@ class LineStyleEditor(QtWidgets.QWidget):
         return out
 
 
-class _ZoomView(QtWidgets.QGraphicsView):
-    """预览画布：滚轮缩放、拖拽平移、双击适应窗口。"""
-
-    def __init__(self, pixmap: QtGui.QPixmap, parent=None):
-        super().__init__(parent)
-        self._scene = QtWidgets.QGraphicsScene(self)
-        self._item = self._scene.addPixmap(pixmap)
-        self.setScene(self._scene)
-        self.setDragMode(QtWidgets.QGraphicsView.DragMode.ScrollHandDrag)
-        self.setTransformationAnchor(
-            QtWidgets.QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setRenderHints(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
-        self.setBackgroundBrush(QtGui.QColor(style.GL_BG))
-        self.fit()
-
-    def fit(self) -> None:
-        self.fitInView(self._item, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
-
-    def actual_size(self) -> None:
-        self.resetTransform()
-
-    def zoom(self, factor: float) -> None:
-        self.scale(factor, factor)
-
-    def wheelEvent(self, ev) -> None:               # noqa: N802 （Qt 接口名）
-        self.zoom(1.25 if ev.angleDelta().y() > 0 else 0.8)
-        ev.accept()
-
-    def mouseDoubleClickEvent(self, ev) -> None:    # noqa: N802 （Qt 接口名）
-        self.fit()
-        ev.accept()
-
-    def showEvent(self, ev) -> None:                # noqa: N802 （Qt 接口名）
-        super().showEvent(ev)
-        self.fit()
-
-
-class FigurePreviewDialog(QtWidgets.QDialog):
-    """导出预览：按最终像素尺寸渲染，可缩放/拖拽查看细节。"""
-
-    def __init__(self, image: QtGui.QImage, info: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("导出预览")
-        self.setModal(True)
-        self.resize(980, 800)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
-        pix = QtGui.QPixmap.fromImage(image)
-        self.view = _ZoomView(pix, self)
-        lay.addWidget(self.view, 1)
-
-        tools = QtWidgets.QHBoxLayout()
-        tools.setContentsMargins(0, 0, 0, 0)
-        tools.setSpacing(6)
-        for text, slot in (("适应窗口", self.view.fit),
-                           ("1:1", self.view.actual_size),
-                           ("放大", lambda: self.view.zoom(1.25)),
-                           ("缩小", lambda: self.view.zoom(0.8))):
-            btn = QtWidgets.QPushButton(text)
-            btn.setObjectName("Ghost")
-            btn.clicked.connect(slot)
-            tools.addWidget(btn)
-        tools.addSpacing(8)
-        hint = QtWidgets.QLabel(info)
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        tools.addWidget(hint, 1)
-        lay.addLayout(tools)
-
-        foot = QtWidgets.QHBoxLayout()
-        foot.addStretch(1)
-        btn = QtWidgets.QPushButton("关闭")
-        btn.setObjectName("Primary")
-        btn.clicked.connect(self.accept)
-        foot.addWidget(btn)
-        lay.addLayout(foot)
-
-
 # ==================================================================== 导出对话框
 def _nice_tick(span: float) -> float:
     """按轴跨度取一个「整齐」的主刻度间隔，约 10 格铺满整条轴。"""
@@ -1203,8 +1140,6 @@ class ExportDialog(QtWidgets.QDialog):
     SUFFIX = {"npy": ".npy", "npz": ".npz", "mat": ".mat", "sgy": ".sgy",
               "su": ".su", "png": ".png", "svg": ".svg"}
 
-    previewRequested = QtCore.Signal()
-
     def __init__(self, entries, active: int, default_dir, default_stem: str,
                  line_styles=None, mode: str = "shot",
                  source_path: str = "", parent=None):
@@ -1215,7 +1150,7 @@ class ExportDialog(QtWidgets.QDialog):
         self.setModal(True)
         self.setMinimumWidth(640)
         # entries: [{"label", "vol", "pos"}] —— 已载入的数据集（含各自的当前切片位置）
-        self._entries = list(entries)
+        self._entries = [{"display_name": e["vol"].name, "hint": e["vol"].name, **e} for e in entries]
         self._active = max(0, min(int(active), len(self._entries) - 1))
         self._vol = self._entries[self._active]["vol"]
         self._dir = str(default_dir)
@@ -1225,7 +1160,7 @@ class ExportDialog(QtWidgets.QDialog):
         self._source_path = str(source_path or "")
         self._folder_mode = False
         self._formats_by_task = {}
-        self._scopes = {}
+        self._scopes = {"figure": int(len(self._entries) > 1)}
         self._last_task = ""
         self._slices_initialized = False
         self._line_styles = list(line_styles or DEFAULT_LINE_STYLES)
@@ -1239,8 +1174,9 @@ class ExportDialog(QtWidgets.QDialog):
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
 
-        head = ElidedLabel(self._vol.name)
-        head.setToolTip(self._vol.name)
+        head = ElidedLabel(self._entries[self._active]["display_name"])
+        head.setTextFormat(QtCore.Qt.PlainText)
+        head.setToolTip(self._entries[self._active]["hint"])
         head.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         head.setObjectName("SourceName")
         self.content_ctl = ExportNav(head)
@@ -1278,8 +1214,14 @@ class ExportDialog(QtWidgets.QDialog):
         self.combo_scope.addItem("当前数据", "active")
         self.combo_scope.addItem("全部对比数据", "all")
         self.combo_scope.currentIndexChanged.connect(lambda _i: self._refresh_texts())
+        self.combo_overlay = WheelSafeComboBox()
+        self.combo_overlay.addItem("全部叠加", "all")
+        self.combo_overlay.addItem("仅当前数据", "active")
+        self.combo_overlay.setAccessibleName("波形数据源")
+        self.combo_overlay.currentIndexChanged.connect(self._line_scope_changed)
         srow.addWidget(slab)
         srow.addWidget(self.combo_scope, 1)
+        srow.addWidget(self.combo_overlay, 1)
         self.body_lay.addWidget(self.scope_row)
 
         self.lab_fmt = QtWidgets.QLabel("目标格式")
@@ -1609,6 +1551,13 @@ class ExportDialog(QtWidgets.QDialog):
         self.spin_ytick.setSingleStep(10.0 if yunit in ("m", "点") else 0.1)
         self._sync_tick_defaults()
 
+    def _restore_ticks(self):
+        self._tick_edited = {"x": False, "y": False}
+        self.chk_xedge.setChecked(False)
+        self.chk_yedge.setChecked(False)
+        self._sync_tick_defaults()
+        self.studio.schedule()
+
     def _sync_tick_defaults(self) -> None:
         """未手动改过时，把刻度间隔填成当前轴跨度的整齐值，而不是「自动」。"""
         if not hasattr(self, "spin_xtick") or not self.is_image():
@@ -1736,6 +1685,7 @@ class ExportDialog(QtWidgets.QDialog):
             colorbar_pos=self.combo_cbar_pos.currentData() or "right",
             colorbar_label=bool(self.chk_cbar_label.isChecked()),
             legend=bool(self.chk_legend.isChecked()),
+            legend_anchor=self.legend_anchor(),
             ticks_inside=bool(self.combo_ticks.currentData()),
             x_tick_major=float(self.spin_xtick.value()),
             y_tick_major=float(self.spin_ytick.value()),
@@ -1754,6 +1704,43 @@ class ExportDialog(QtWidgets.QDialog):
             title=self.title_edit.text().strip(),
             language=self.combo_lang.currentData() or "zh",
         )
+
+    def overlay_enabled(self):
+        return self.combo_overlay.currentData() == "all"
+
+    def legend_name(self, k):
+        field = self.line_style_editor.names[k]
+        return field.text().strip() or field.placeholderText()
+
+    def legend_anchor(self):
+        pos = self.legend_pos.currentData()
+        if pos == "custom":
+            return self.legend_x.value()/100, self.legend_y.value()/100
+        return (1. if "right" in pos else 0., 1. if "bottom" in pos else 0.)
+
+    def _line_scope_changed(self, *_):
+        if self.content() not in ("wave_image", "wiggle_image"):
+            return
+        slots = (self.studio.slots if self.content() == "wiggle_image" and self.studio.render
+                 else tuple(range(self.entry_count())))
+        if self.sheet.active():
+            slots = self.sheet.eligible
+        elif not self.overlay_enabled() and slots:
+            slots = [self._active if self._active in slots else slots[0]]
+        for i, (widget, *_) in enumerate(self.line_style_editor._rows):
+            widget.setVisible(i in slots)
+        multiple = (self.content() in ("wiggle_image", "wave_image")
+                    and len(slots) > 1 and not self.sheet.active())
+        self.legend_row.setVisible(multiple)
+        named = multiple and self.chk_legend.isChecked()
+        self.btn_lines.setText("图例名称与线型" if named else "波形线型")
+        for field in self.line_style_editor.names:
+            field.setVisible(named)
+        self.legend_custom.setVisible(not self.legend_row.isHidden() and self.chk_legend.isChecked()
+                                      and self.legend_pos.currentData() == "custom")
+        self.legend_pos.setVisible(named)
+        self._refresh_texts()
+        self.studio.schedule()
 
     def _scope_all(self) -> bool:
         # 只用"条目数"判断而不是 isVisible()：弹出前（或离屏测试时）面板还没显示，
@@ -1839,7 +1826,9 @@ class ExportDialog(QtWidgets.QDialog):
         self.seis_box.setVisible(seis)
         self.slices_body.setVisible(content == "slices")
         self.figure_body.setVisible(self.is_image())
-        self.line_style_box.setVisible(content in ("wiggle_image", "wave_image"))
+        lines = content in ("wiggle_image", "wave_image")
+        self.btn_lines.setVisible(lines)
+        self.line_style_box.setVisible(lines and self.btn_lines.isChecked())
         self.colorbar_box.setVisible(content == "slice_image")
         self.levels.setVisible(content == "slice_image")
         self.auto_frame.setVisible(content == "slice_image")
@@ -1850,9 +1839,11 @@ class ExportDialog(QtWidgets.QDialog):
         if self.is_image():
             self._sync_axis_labels()
         self._sync_tick_units()
-        self.line_style_editor.set_count(max(1, len(self._entries)))
+        self.combo_overlay.setVisible(lines)
+        self.combo_scope.setVisible(not lines)
         self.scope_row.setVisible(
-            content in ("slices", "slice_image") and not self.sheet.active() and len(self._entries) > 1)
+            (lines or content in ("slices", "slice_image")) and not self.sheet.active() and len(self._entries) > 1)
+        self._line_scope_changed()
         self.error.setText("")
         self._refresh_path()
         self.studio.sync()
@@ -1931,9 +1922,9 @@ class ExportDialog(QtWidgets.QDialog):
                 detail = f"{rows} × {cols}  共炮点拼图"
             elif content == "wave_image":
                 span = self.time_range() or (0, self._time_max())
-                detail = f"{self.entry_count()} 条波形    ·    {span[0]:g} – {span[1]:g} s"
+                detail = f"{self.entry_count() if self.overlay_enabled() else 1} 条波形    ·    {span[0]:g} – {span[1]:g} s"
             elif content == "wiggle_image":
-                detail = f"{len(slots)} 幅剖面叠加"
+                detail = f"{len(slots)} 幅剖面叠加" if self.overlay_enabled() and len(slots) > 1 else "单幅波形剖面"
             elif self._scope_all():
                 detail = f"{count} 幅剖面分别导出"
             else:
@@ -1977,6 +1968,13 @@ class ExportDialog(QtWidgets.QDialog):
     def _bounded_height(pref: int, avail: int) -> int:
         """对话框高度不超过可用屏幕；低于 200 时仍保留基本可读性。"""
         return max(200, min(int(pref), int(avail)))
+
+    def keyPressEvent(self, ev):
+        if ev.key() == QtCore.Qt.Key_Escape and self.studio.expand.isChecked():
+            self.studio.expand.setChecked(False)
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -2038,7 +2036,7 @@ class ExportDialog(QtWidgets.QDialog):
             lines.append(self.scale_label.text())
             if self.sheet.active():
                 for n, (k, s) in enumerate(self.sheet.cells()):
-                    lines.append(f"{chr(65+n)}    数据 {k+1}    S = {s}    {self._entries[k]['vol'].name}")
+                    lines.append(f"{chr(65+n)}    数据 {k+1}    S = {s}    {self._entries[k]['display_name']}")
                 if self.sheet.residual():
                     lines.append("C    B − A（原始振幅）" + ("   独立 P98" if self.sheet.enhanced() else "   共用色限"))
             lines.append(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
@@ -2264,6 +2262,9 @@ class PanelCapsule(QtWidgets.QFrame):
 
     def _fade_to(self, value: float) -> None:
         self._fade.stop()
+        if style.reduce_motion:
+            self._effect.setOpacity(value)
+            return
         self._fade.setStartValue(self._effect.opacity())
         self._fade.setEndValue(float(value))
         self._fade.start()
@@ -2434,7 +2435,7 @@ class FoldCard(QtWidgets.QFrame):
     """
 
     # 折叠动画时长：短到不打断阅读、长到能看清"它是从这里收掉的"
-    ANIM_MS = 160
+    ANIM_MS = style.MOTION["fold"]
 
     # 展开状态变化时发出：主窗口用它同步图标轨道、把摘要写成最新值、记忆状态
     toggled = QtCore.Signal(bool)
@@ -2592,7 +2593,7 @@ class FoldCard(QtWidgets.QFrame):
         观感就是"点了没反应，然后突然全部收掉"。
         """
         start, target = self.begin_anim(on)
-        if not animate:
+        if style.reduce_motion or not animate or start == target:
             self.set_anim_height(target)
             self.end_anim()
             return
@@ -2620,8 +2621,9 @@ class FoldCard(QtWidgets.QFrame):
         # 收起时反过来，让摘要吃掉多余空间（于是它能按需省略）。
         self._header_lay.setStretch(3, 1 if on else 0)
         self._header_lay.setStretch(4, 0 if on else 1)
-        self._fields.setMinimumHeight(self._fields.sizeHint().height())
-        target = float(self._fields.sizeHint().height()) if on else 0.0
+        height = self._fields.sizeHint().height()
+        self._fields.setMinimumHeight(height)
+        target = float(height) if on else 0.0
         start = float(self._body.height()) if self._body.isVisible() else 0.0
         self._body.setMaximumHeight(int(start))
         self.toggled.emit(on)
@@ -2629,7 +2631,9 @@ class FoldCard(QtWidgets.QFrame):
 
     def set_anim_height(self, value: float) -> None:
         """把内容区高度设到插值出的这一帧（批量折叠时由主窗口逐帧调用）。"""
-        self._body.setMaximumHeight(max(0, int(round(value))))
+        height = max(0, round(value))
+        if height != self._body.maximumHeight():
+            self._body.setMaximumHeight(height)
 
     def end_anim(self) -> None:
         """动画收尾：展开时放开上限（内容要能跟着布局长），收起时钉在 0。"""
@@ -2756,7 +2760,7 @@ class FloatingPanel(QtWidgets.QWidget):
         full = self.isFullScreen()
         self.btn_full.setIcon(QtGui.QIcon(
             icons.expand(16, style.TEXT_DIM, restore=full)))
-        self.btn_full.setToolTip("退出全屏" if full else "全屏显示这块面板")
+        self.btn_full.setAccessibleName("退出全屏" if full else "全屏显示这块面板")
 
     def toggle_fullscreen(self) -> None:
         """在全屏与窗口之间切换。

@@ -11,8 +11,8 @@ from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 
 from golden_utils import ensure_app, make_window
 from seisview import export, loaders
-from seisview.models import Dataset
-from seisview.quality import DifferenceDialog, difference, mismatch, window_stats
+from seisview.models import Dataset, refresh_names
+from seisview.quality import DifferencePanel, difference, mismatch, window_stats
 from seisview.safe_write import staged
 from seisview.volume import SeisVolume
 
@@ -79,6 +79,23 @@ class FileSafety(unittest.TestCase):
         export.export(path, np.ones((3, 160, 32), "f4"), "sgy", ds=25)
         self.assertEqual(loaders.load_meta(path, "seismic")["ds"], 25)
 
+    def test_display_names_skip_identical_parent_directories(self):
+        vol = SeisVolume("original", np.zeros((1, 3, 6)))
+        a = Dataset(vol, "D:/CPU/output/result.mat", "shot")
+        b = Dataset(vol, "D:/GPU/output/result.mat", "shot")
+        c = Dataset(vol, b.path, "denoised")
+        refresh_names([a, b])
+        self.assertEqual([a.display_name, b.display_name], ["CPU / result.mat", "GPU / result.mat"])
+        refresh_names([a, b, c])
+        self.assertEqual(b.display_name, "GPU / result.mat · shot")
+        self.assertEqual(c.display_name, "GPU / result.mat · denoised")
+        refresh_names([b, c])
+        self.assertEqual(c.display_name, "result.mat · denoised")
+        b.alias = "原始"
+        self.assertEqual(b.display_name, "原始")
+        self.assertIn("D:/GPU/output/result.mat", b.hint)
+        self.assertEqual(vol.name, "original")
+
     def test_difference_skips_missing_and_checks_scales(self):
         a = Dataset(SeisVolume("A", self.cube))
         b = Dataset(SeisVolume("B", self.cube + 2))
@@ -111,7 +128,7 @@ class WorkspaceChecks(unittest.TestCase):
             vol = SeisVolume(key, np.full((1, 64, 128), value, dtype="f4"))
             (w._append_dataset if i else w._install_primary)(vol, "", key)
         self.assertEqual(w.render_slots(), (0, 1, 2))
-        dlg = DifferenceDialog(w, w.render_slots())
+        dlg = DifferencePanel(w, w.render_slots())
         self.addCleanup(dlg.close)
         dlg.show()
         QtTest.QTest.qWait(100)
@@ -133,16 +150,37 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertIsNone(dlg.delta)
         self.assertFalse(dlg.stats.text())
         self.assertIn("dt", dlg.reason.text())
-        self.assertTrue(dlg.confirm.isHidden())
+        self.assertTrue(dlg.align.isHidden())
         self.win.datasets[0].path = "test.npy"
         dlg.pair.button(1).click()
-        self.assertIsNone(dlg.delta)
-        self.assertFalse(dlg.confirm.isHidden())
-        dlg.confirm.click()
+        self.assertTrue(dlg.align.isHidden())
+        self.assertTrue(dlg.alignment_note.isVisible())
         np.testing.assert_equal(dlg.delta, 7)
         dlg.reset()
         for view in dlg.views:
             np.testing.assert_allclose(view.viewRange(), [[0, 64], [0, 128]])
+
+    def test_slice_alignment_changes_only_selected_pair(self):
+        w = self.win
+        dlg = self._compare_three()
+        w.chk_sync.setChecked(False)
+        a, b, c = w.datasets
+        a.mode = b.mode = "recv"
+        a.pos["recv"] = 4
+        b.pos["recv"] = 10
+        before = c.mode, dict(c.pos)
+        dlg.sync()
+        self.assertTrue(dlg.align.isVisible())
+        self.assertIsNone(dlg.delta)
+        dlg.align.click()
+        self.assertEqual(b.pos["recv"], 4)
+        self.assertEqual((c.mode, c.pos), before)
+        self.assertFalse(w.chk_sync.isChecked())
+        np.testing.assert_equal(dlg.delta, 2)
+        b.vol.meta["geometry_known"] = False
+        dlg.sync()
+        self.assertTrue(dlg.align.isHidden())
+        self.assertIsNone(dlg.delta)
 
     def test_wheel_then_left_drag_links_all_three_plots(self):
         dlg = self._compare_three()
@@ -183,7 +221,7 @@ class WorkspaceChecks(unittest.TestCase):
             vol = SeisVolume(key, np.full((1, count, 32), i, dtype="f4"))
             (w._append_dataset if i else w._install_primary)(vol, "", key)
         self.assertEqual(w.render_slots(), (0, 2))
-        dlg = DifferenceDialog(w, w.render_slots())
+        dlg = DifferencePanel(w, w.render_slots())
         self.addCleanup(dlg.close)
         self.assertTrue(dlg.pair.button(0).isHidden())
         self.assertIn("数据 3 − 数据 1", dlg.labels[2].full_text())
@@ -339,7 +377,7 @@ class WorkspaceChecks(unittest.TestCase):
             cb.return_value.setText.assert_called_once_with("50008")
         dialog.close()
 
-    def test_sidebar_progressive_controls_and_bookmark_flags(self):
+    def test_sidebar_progressive_controls_and_display_flags(self):
         from seisview.workbench import apply_display, display_state
 
         w = self.win
@@ -431,15 +469,85 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertTrue(w.cards["density"].isVisible())
         self.assertFalse(w.rail.isVisible())
 
-    def test_bookmark_restores_location(self):
+    def test_difference_limits_full_section_drag_and_reset(self):
         w = self.win
+        data = np.linspace(-2., 1., 2048, dtype="f4").reshape(1, 32, 64)
+        data[0, 0, 0] = np.nan
+        w._install_primary(SeisVolume("a", np.full_like(data, 5)), "", "a")
+        w._append_dataset(SeisVolume("b", 5 + data), "", "b")
+        w.open_analysis()
+        d = w._analysis
+        d.diff_tab.click()
+        p = d.difference
+        self.app.processEvents()
+        originals = [im.image.copy() for im in p.images[:2]]
+        for index, q in ((1, 100), (2, 99), (3, 95)):
+            p.preset.setCurrentIndex(index)
+            self.assertAlmostEqual(p.bar.value, np.nanpercentile(abs(p.delta), q), places=6)
+        value = p.bar.value
+        p.views[0].scaleBy((.5, .5))
+        p._update_stats()
+        self.assertEqual(p.bar.value, value)
+        center = p.bar.rect().center()
+        QtTest.QTest.mousePress(p.bar, QtCore.Qt.LeftButton, pos=center)
+        target = center - QtCore.QPoint(0, 90)
+        QtTest.QTest.mouseMove(p.bar, target)
+        QtTest.QTest.mouseRelease(p.bar, QtCore.Qt.LeftButton, pos=target)
+        QtTest.QTest.qWait(60)
+        self.assertAlmostEqual(p.bar.value, value/2)
+        self.assertEqual(p.preset.currentText(), "自定义")
+        for im, original in zip(p.images, originals):
+            np.testing.assert_array_equal(im.image, original)
+        QtTest.QTest.mouseDClick(p.bar, QtCore.Qt.LeftButton, pos=center)
+        self.assertEqual(p.bar.value, p.peak)
+        self.assertEqual(p.preset.currentIndex(), 0)
+        p.limit.setText("1.5e-3")
+        p.limit.editingFinished.emit()
+        self.assertEqual(p.bar.value, .0015)
+        w.tools.set_alias(1, "处理后")
+        self.assertIn("处理后", p.heading.full_text())
+        self.assertEqual(p.bar.value, .0015)
+        self.assertIn("处理后", d.source.itemText(1))
+        p.limit.setText("nan")
+        p.limit.editingFinished.emit()
+        self.assertEqual(p.bar.value, p.peak)
+
+    def test_difference_in_analysis_and_retired_bookmarks(self):
+        w = self.win
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        w._settings = QtCore.QSettings(str(Path(tmp.name)/"check.ini"), QtCore.QSettings.IniFormat)
+        w._settings.setValue("inspection/bookmarks", "legacy")
         w._install_primary(SeisVolume("a", np.ones((7, 8, 32))), "", "a")
+        w.open_analysis()
+        d = w._analysis
+        self.assertFalse(d.diff_tab.isEnabled())
+        self.assertFalse(hasattr(w.tools, "bookmarks") or hasattr(w.tools, "diff"))
+        w._append_dataset(SeisVolume("b", 3*np.ones((7, 8, 32))), "", "b")
+        self.assertTrue(d.diff_tab.isEnabled())
+        d.diff_tab.click()
+        panel = d.difference
+        self.assertTrue(panel.isVisible() and not d.source.isVisible())
+        np.testing.assert_equal(panel.delta, 2)
+        panel.swap.click()
+        np.testing.assert_equal(panel.delta, -2)
+        self.assertIn("数据 1 − 数据 2", panel.labels[2].full_text())
+        orig = panel.images[0].image.copy()
+        before = panel.images[2].image.copy()
+        panel.limit.setText("1")
+        panel.limit.editingFinished.emit()
+        np.testing.assert_array_equal(orig, panel.images[0].image)
+        self.assertFalse(np.array_equal(before, panel.images[2].image))
+        panel.limit.clear()
+        np.testing.assert_array_equal(before, panel.images[2].image)
         w._on_slice_index(5)
-        w.tools.menu()
-        with patch.object(QtWidgets.QInputDialog, "getText", return_value=("inspect", True)):
-            w.tools.bookmark_menu.actions()[0].trigger()
-        w._on_slice_index(1)
-        w.tools.menu()
-        w.tools.bookmark_menu.actions()[2].trigger()
-        self.assertEqual(w.pos["shot"], 5)
-        self.assertIn("5", w.slice_title.text())
+        self.assertIn("5", panel.scale.text())
+        d.pages.button(0).click()
+        self.assertTrue(d.source.isVisible() and d.index.isVisible())
+        d.diff_tab.click()
+        w.dataset_service.remove_dataset(1)
+        self.assertTrue(d.diff_tab.isHidden())
+        self.assertTrue(d.source.isHidden())
+        self.assertTrue(d.single_name.isVisible())
+        self.assertEqual(d.single_name.full_text(), w.datasets[0].display_name)
+        self.assertEqual(w._settings.value("inspection/bookmarks"), "legacy")

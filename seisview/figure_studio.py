@@ -1,7 +1,9 @@
 """Figure presets and a debounced proof, scoped to a single export dialog."""
 from __future__ import annotations
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from . import icons, style
 
 from .figure_assistant import AI_LABEL
 from .figure_options import FIGURE_PRESETS, panel_typography
@@ -20,7 +22,8 @@ class FigureStudio(QtCore.QObject):
         self.applying = False
         self.generation = 0
         self.assistant = None
-        self.timer = QtCore.QTimer(self, singleShot=True, interval=230)
+        self._preview_source = self._requested_source = None
+        self.timer = QtCore.QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.refresh)
 
         self.presets = QtWidgets.QWidget()
@@ -42,6 +45,8 @@ class FigureStudio(QtCore.QObject):
         self.ai.setAutoDefault(False)
         self.ai.setToolTip("连接你指定的 API，先核对建议再应用")
         self.ai.clicked.connect(self.open_assistant)
+        settings = getattr(dialog.parentWidget(), "_settings", None)
+        self.ai.setVisible(bool(settings and settings.value("figure/enable_ai", False, type=bool)))
         toolbar.addWidget(self.ai)
         group.addLayout(toolbar)
         group.addWidget(self.styles)
@@ -56,7 +61,9 @@ class FigureStudio(QtCore.QObject):
             button.setAutoDefault(False)
             button.setObjectName("Toggle")
             button.setCheckable(True)
-            button.setToolTip(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
+            button.setChecked(key == "default")
+            button.setToolTip("恢复自动图幅、字号和线宽" if key == "default"
+                              else f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
             button.clicked.connect(lambda checked=False, key=key: self.apply(key))
             self.buttons[key] = button
             row.addWidget(button, 1)
@@ -73,17 +80,31 @@ class FigureStudio(QtCore.QObject):
         header.addWidget(title)
         self.source = combo_type()
         self.source.setAccessibleName("预览数据源")
+        self.source.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.source.setMinimumContentsLength(9)
+        self.source.setMaximumWidth(170)
         self.source.currentIndexChanged.connect(self.sync)
-        header.addWidget(self.source)
-        header.addStretch()
+        header.addWidget(self.source, 1)
+        header.addStretch(1)
         self.canvas = ProofCanvas(self, combo_type)
         header.addWidget(self.canvas.tools)
-        self.expand = QtWidgets.QPushButton("大图编辑")
+        self.fit = QtWidgets.QPushButton("适应")
+        self.fit.setAutoDefault(False)
+        self.fit.setFixedWidth(65)
+        self.fit.setToolTip("恢复整图  ·  Ctrl+0")
+        self.fit.clicked.connect(self.canvas.reset_view)
+        header.addWidget(self.fit)
+        self.expand = QtWidgets.QPushButton()
+        self.expand.setObjectName("Toggle")
         self.expand.setCheckable(True)
         self.expand.setAutoDefault(False)
+        self.expand.setFixedWidth(38)
         self.expand.toggled.connect(self._expanded)
+        self._expand_icon(False)
         header.addWidget(self.expand)
-        header.addWidget(dialog.btn_preview)
+        QtGui.QShortcut(QtGui.QKeySequence("F11"), dialog,
+                        lambda: self.expand.toggle() if dialog.is_image() else None)
+        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+0"), dialog, self.canvas.reset_view)
         layout.addLayout(header)
         layout.addWidget(self.canvas, 1)
         self.size = QtWidgets.QLabel()
@@ -93,6 +114,8 @@ class FigureStudio(QtCore.QObject):
         info.addWidget(self.size, 1)
         dialog.scale_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         info.addWidget(dialog.scale_label, 1)
+        from .figure_project import add_button
+        add_button(dialog, info)
         layout.addLayout(info)
         self.note = QtWidgets.QLabel()
         self.note.setWordWrap(True)
@@ -119,13 +142,22 @@ class FigureStudio(QtCore.QObject):
         for spin in (dialog.spin_w_mm, dialog.spin_h_mm, dialog.spin_dpi,
                      dialog.spin_font_pt, dialog.spin_line_pt):
             spin.valueChanged.connect(self.custom)
-        dialog.chk_cbar_label.toggled.connect(self.custom)
-        dialog.line_style_editor.changed.connect(self.custom)
+
+    def _expand_icon(self, enabled):
+        self.expand.setIcon(QtGui.QIcon(icons.expand(16, style.TEXT, restore=enabled)))
+        self.expand.setAccessibleName("恢复设置" if enabled else "最大化编辑")
+        self.expand.setToolTip("恢复设置  ·  Esc" if enabled else "最大化编辑  ·  F11")
 
     def _expanded(self, enabled):
         self.dialog.scroll.setVisible(not enabled)
         self.panel.setMaximumHeight(16777215 if enabled else self.normal_height)
-        self.expand.setText("显示设置" if enabled else "大图编辑")
+        self._expand_icon(enabled)
+        if enabled:
+            self.was_maximized = self.dialog.isMaximized()
+            if not self.was_maximized:
+                self.dialog.showMaximized()
+        elif not self.was_maximized:
+            self.dialog.showNormal()
 
     normal_height = 16777215
 
@@ -144,8 +176,10 @@ class FigureStudio(QtCore.QObject):
         self.render = render
         self.slots = tuple(slots)
         for k in self.slots:
-            self.source.addItem(f"数据 {k+1}", k)
-            self.source.setItemData(self.source.count()-1, self.dialog._entries[k]["vol"].name,
+            name = self.dialog._entries[k]["display_name"]
+            label = self.source.fontMetrics().elidedText(name, QtCore.Qt.ElideMiddle, 108)
+            self.source.addItem(style.source_icon(k), f"{k+1}  {label}", k)
+            self.source.setItemData(self.source.count()-1, self.dialog._entries[k]["hint"],
                                     QtCore.Qt.ItemDataRole.ToolTipRole)
         if self.dialog._active in self.slots:
             self.source.setCurrentIndex(self.slots.index(self.dialog._active))
@@ -219,7 +253,6 @@ class FigureStudio(QtCore.QObject):
                 d.spin_line_pt.setValue(line)
 
     def apply(self, key):
-        self.dialog.auto_frame.setChecked(False)
         self.undo.hide()
         d = self.dialog
         _, opt = FIGURE_PRESETS[key]
@@ -230,7 +263,9 @@ class FigureStudio(QtCore.QObject):
             for spin, value in ((d.spin_w_mm, opt.width_mm), (d.spin_h_mm, opt.height_mm),
                                 (d.spin_dpi, opt.dpi)):
                 spin.setValue(value)
-            d.chk_cbar_label.setChecked(opt.colorbar_label)
+            d.auto_frame.setChecked(key == "default")
+            if key == "default":
+                d.auto_font.setChecked(True)
             self.auto_line = True
             self.fit_sheet()
         finally:
@@ -271,6 +306,9 @@ class FigureStudio(QtCore.QObject):
         self.panel.setVisible(d.is_image() and self.render is not None)
         batch = d.content() == "slice_image" and d.dataset_scope() == "all"
         self.source.setVisible(batch and len(self.slots) > 1)
+        k = self.source_index
+        if k is not None:
+            self.source.setToolTip(self.dialog._entries[k]["hint"])
         self.canvas.sync()
         if d.is_image() and self.render is not None:
             self.schedule()
@@ -294,14 +332,19 @@ class FigureStudio(QtCore.QObject):
         self.size.setToolTip("字号随每幅图的宽高调整" if d.auto_font.isChecked() else "字号已固定")
         if d.sheet.active():
             note = self._sheet_note(opt)
-        elif d.content() == "slice_image" and d.dataset_scope() != "all":
-            note = "选择箭头或放大框后在图中拖绘。拖动端点或边角可调整，Delete 删除。"
+        elif d.content() == "slice_image" and d.dataset_scope() == "all":
+            note = "切换预览数据可分别标注。滚轮缩放，拖动画布平移，双击复位。"
         else:
-            note = "快速预览使用显示采样，原尺寸预览可检查完整细节。"
+            note = "滚轮缩放，拖动画布平移，双击复位。F11 最大化编辑。"
         if opt.transparent:
             note = "透明区域以白色预览。 " + note
         self.note.setText(note)
-        self.timer.start(230)
+        # A different sheet needs new slices. Coalesce those changes longer than
+        # text, palette or typography edits on an already rendered sheet.
+        cells = tuple(d.sheet.cells()) if d.sheet.active() else ()
+        source = (d.content(), d.dataset_scope(), self.source_index, d.sheet.shape(), cells)
+        self.timer.start(75 if self._preview_source == source else 150)
+        self._requested_source = source
 
     def _sheet_note(self, opt):
         d = self.dialog
@@ -321,14 +364,20 @@ class FigureStudio(QtCore.QObject):
                           "C 单独使用对称 P98" if d.sheet.enhanced() else "三幅图共用配色和色限"))
         if d.auto_font.isChecked() and opt.font_pt == d.spin_font_pt.minimum():
             notes.append(f"已用最小字号 {opt.font_pt:g} pt，可加宽图幅。")
+        if d.sheet.links.shots:
+            notes.append("已联动炮号，修改任意一格即可同步")
         return "   ·   ".join(notes) or "S 为炮号，从 0 开始。每格可独立选择。"
 
     def refresh(self):
+        self.timer.stop()
         d = self.dialog
         if not d.isVisible() or not d.is_image() or self.render is None:
             return
         if self.busy:
-            self.timer.start()
+            self.timer.start(75)
+            return
+        if self.canvas.drag or self.canvas.panning:
+            self.timer.start(75)
             return
         self.busy = True
         generation = self.generation
@@ -336,6 +385,7 @@ class FigureStudio(QtCore.QObject):
             self.styles.update_icons()
             image = self.render(d, quick=True)
             if self.generation == generation:
+                self._preview_source = self._requested_source
                 self.canvas.display(image)
         except Exception as exc:
             if self.generation == generation:

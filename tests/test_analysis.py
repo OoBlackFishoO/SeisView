@@ -1,0 +1,565 @@
+"""Known signals, alignment guards and real Qt interactions in the analysis tools."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from golden_utils import ensure_app, make_window, synthetic_volume
+from PySide6 import QtCore, QtGui, QtTest, QtWidgets
+
+from seisview import analysis as calc
+from seisview.analysis_dialog import AnalysisDialog, MEASURE, REGION, TIME_FREQ, FK
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_one_sided_scaling_and_inverted_traces(self):
+        for n in (125, 128):
+            wave = 2*np.cos(2*np.pi*12*np.arange(n)/n)
+            freq, amp = calc.amplitude(np.column_stack([wave, -wave])+80, 1/n)
+            self.assertAlmostEqual(amp.max(), 2.)
+            self.assertEqual(calc.band(freq, amp), (12., 12., 12.))
+        _, amp = calc.amplitude(((-1.)**np.arange(128))[:, None], 1/128)
+        self.assertAlmostEqual(amp[-1], 1.)
+        self.assertIsNone(calc.band(*calc.amplitude(np.zeros((32, 1)), .002)))
+
+    def test_fk_frequency_sign_nyquist_and_immutability(self):
+        for k in (-.012, .012):
+            t = np.arange(500)[:, None]*.002
+            x = np.arange(40)*12.5
+            plane = 2*np.cos(2*np.pi*(30*t-k*x))
+            original = plane.copy()
+            image = calc.fk(plane, .002, 12.5)
+            i, j = np.unravel_index(image.db.argmax(), image.db.shape)
+            self.assertEqual(image.freq[i], 30)
+            self.assertAlmostEqual(image.x[j], k)
+            self.assertEqual(image.freq[-1], 250)
+            self.assertAlmostEqual(image.x[0], -.04)
+            self.assertEqual(image.db[i, j], 0.)
+            np.testing.assert_array_equal(plane, original)
+
+    def test_stft_time_origin_and_frequency(self):
+        t = np.arange(500)*.002
+        s = calc.spectrogram(np.cos(2*np.pi*30*t), .002, start=200, length=100)
+        self.assertAlmostEqual(s.x[0], (200+49.5)*.002)
+        self.assertTrue(np.all(s.freq[s.db.argmax(axis=0)] == 30))
+        self.assertTrue(np.all(np.isfinite(s.db)))
+
+    def test_common_peak_retains_gain_and_handles_silent_data(self):
+        signal = np.arange(100, dtype=float)
+        a = calc.spectrogram(signal, .01)
+        b = calc.spectrogram(signal*2, .01)
+        silent = calc.spectrogram(signal*0, .01, allow_silent=True)
+        scaled = calc.common_reference([a, b, silent])
+        self.assertAlmostEqual(scaled[0].db.max(), -20*np.log10(2), places=4)
+        self.assertEqual(scaled[1].db.max(), 0.)
+        self.assertEqual(scaled[2].db.max(), -120.)
+        self.assertEqual(a.db.max(), 0.)
+        with self.assertRaises(ValueError):
+            calc.common_reference([silent])
+
+    def test_invalid_spectral_windows(self):
+        for x in (np.zeros((100, 1)), np.zeros((3, 10)), np.full((10, 10), np.nan)):
+            with self.assertRaises(ValueError):
+                calc.fk(x, .001, 10)
+        with self.assertRaises(ValueError):
+            calc.spectrogram(np.ones(32), .001, length=64)
+        with self.assertRaises(ValueError):
+            calc.fk(np.broadcast_to(1, (10000, 900)), .001, 10)
+
+    def test_statistics_common_finite_and_undefined(self):
+        x = np.array([[1, -2, np.inf, 4, np.nan]])
+        stats = calc.statistics(x)
+        self.assertEqual(stats["有效率"], "60.00%")
+        self.assertEqual(stats["能量"], 21)
+        self.assertAlmostEqual(stats["RMS"], np.sqrt(7))
+        self.assertEqual(stats["均值"], 1.)
+        comp = calc.compare(x, np.array([[-2, 4, 5, np.nan, 0]]))
+        self.assertEqual(comp["共同有效点"], "2")
+        self.assertAlmostEqual(comp["相关系数"], -1)
+        self.assertEqual(comp["相对误差"], "300.000%")
+        blank = np.zeros((5, 2))
+        self.assertIsNone(calc.compare(blank, blank)["相对误差"])
+        self.assertIsNone(calc.compare(blank, blank)["相关系数"])
+        self.assertIsNone(calc.statistics(np.full_like(blank, np.nan))["RMS"])
+
+    def test_measures_on_all_axes(self):
+        v = synthetic_volume((40, 40, 100))
+        v.dt, v.dx, v.ds = .002, 12.5, 25.
+        a, b = (0, 0), (30, 63)
+        m = calc.measure(v, "shot", a, b)
+        self.assertEqual(m["水平距离"], "375 m")
+        self.assertEqual(m["时间差"], "126 ms")
+        self.assertEqual(m["视速度"], "2976.19 m/s")
+        self.assertEqual(calc.measure(v, "recv", b, a)["水平距离"], "750 m")
+        self.assertIsNone(calc.measure(v, "recv", a, (2, 0))["视速度"])
+        self.assertNotIn("视速度", calc.measure(v, "time", a, (3, 9)))
+        v.meta["geometry_known"] = False
+        self.assertEqual(calc.measure(v, "shot", a, b), {"道号差": "30", "采样点差": "63"})
+
+
+class InspectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = ensure_app()
+
+    def setUp(self):
+        self.w = make_window()
+        self.addCleanup(self.app.sendPostedEvents, None, QtCore.QEvent.Type.DeferredDelete)
+        self.addCleanup(self.w.deleteLater)
+        self.addCleanup(self.w.close)
+        self.w._view3d_failed = True
+
+    def dialog(self, shape=(3, 30, 200), second=False):
+        w = self.w
+        w.dataset_service.install_primary(synthetic_volume(shape, with_bad=False), "", "A", show_3d=False)
+        if second:
+            w._append_dataset(synthetic_volume(shape, scale=2., name="两倍增益", with_bad=False), "", "B")
+        d = AnalysisDialog(w)
+        self.addCleanup(d.close)
+        d.show()
+        QtTest.QTest.qWait(180)
+        return d
+
+    def test_live_section_colors_keep_region_zoom_and_raw_statistics(self):
+        w = self.w
+        w.btn_compare_sample.click()
+        w.open_analysis()
+        d = w._analysis
+        QtTest.QTest.qWait(160)
+
+        def check_section():
+            panel = w.panels[d.source.currentIndex()]
+            np.testing.assert_array_equal(d.section.backdrop.image, panel.view._img.image)
+
+        check_section()
+        w.chk_agc.click()
+        check_section()
+        d.pages.button(1).click()
+        d.methods.button(REGION).click()
+        d.select_region((10, 26, 20, 48))
+        d.refresh()
+        d.section.vb.scaleBy((.6, .6))
+        zoom = d.section.vb.viewRange()
+        stats, raw = d.clipboard_text, d.face.copy()
+        w.cmap_combo.set_cmap("gray")
+        check_section()
+        w.chk_agc.click()
+        check_section()
+        np.testing.assert_allclose(zoom, d.section.vb.viewRange())
+        self.assertEqual(d.selection, (10, 26, 20, 48))
+        np.testing.assert_array_equal(raw, d.face)
+        d.refresh()
+        self.assertEqual(stats, d.clipboard_text)
+
+    def test_minimized_analysis_defers_display_and_resumes_once(self):
+        from unittest.mock import patch
+        w = self.w
+        w.btn_compare_sample.click()
+        w.open_analysis()
+        d = w._analysis
+        d.diff_tab.click()
+        QtTest.QTest.qWait(150)
+        diff = d.difference
+        diff.views[0].scaleBy((.7, .7))
+        zoom = diff.views[0].viewRange()
+        d.showMinimized()
+        QtTest.QTest.qWait(40)
+        with patch.object(diff, "_sync_colors", wraps=diff._sync_colors) as colors:
+            w.cmap_combo.set_cmap("gray")
+            w._on_contrast(150)
+            w._flush_contrast()
+            colors.assert_not_called()
+            d.showNormal()
+            QtTest.QTest.qWait(120)
+            colors.assert_called_once()
+        self.assertEqual(diff.cmap, "gray")
+        self.assertEqual(diff.bar.levels, w._clim)
+        np.testing.assert_allclose(zoom, diff.views[0].viewRange())
+        np.testing.assert_array_equal(diff.images[0].image, w.panels[diff.indices[0]].view._img.image)
+
+    def test_live_difference_limits_preserve_raw_delta(self):
+        w = self.w
+        w.btn_compare_sample.click()
+        w.open_analysis()
+        d = w._analysis
+        d.diff_tab.click()
+        QtTest.QTest.qWait(160)
+        p = d.difference
+        raw, stats = p.delta.copy(), p.summary.text()
+        self.assertEqual(p.bar.levels, w._clim)
+        for slot, image in zip(p.indices, p.images[:2]):
+            np.testing.assert_array_equal(image.image, w.panels[slot].view._img.image)
+        w.chk_agc.click()
+        self.assertIn("未用 AGC", p.scale.text())
+        self.assertNotEqual(p.bar.levels, w._clim)
+        w.chk_agc.click()
+        w.clim_combo.setCurrentIndex(w.clim_combo.findData("manual"))
+        w.spin_manual.setValue(.4)
+        self.assertEqual(p.bar.levels, (-.4, .4))
+        w._on_contrast(200)
+        w._flush_contrast()
+        self.assertEqual(p.bar.levels, (-.2, .2))
+        p.limit.setText("0.15")
+        p.limit.editingFinished.emit()
+        w.cmap_combo.set_cmap("gray")
+        self.assertEqual(p.bar.levels, (-.15, .15))
+        self.assertEqual(p.original_levels, w._clim)
+        np.testing.assert_array_equal(raw, p.delta)
+        self.assertEqual(stats, p.summary.text())
+
+    def test_f6_opens_and_f8_still_restores(self):
+        w = self.w
+        w.dataset_service.install_primary(synthetic_volume(), "", "A", show_3d=False)
+        self.assertTrue(w.btn_analysis.isVisible())
+        self.assertFalse(any("专注" in b.text() for b in w.findChildren(QtWidgets.QPushButton)))
+        w.activateWindow()
+        QtTest.QTest.qWait(100)
+        QtTest.QTest.keyClick(w, QtCore.Qt.Key_F6)
+        d = w._analysis
+        self.assertTrue(d.isVisible() and not d.isModal())
+        self.assertTrue(d.windowFlags() & QtCore.Qt.WindowMinimizeButtonHint)
+        d.showMinimized()
+        w.open_analysis()
+        self.assertIs(w._analysis, d)
+        self.assertFalse(d.isMinimized())
+        d.close()
+        w.activateWindow()
+        QtTest.QTest.qWait(60)
+        QtTest.QTest.keyClick(w, QtCore.Qt.Key_F8)
+        self.assertTrue(w.focus_action.isChecked())
+        QtTest.QTest.keyClick(w, QtCore.Qt.Key_Escape)
+        self.assertFalse(w.focus_action.isChecked())
+
+    def test_drag_selection_and_synchronized_statistics(self):
+        d = self.dialog(second=True)
+        initial = dict(self.w.pos)
+        self.assertEqual(len(d.spectrum.sample_data[0]), 2)
+        sec = d.section
+        def pt(x, y):
+            return sec.mapFromScene(sec.vb.mapViewToScene(QtCore.QPointF(x, y)))
+        d.select.click()
+        QtTest.QTest.mousePress(sec.viewport(), QtCore.Qt.LeftButton, pos=pt(3, 20))
+        QtTest.QTest.mouseMove(sec.viewport(), pt(21, 150))
+        QtTest.QTest.mouseRelease(sec.viewport(), QtCore.Qt.LeftButton, pos=pt(21, 150))
+        d.refresh()
+        self.assertFalse(d.select.isChecked())
+        self.assertEqual(d.scope.currentIndex(), 1)
+        self.assertEqual(d.selection, (3, 21, 20, 150))
+        d.pages.button(1).click()
+        d.methods.button(REGION).click()
+        d.refresh()
+        self.assertIn("50.000%", d.clipboard_text)
+        self.assertEqual(d.regions[0].shape, (131, 19))
+        self.w.datasets[0].vol.dx = 6
+        d.refresh()
+        self.assertNotIn("相关系数", d.clipboard_text)
+        self.assertIn("跳过", d.info.text())
+        d.pages.button(1).click()
+        d.methods.button(MEASURE).click()
+        QtTest.QTest.qWait(60)
+        for point in (pt(4, 45), pt(15, 125)):
+            QtTest.QTest.mouseClick(sec.viewport(), QtCore.Qt.LeftButton, pos=point)
+        d.refresh()
+        self.assertIn("视速度", d.clipboard_text)
+        self.assertEqual(initial, self.w.pos)
+
+    def test_scrub_move_resize_and_measure_limits(self):
+        d = self.dialog(second=True)
+        sec = d.section
+
+        def drag(x, y, u, v):
+            def pt(a, b):
+                return sec.mapFromScene(sec.vb.mapViewToScene(QtCore.QPointF(a, b)))
+            QtTest.QTest.mousePress(sec.viewport(), QtCore.Qt.LeftButton, pos=pt(x, y))
+            QtTest.QTest.mouseMove(sec.viewport(), pt(u, v))
+            QtTest.QTest.mouseRelease(sec.viewport(), QtCore.Qt.LeftButton, pos=pt(u, v))
+            d.refresh()
+
+        drag(3, 24, 22, 105)
+        self.assertEqual(d.trace, 22)
+        np.testing.assert_allclose(sec.viewRange(), sec.full)
+        d.select_region((4, 19, 20, 89))
+        d.refresh()
+        drag(10, 44, 14, 69)
+        self.assertEqual(d.selection, (8, 23, 45, 114))
+        d.pages.button(1).click()
+        d.methods.button(REGION).click()
+        QtTest.QTest.qWait(150)
+        drag(23.5, 114.5, 27, 139)
+        self.assertEqual(d.selection, (8, 27, 45, 139))
+        self.assertEqual(d.regions[0].shape, (95, 20))
+        self.assertIn("两倍增益", d.clipboard_text)
+        self.assertFalse(d.select.isVisible())
+        drag(1, 15, 15, 120)
+        self.assertEqual(d.selection, (1, 15, 15, 120))
+        drag(9, 80, 11, 85)
+        self.assertEqual(d.selection, (3, 17, 20, 125))
+        d.pages.button(1).click()
+        d.methods.button(MEASURE).click()
+        sec.vb.scaleBy((.4, .4))
+        sec.vb.translateBy(x=200, y=-500)
+        for (lo, hi), (a, b) in zip(sec.viewRange(), sec.full):
+            self.assertGreaterEqual(lo, a)
+            self.assertLessEqual(hi, b)
+            self.assertLess(hi-lo, b-a)
+        sec.vb.scaleBy((8, 8))
+        np.testing.assert_allclose(sec.viewRange(), sec.full)
+
+    def test_measurement_region_round_trip_and_clear(self):
+        w = self.w
+        w.btn_compare_sample.click()
+        w._warm_analysis()
+        d = w._analysis
+        self.assertFalse(d.isVisible())
+        w.open_analysis()
+        self.assertIs(w._analysis, d)
+        d.pages.button(1).click()
+        d.pick((30, 57))
+        d.pick((3, 15))
+        d.section.vb.scaleBy((.5, .5))
+        self.assertTrue(d.section.fit_button.isVisible())
+        d.section.fit_button.click()
+        self.assertEqual(d.points, [(30, 57), (3, 15)])
+        self.assertTrue(d.section.fit_button.isHidden())
+        self.assertEqual([b.text() for b in d.methods.buttons()], ["两点测量", "区域统计"])
+        self.assertFalse(any(b.text() in ("测量对角线", "用两点框选")
+                             for b in d.findChildren(QtWidgets.QPushButton)))
+        d.methods.button(REGION).click()
+        d.select_region((10, 26, 20, 48))
+        d.refresh()
+        self.assertEqual(d.page, REGION)
+        self.assertIn("50.000%", d.clipboard_text)
+        self.assertFalse(d.readout.isVisible())
+        d.methods.button(MEASURE).click()
+        self.assertEqual(d.points, [(30, 57), (3, 15)])
+        d.reset.click()
+        self.assertEqual(d.points, [])
+        d.pick((12, 75))
+        d.methods.button(REGION).click()
+        self.assertEqual(d.selection, (10, 26, 20, 48))
+        d.reset.click()
+        d.methods.button(MEASURE).click()
+        self.assertEqual(d.points, [(12, 75)])
+        w.clear_data()
+        self.assertIsNone(w._analysis)
+        w._fill_recent_menu()
+        w.recent_menu.actions()[0].trigger()
+        self.assertEqual(len(w.datasets), 2)
+        np.testing.assert_array_equal(w.datasets[1].vol.data, 2*w.datasets[0].vol.data)
+
+    def test_cycle_full_size_map_keeps_scale_selection_zoom_and_cursor(self):
+        d = self.dialog(second=True)
+        self.assertTrue(d.cycle.isVisible())
+        d.index.setValue(2)
+        d.select_region((4, 19, 10, 89))
+        d.trace = 8
+        for kind in (TIME_FREQ, FK):
+            d.kinds.button(kind).click()
+            d.refresh()
+            QtTest.QTest.qWait(70)
+            plot = d.spectrum
+            self.assertEqual(len(plot.samples), 2)
+            self.assertAlmostEqual(plot.samples[0].db.max(), -6.0206, places=4)
+            self.assertEqual(plot.samples[1].db.max(), 0.)
+            self.assertGreater(plot.vb.height(), plot.viewport().height() * .65)
+            plot.vb.scaleBy((.5, .4))
+            plot.vb.translateBy(x=.001)
+            view = plot.vb.viewRange()
+            selection = d.selection
+            active = d.source.currentIndex()
+            d.db.setCurrentIndex(1)
+            with patch.object(calc, "common_reference", side_effect=AssertionError("unexpected FFT")):
+                for i in (1-active, active):
+                    d.cycle.click()
+                    self.assertEqual(d.source.currentIndex(), i)
+                    self.assertEqual(d.index.value(), 2)
+                    self.assertEqual(d.trace, 8)
+                    self.assertEqual(d.selection, selection)
+                    np.testing.assert_array_equal(d.section.face, self.w.datasets[i].vol.slice_view("shot", 2))
+                    self.assertIs(plot.sample_data[0], plot.samples[i])
+                    np.testing.assert_array_equal(plot.image.image, plot.samples[i].db)
+                    np.testing.assert_allclose(plot.vb.viewRange(), view)
+                    np.testing.assert_allclose(plot.image.getLevels(), (-40, 0))
+                    self.assertIn(f"数据 {i+1}", d.caption)
+                    self.assertTrue(d.action.isEnabled())
+            pt = plot.mapFromScene(plot.vb.sceneBoundingRect().center())
+            self.app.sendEvent(plot.viewport(), QtGui.QMouseEvent(
+                QtCore.QEvent.MouseMove, pt, plot.viewport().mapToGlobal(pt),
+                QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+            self.assertTrue(all(line.isVisible() for line in plot.cursors))
+            self.assertEqual(len(plot.cursors), 2)
+            self.assertTrue(d.readout.isVisible())
+            self.assertIn("两倍增益", d.readout.fields[1][0].full_text())
+            self.assertIn("Hz", d.readout.frequency.text())
+            self.assertIn("时间" if kind == TIME_FREQ else "波数", d.readout.position.text())
+            values = [field.text() for _, field in d.readout.fields[:2]]
+            self.assertTrue(all("dB" in x for x in values))
+            self.assertNotIn("两倍增益", QtWidgets.QToolTip.text())
+            self.app.sendEvent(plot, QtCore.QEvent(QtCore.QEvent.Leave))
+            self.assertFalse(any(line.isVisible() for line in plot.cursors))
+            d.cycle.click()
+            self.assertEqual(values, [field.text() for _, field in d.readout.fields[:2]])
+            d.cycle.click()
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "comparison.png"
+                plot.save_png(dest, d.caption)
+                self.assertFalse(QtGui.QImage(str(dest)).isNull())
+                self.assertFalse(any(line.isVisible() for line in plot.cursors))
+            d.shared.click()
+            d.refresh()
+            self.assertEqual(len(plot.samples), 1)
+            self.assertEqual(d.readout.fields[0][1].text(), "—")
+            self.assertFalse(d.readout.fields[1][1].isVisible())
+            self.assertEqual(plot.samples[0].db.max(), 0.)
+            d.shared.click()
+            d.refresh()
+
+    def test_amplitude_readout_below_plot_is_stable_and_resets_for_new_trace(self):
+        d = self.dialog(second=True)
+        plot = d.spectrum
+        before = plot.geometry()
+        pt = plot.mapFromScene(plot.vb.sceneBoundingRect().center())
+        with patch.object(QtWidgets.QToolTip, "showText") as popup:
+            self.app.sendEvent(plot.viewport(), QtGui.QMouseEvent(
+                QtCore.QEvent.MouseMove, pt, plot.viewport().mapToGlobal(pt),
+                QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+            popup.assert_not_called()
+        self.app.processEvents()
+        self.assertEqual(plot.geometry(), before)
+        self.assertGreaterEqual(d.readout.y(), plot.height())
+        self.assertEqual(d.readout.position.text(), "振幅")
+        a, b = [float(v.text()) for _, v in d.readout.fields[:2]]
+        self.assertAlmostEqual(b, 2*a, delta=abs(a)*.001)
+        self.assertTrue(plot.cursors[0].isVisible())
+        self.assertIn("2/2", d.cycle.text())
+        d.cycle.click()
+        self.assertIn("1/2", d.cycle.text())
+        d.pick(((d.trace+1) % 30, 80))
+        d.refresh()
+        self.assertEqual(d.readout.fields[0][1].text(), "—")
+
+    def test_spectrum_cycle_shortcut_and_independent_amplitude(self):
+        d = self.dialog(second=True)
+        d.activateWindow()
+        QtTest.QTest.qWait(50)
+        original = self.w.active
+        d.pick((11, 80))
+        d.refresh()
+        QtTest.QTest.keyClick(d, QtCore.Qt.Key_Tab, QtCore.Qt.ControlModifier)
+        QtTest.QTest.qWait(150)
+        self.assertEqual(d.source.currentIndex(), 1-original)
+        self.assertEqual(d.cycle.shortcut().toString(), "Ctrl+Tab")
+        self.assertEqual(d.trace, 11)
+        self.assertEqual(len(d.spectrum.sample_data[0]), 2)
+        self.assertEqual(self.w.active, original)
+        d.overlay.click()
+        d.cycle.click()
+        self.assertEqual([i for i, _, _ in d.spectrum.sample_data[0]], [original])
+        d.kinds.button(FK).click()
+        d.refresh()
+        self.assertEqual(len(d.spectrum.samples), 2)
+        d.pages.button(1).click()
+        self.assertFalse(d.cycle.isVisible())
+
+    def test_switch_keeps_analysis_mode_and_invalidates_on_new_window(self):
+        d = self.dialog(second=True)
+        self.w.datasets[0].mode = "recv"
+        d.kinds.button(TIME_FREQ).click()
+        d.select_region((7, 17, 30, 160))
+        d.refresh()
+        d.source.setCurrentIndex(0)
+        self.assertEqual(d.mode, "shot")
+        self.assertEqual(d.selection, (12, 12, 30, 160))
+        before = d.spectrum.samples
+        d.length.setCurrentIndex(1)
+        d.cycle.click()
+        self.assertIsNot(before, d.spectrum.samples)
+        self.assertEqual(d.spectrum.samples[0].db.shape[0], 5)
+        self.w.datasets[0].vol.dx *= 2
+        d.cycle.click()
+        self.assertEqual(d.mode, "recv")
+        self.assertEqual(d.box, (0, 2, 0, 199))
+        self.assertEqual(len(d.spectrum.samples), 1)
+        self.assertIn("跳过", d.info.text())
+
+    def test_three_heatmaps_skip_mismatched_grid(self):
+        w = self.w
+        for i in range(3):
+            v = synthetic_volume((3, 30, 200), scale=i+1, with_bad=False)
+            if not i:
+                w.dataset_service.install_primary(v, "", "A", show_3d=False)
+            else:
+                w._append_dataset(v, "", str(i))
+        d = AnalysisDialog(w)
+        self.addCleanup(d.close)
+        d.show()
+        d.kinds.button(FK).click()
+        d.refresh()
+        self.assertEqual(len(d.spectrum.samples), 3)
+        for i in (0, 1, 2):
+            d.cycle.click()
+            self.assertEqual(d.source.currentIndex(), i)
+            self.assertIs(d.spectrum.sample_data[0], d.spectrum.samples[i])
+        w.datasets[0].vol.dx *= 2
+        d.refresh()
+        self.assertEqual(len(d.spectrum.samples), 2)
+        self.assertIs(d.spectrum.sample_data[0], d.spectrum.samples[1])
+        self.assertIn("跳过数据 1", d.info.text())
+        w.datasets[1].vol.meta["time_known"] = False
+        d.refresh()
+        self.assertEqual(len(d.spectrum.samples), 1)
+
+    def test_export_tracks_active_map_after_switch(self):
+        d = self.dialog(second=True)
+        d.kinds.button(FK).click()
+        d.refresh()
+        d.spectrum.vb.scaleBy((.8, .7))
+        with tempfile.TemporaryDirectory() as tmp:
+            images = []
+            for n in (1, 2):
+                d.cycle.click()
+                self.app.processEvents()
+                dest = Path(tmp)/f"fk-{n}.png"
+                with patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(dest), "")) as dialog:
+                    d.export()
+                self.assertIn(f"数据{n}.png", dialog.call_args.args[2])
+                image = QtGui.QImage(str(dest))
+                self.assertFalse(image.isNull())
+                images.append(image.copy(image.width()//4, image.height()//4, image.width()//2, image.height()//2))
+            self.assertNotEqual(images[0], images[1])
+
+    def test_range_and_png(self):
+        d = self.dialog()
+        self.assertFalse(d.cycle.isVisible())
+        d.kinds.button(FK).click()
+        d.select_region((4, 19, 10, 89))
+        d.refresh()
+        QtTest.QTest.qWait(30)
+        self.assertEqual(d.spectrum.sample_data[0].db.shape, (41, 16))
+        d.db.setCurrentIndex(1)
+        self.assertEqual(tuple(d.spectrum.bar.levels()), (-40, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/"频谱.png"
+            d.spectrum.save_png(p, "f-k")
+            self.assertFalse(QtGui.QImage(str(p)).isNull())
+        d.select_region((4, 4, 10, 89))
+        d.refresh()
+        self.assertFalse(d.action.isEnabled())
+        self.assertIn("至少两道", d.message.text())
+
+    def test_trace_only(self):
+        d = self.dialog((1, 1, 300))
+        self.assertFalse(d.kinds.button(FK).isEnabled())
+        self.assertTrue(d.kinds.button(FK).isHidden())
+        self.assertTrue(d.diff_tab.isHidden())
+        d.kinds.button(TIME_FREQ).click()
+        d.refresh()
+        self.assertIs(d.output.currentWidget(), d.spectrum)
+        d.pages.button(1).click()
+        d.methods.button(MEASURE).click()
+        d.pick((0, 22))
+        d.pick((0, 50))
+        d.refresh()
+        self.assertIn("28 ms", d.clipboard_text)
+        self.assertNotIn("视速度", d.clipboard_text)

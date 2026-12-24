@@ -79,6 +79,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import APP_NAME, __version__
+from .about import show_about
 from . import icons, loaders, session, style, view2d
 from .workbench import Workbench, welcome, open_button, display_state, apply_display
 from . import instances, tasks
@@ -90,7 +91,7 @@ from .layout_config import CAPSULE_KEY
 from .layout_engine import LayoutEngine
 from .figure_options import DEFAULT_LINE_STYLES
 from .loaders import LoadError
-from .models import Dataset
+from .models import Dataset, refresh_names
 from .settings_cards import SettingsCards
 from .sidebar import SidebarController
 from .view2d import SlicePanel
@@ -126,6 +127,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.router = None
         # A cancelled startup import must not erase the previous workspace.
         self._preserve_session = True
+        self._cleared = None
         self._session_id = str(time.time_ns())
 
         # ---------------------------------------------------------- 状态
@@ -135,6 +137,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pipeline = DisplayPipeline()   # 色标、AGC、缓存与统计
         self.dataset_service = DatasetService(self)
         self._export_service = None
+        self._analysis = None
+        self._prepare_analysis = QtCore.QTimer(self, singleShot=True, interval=850)
+        self._prepare_analysis.timeout.connect(self._warm_analysis)
         self.workspace_state = WorkspaceState(    # 分屏布局与面板停靠状态
             content_shown={"slice": True, "trace": False, "right": False},
             pair_order=["slice", "right"],
@@ -200,6 +205,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._drag: dict | None = None
         self._import_busy = False          # 拖入导入进行中（读文件 / 弹意图框）
         self._restoring = False            # 正在还原上次会话（此间不写会话，免得存成半截）
+        self._relocating = None
+        self._pending_entry = None
         self._pending_var_key: str | None = None   # 从「最近」打开时指定要载入的变量
         # 左栏状态（先从本地记的设置里读回来，再建界面）
         # 设置默认进注册表；设了 SEISVIEW_SETTINGS 就改用指定的 INI ——
@@ -671,12 +678,13 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.setObjectName("Chrome")
         title = QtWidgets.QLabel("SeisView")
         title.setObjectName("Title")
-        title.setToolTip(f"SeisView {__version__}")
         row.addWidget(title)
-        self.version_label = QtWidgets.QLabel(f"v{__version__}")
+        self.version_label = QtWidgets.QPushButton(f"v{__version__}")
         self.version_label.setObjectName("Version")
-        self.version_label.setToolTip(f"SeisView {__version__} · 可选中复制")
-        self.version_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.version_label.setCursor(QtCore.Qt.PointingHandCursor)
+        self.version_label.setAccessibleName(f"关于 SeisView v{__version__}")
+        self.version_label.setToolTip("关于 SeisView · 更新日志与检查更新")
+        self.version_label.clicked.connect(lambda: show_about(self))
         row.addWidget(self.version_label, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         row.addSpacing(10)
 
@@ -696,8 +704,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_recent.setMinimumWidth(64)
         self.btn_recent.setPopupMode(
             QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.btn_recent.setToolTip("最近打开的文件与独立工作区")
-        self.recent_menu = QtWidgets.QMenu(self.btn_recent)
+        from .recent_files import RecentMenu
+        self.recent_menu = RecentMenu(self)
+        self.project_menu = QtWidgets.QMenu("最近绘图工程", self.btn_recent)
+        self.session_menu = QtWidgets.QMenu("恢复独立工作区", self.btn_recent)
         # 默认是关的：不开的话下面 setToolTip 设的完整路径根本不会显示
         self.recent_menu.setToolTipsVisible(True)
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
@@ -714,7 +724,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_export.setMinimumWidth(104)
         self.btn_export.setEnabled(False)
         self.btn_export.hide()
-        self.btn_export.setToolTip("快捷键 Ctrl+E")
         self.btn_export.clicked.connect(self.export_volume)
 
         row.addWidget(self.btn_open)
@@ -724,15 +733,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.welcome_settings.clicked.connect(self.open_preferences)
         row.addWidget(self.welcome_settings)
         row.addWidget(self.btn_clear)
-        self.btn_focus = QtWidgets.QPushButton("专注")
-        self.btn_focus.setObjectName("Link")
-        self.btn_focus.setToolTip("放大主视图，保留播放栏。F8 切换，Esc 返回。")
+        self.focus_action = QtGui.QAction(self)
+        self.focus_action.setCheckable(True)
+        self.focus_action.toggled.connect(lambda on: self.tools.focus_view(on))
         QtGui.QShortcut(QtGui.QKeySequence("F8"), self,
-                        lambda: self.btn_focus.toggle() if self.datasets else None)
-        self.btn_focus.setCheckable(True)
-        self.btn_focus.hide()
-        self.btn_focus.toggled.connect(lambda on: self.tools.focus_view(on))
-        row.addWidget(self.btn_focus)
+                        lambda: self.focus_action.toggle() if self.datasets else None)
+        self.btn_analysis = QtWidgets.QPushButton("分析")
+        self.btn_analysis.setObjectName("Ghost")
+        self.btn_analysis.clicked.connect(self.open_analysis)
+        self.btn_analysis.hide()
+        QtGui.QShortcut(QtGui.QKeySequence("F6"), self, self.open_analysis)
+        row.addWidget(self.btn_analysis)
         row.addWidget(self.btn_export)
         lay.addLayout(row)
         return bar
@@ -830,6 +841,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.left_content = content
         self.left_wrap = wrap
+        self.sidebar.install_toggle(wrap)
         self._sync_gated_controls()
         self._sync_compare_controls()
         self._sync_left_min_width()        # 按卡片实测宽度校正左栏下限（避免横向滚动条）
@@ -853,6 +865,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """只显示当前模式可调的细项，切换模式时保留之前的值。"""
         time_mode = bool(self.datasets) and self.mode == "time"
         agc_on = self.chk_agc.isChecked() and not time_mode
+        self.chk_agc.setVisible(not time_mode)
         self.chk_agc.setEnabled(not time_mode)
         self.lab_agc.setVisible(agc_on)
         self.combo_agc.setVisible(agc_on)
@@ -867,7 +880,6 @@ class MainWindow(QtWidgets.QMainWindow):
             widget.setVisible(wig_on)
         n = len(self.datasets)
         self.chk_sync.setEnabled(n > 1)
-        self.btn_remove.setEnabled(n > 1)
         self.btn_add.setEnabled(n < MAX_DATASETS)
 
     def _on_gate_toggle(self) -> None:
@@ -933,7 +945,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.target_index = WheelSafeSpinBox()
         self.target_index.setKeyboardTracking(False)
         self.target_index.setMinimumWidth(78)
-        self.target_index.setToolTip("输入目标道的检波点或炮点索引")
         self.target_index.setAccelerated(True)
         self.target_index.valueChanged.connect(self._edit_target)
         self.trace_head.insertWidget(2, self.target_index)
@@ -951,7 +962,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.trace_head.addWidget(self.trace_legend)
         self.trace_values = QtWidgets.QPushButton("原值")
         self.trace_values.setObjectName("Link")
-        self.trace_values.setToolTip("查看当前道的原始采样值")
         self.trace_values.clicked.connect(lambda: self.tools.show_values(trace=True))
         self.trace_head.addWidget(self.trace_values)
         self.trace_head.addStretch(0)
@@ -1073,8 +1083,8 @@ class MainWindow(QtWidgets.QMainWindow):
         mod = ev.modifiers()
         if (ev.key() == QtCore.Qt.Key.Key_Escape
                 and mod == QtCore.Qt.KeyboardModifier.NoModifier):
-            if self.btn_focus.isChecked():
-                self.btn_focus.setChecked(False)
+            if self.focus_action.isChecked():
+                self.focus_action.setChecked(False)
                 return
             # Esc 优先级：先收浮窗，再退全屏 / 最大化（避免全屏时误退）
             if self._detached:
@@ -1099,7 +1109,10 @@ class MainWindow(QtWidgets.QMainWindow):
                               QtWidgets.QComboBox)):
             super().keyPressEvent(ev)
             return
-        mod = ev.modifiers()
+        if (ev.key() == QtCore.Qt.Key_Z and mod == QtCore.Qt.ControlModifier
+                and self._cleared and not self.datasets):
+            self.restore_cleared()
+            return
         if mod == QtCore.Qt.KeyboardModifier.NoModifier:
             key = ev.key()
             if key in (QtCore.Qt.Key.Key_1, QtCore.Qt.Key.Key_2, QtCore.Qt.Key.Key_3):
@@ -1261,6 +1274,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                   QtWidgets.QSizePolicy.Policy.Preferred)
         self.status.setObjectName("Status")
         row.addWidget(self.status, 1)
+        from .file_refresh import FileRefresh
+        self.file_refresh = FileRefresh(self, row)
         self.stats_label = ValueLabel("")
         row.addWidget(self.stats_label)
         lay.addLayout(row)
@@ -1295,21 +1310,21 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.layout_engine._slots(*args, **kwargs)
 
     def _build_work_tree(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine._build_work_tree(*args, **kwargs)
 
     def _apply_layout(self, *args, **kwargs):
         return self.layout_engine._apply_layout(*args, **kwargs)
 
     def _sync_layout_for_count(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine._sync_layout_for_count(*args, **kwargs)
 
     def _reclaim(self, *args, **kwargs):
         return self.layout_engine._reclaim(*args, **kwargs)
 
     def reset_panel_layout(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine.reset_panel_layout(*args, **kwargs)
 
     def _reclaim_stray_panels(self, *args, **kwargs):
@@ -1334,15 +1349,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.layout_engine._capsule_tip(*args, **kwargs)
 
     def _toggle_content(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine._toggle_content(*args, **kwargs)
 
     def _focus_panel(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine._focus_panel(*args, **kwargs)
 
     def _cycle_panel(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.layout_engine._cycle_panel(*args, **kwargs)
 
     def _solo(self, *args, **kwargs):
@@ -1452,7 +1467,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.docking._drag_kind(*args, **kwargs)
 
     def _begin_drag(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.docking._begin_drag(*args, **kwargs)
 
     def _move_drag(self, *args, **kwargs):
@@ -1556,7 +1571,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.sidebar._sync_left_empty_hint(*args, **kwargs)
 
     def open_preferences(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.sidebar.open_preferences(*args, **kwargs)
 
     def _build_rail(self, *args, **kwargs):
@@ -1623,7 +1638,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.sidebar._refresh_theme_widgets(*args, **kwargs)
 
     def _set_region_visible(self, *args, **kwargs):
-        self.btn_focus.setChecked(False)
+        self.focus_action.setChecked(False)
         return self.sidebar._set_region_visible(*args, **kwargs)
 
     def _pin_left_rail(self, *args, **kwargs):
@@ -1664,6 +1679,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         s = self._settings
         s.sync()
+        style.reduce_motion = s.value("ui/reduce_motion", False, type=bool)
         if s.contains("ui/compact_controls"):
             self.sidebar.set_appearance(s.value("ui/theme", style.DEFAULT_THEME, type=str),
                                         s.value("ui/compact_controls", False, type=bool))
@@ -1686,9 +1702,44 @@ class MainWindow(QtWidgets.QMainWindow):
             for i, ds in enumerate(self.datasets):
                 if ds.path and instances.file_id(ds.path) == instances.file_id(paths[0]):
                     self._on_active_changed(i)
-                    self.status.setText(f"已定位到 {Path(ds.path).name}")
+                    self.status.setText(f"已定位到 {ds.display_name}")
                     return
         self._import_paths(paths)
+
+    def _warm_analysis(self):
+        if self.datasets and self._analysis is None and self.isVisible():
+            from .analysis_dialog import AnalysisDialog
+            self._analysis = AnalysisDialog(self, prepare=True)
+            self._analysis.ensurePolished()
+
+    def _drop_analysis(self):
+        self._prepare_analysis.stop()
+        if self._analysis is not None:
+            self._analysis.timer.stop()
+            self._analysis.close()
+            self._analysis.deleteLater()
+            self._analysis = None
+
+    def open_analysis(self):
+        if not self.datasets or self._import_busy or self._restoring:
+            return
+        self._stop()
+        self.tools.flush_seek()
+        self._warm_analysis()
+        dialog = self._analysis
+        if dialog is None:
+            return
+        if not dialog.isVisible():
+            dialog.bind_sources()
+            dialog.show()
+        if dialog.isMinimized():
+            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def open_figure_project(self):
+        from .figure_project import browse
+        browse(self)
 
     def open_file(self) -> None:
         """「打开文件」（含 Ctrl+O）：与拖放走**同一条**导入流程。
@@ -1699,7 +1750,9 @@ class MainWindow(QtWidgets.QMainWindow):
         有数据就问一句"对比还是替换"，没数据才直接载入。
         """
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "打开地震数据文件", self._dir_hint(),
+            self, "打开数据或绘图工程", self._dir_hint(),
+            "数据和绘图工程 (*.sgy *.segy *.su *.npy *.npz *.mat *.svfig);;"
+            "SeisView 绘图工程 (*.svfig);;"
             "地震数据 (*.sgy *.segy *.su *.npy *.npz *.mat);;"
             "SEG-Y / SU (*.sgy *.segy *.su);;"
             "NumPy (*.npy *.npz);;MATLAB (*.mat);;所有文件 (*)")
@@ -1744,7 +1797,59 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def clear_data(self) -> None:
         """清空已载入的数据，把界面恢复成「刚打开」的样子。"""
+        if self._import_busy or self._restoring or not self.datasets:
+            return
+        from .figure_project import reference
+        self._stop()
+        self.tools.flush_seek()
+        try:
+            sources = [reference(ds) for ds in self.datasets]
+            for src, ds in zip(sources, self.datasets):
+                src["stamp"] = ds.vol.meta.get("file_version")
+            self._cleared = dict(sources=sources, active=self.active, display=display_state(self))
+        except ValueError:  # Temporary arrays without a reproducible source.
+            self._cleared = None
         self.dataset_service.clear_data()
+        if self._cleared:
+            message = f"已清空 {len(sources)} 份数据，可在最近文件中恢复。"
+            previous = self.status.text()
+            snapshot = self._cleared
+            self.status.setText(message)
+
+            def dismiss():
+                if self._cleared is snapshot and not self.datasets and self.status.text() == message:
+                    self.status.setText(previous)
+
+            QtCore.QTimer.singleShot(4500, self, dismiss)
+
+    def restore_cleared(self):
+        if self.datasets or self._import_busy or self._restoring or not self._cleared:
+            return
+        from .figure_project import install, read_sources
+        snapshot = self._cleared
+
+        def read(ctx):
+            for src in snapshot["sources"]:
+                if src.get("stamp") and loaders.source_version(src["path"]) != src["stamp"]:
+                    raise ValueError(f"源文件已变化或被移动，请重新打开 {Path(src['path']).name}")
+            return read_sources(snapshot, ctx)
+
+        self._restoring = True
+        self.centralWidget().setEnabled(False)
+        try:
+            ready = tasks.run_offthread(read, parent=self, label="正在恢复清空前的数据…")
+            install(self, snapshot, ready)
+            self._cleared = None
+            self.status.setText(f"已恢复清空前的 {len(ready)} 份数据。")
+        except (tasks.Cancelled, loaders.LoadCancelled):
+            self.status.setText("已取消恢复，可再次尝试。")
+        except Exception as exc:
+            self._error("无法恢复清空前的数据", str(exc))
+        finally:
+            self.centralWidget().setEnabled(True)
+            self._restoring = False
+        if self.datasets:
+            self._remember_session()
 
     @staticmethod
     def _default_mode(vol: SeisVolume) -> str:
@@ -1772,11 +1877,13 @@ class MainWindow(QtWidgets.QMainWindow):
         """清空数据后的界面复位（数据状态已由 DatasetService 清掉）。"""
         # ---- 数据来源
         self.tools.reset()
+        self.file_refresh.track()
         self._preserve_session = False
         self.src_path = ""
         self.setWindowTitle("新工作区")
         if self.router:
             self.router.publish([])
+        self._name_sources = ()
         self.file_label.setText("")
         self.file_label.setToolTip("")
         self.table.fill([])
@@ -1817,7 +1924,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slice_title.setText("剖面")
         self.slice_info.clear()
         self.slice_info.hide()
-        self.btn_focus.hide()
+        self.btn_analysis.hide()
         self.target_index.hide()
         self.trace_info.setText("—")
         self.trace_view.clear()
@@ -1920,6 +2027,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_all(self, sync_controls: bool = True) -> None:
         if not self.datasets:
             return
+        sources = tuple((id(ds), ds.path, ds.key, ds.vol.name) for ds in self.datasets)
+        if sources != getattr(self, "_name_sources", None):
+            refresh_names(self.datasets)
+            self._name_sources = sources
         # 色标缓存与数据份数对齐（载入 / 追加 / 移除之后都从这里归一）
         self.pipeline.ensure_clim_count(len(self.datasets))
         # 每轮刷新重算一次切片，供叠加/统计复用
@@ -1937,25 +2048,46 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_status()
         self._update_group_summaries()
 
-    def _draw_sections(self) -> None:
+    def _draw_sections(self, *, colors_only=False) -> None:
         settings = self._display_settings()
         shown = set(self.render_slots())
         for k in range(len(self.datasets)):
-            if k in shown:
+            if k not in shown:
+                continue
+            if colors_only and not (settings.wiggle_on or settings.pure_waveform):
+                # The sampling grid, labels, reference lines and statistics are unchanged.
+                img, limits = self.pipeline.panel_image(k, self.datasets, settings)
+                self.panels[k].view.recolor(img, settings.cmap, limits)
+            else:
                 self._refresh_panel(k)
         # 共享色标：所有面板都用同一套窗口
         shared = self.pipeline.scale_window(
             self.pipeline.shared_base_clim(self.datasets, settings), settings)
         self.pipeline.set_shared_clim(shared, self.active)
-        if self.active not in shown:
+        if not colors_only and self.active not in shown:
             self.pipeline.set_stats(self.vol.take_trace(self.pos["shot"], self.pos["recv"])[:, None])
         self._refresh_faces()
+        # 分析窗口在共享色限确定后更新，避免读到上一帧或触发重新选点。
+        dialog = self._analysis
+        if dialog and dialog.sources and dialog.isMinimized():
+            return  # The dialog catches up in one pass when restored.
+        if dialog and dialog.sources and dialog.sources != tuple(id(ds.vol) for ds in self.datasets):
+            if dialog.isVisible():
+                dialog.bind_sources()
+            else:
+                self._drop_analysis()
+        elif dialog and dialog.sources:
+            if dialog.source_names != [ds.display_name for ds in self.datasets]:
+                dialog.update_names(dialog.source.currentIndex())
+                dialog.configure()
+            if dialog.isVisible():
+                dialog.sync_display()
 
     def _refresh_clim(self) -> None:
         """只重新上色，保留已经过 AGC 的切片。"""
         if self.datasets:
             self.pipeline.invalidate_color()
-            self._draw_sections()
+            self._draw_sections(colors_only=True)
             self.tools.sync()
 
     def _sync_panel_slots(self) -> None:
@@ -1997,8 +2129,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # 放行尾等于永远看不见。
         fixed = (len(self.datasets) > 1
                  and ds.vol.slice_index_range(ds.mode) <= 1)
-        title_text = (f"{ds.vol.name}（固定）　{suffix}" if fixed
-                      else f"{ds.vol.name}　{suffix}")
+        title_text = f"{k+1} · {ds.display_name}{'（固定）' if fixed else ''}　{suffix}"
         self.panels[k].view.set_slice(
             img, ds.vol.extent_of(ds.mode), settings.cmap, clim,
             xlabel, ylabel,
@@ -2149,7 +2280,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if not hasattr(self, "trace_legend"):
             return
-        key = (len(self.datasets), self._theme_key)
+        key = (tuple(ds.display_name for ds in self.datasets), self._theme_key)
         if not force and key == self._trace_legend_key:
             return
         self._trace_legend_key = key
@@ -2170,7 +2301,11 @@ class MainWindow(QtWidgets.QMainWindow):
             # 否则"颜色 + 线型"的双编码在图例这一层就断掉了
             swatch.setPixmap(view2d.line_swatch_pixmap(style_pair, 18, 10))
             lay.addWidget(swatch)
-            name = QtWidgets.QLabel(f"数据{k + 1}")
+            ds = self.datasets[k]
+            name = QtWidgets.QLabel()
+            name.setTextFormat(QtCore.Qt.PlainText)
+            name.setToolTip(ds.hint)
+            name.setText(f"{k+1} · " + name.fontMetrics().elidedText(ds.display_name, QtCore.Qt.ElideMiddle, 82))
             name.setStyleSheet(f"color: {style_pair[0]}; font-size: 11px;")
             lay.addWidget(name)
         self.trace_legend.setVisible(True)
@@ -2199,7 +2334,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.target_index.setAccessibleName("检波点索引" if axis == "recv" else "炮点索引")
                 self.target_index.setValue(r if axis == "recv" else s)
         self.trace_info.setText(f"{label}   峰值 {peak}")
-        self.trace_info.setToolTip(f"数据 {self.active + 1}　S={s}　R={r}　{label}　峰值 {peak}")
+        self.trace_info.setToolTip(f"S={s}　R={r}")
 
     def _update_slice_info(self) -> None:
         """索引已有独立输入框，补充选中道的位置。"""
@@ -2244,7 +2379,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _dataset_label(self, k: int) -> str:
         ds = self.datasets[k]
-        return f"数据 {k + 1}　{ds.vol.name}" if len(self.datasets) > 1 else ds.vol.name
+        return f"数据 {k + 1}　{ds.display_name}" if len(self.datasets) > 1 else ds.display_name
 
     def _sync_source_picker(self) -> None:
         show = "data" not in self._rail_keys or not self.cards["data"].is_expanded()
@@ -2264,12 +2399,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     combo.addItem(label, k)
                 elif combo.itemText(k) != label:
                     combo.setItemText(k, label)
+                if combo.itemData(k, QtCore.Qt.UserRole + 1) != self._theme_key:
+                    combo.setItemIcon(k, style.source_icon(k))
+                    combo.setItemData(k, self._theme_key, QtCore.Qt.UserRole + 1)
+                if combo.itemData(k, QtCore.Qt.ToolTipRole) != self.datasets[k].hint:
+                    combo.setItemData(k, self.datasets[k].hint, QtCore.Qt.ToolTipRole)
             combo.setCurrentIndex(min(self.active, n - 1))
         self.chk_sync.setEnabled(n > 1)
         self.btn_add.setEnabled(n < MAX_DATASETS)
-        self.btn_remove.setEnabled(n > 1)
         self.chk_sync.setVisible(n > 1)
-        self.btn_remove.setVisible(n > 1)
         self.btn_add.setVisible(n < MAX_DATASETS)
         if not n:
             self.compare_info.setText("未载入数据。")
@@ -2321,17 +2459,14 @@ class MainWindow(QtWidgets.QMainWindow):
         ref = self.datasets[self.reference_index]
         mode = ref.mode
         s, r, t = ref.pos["shot"], ref.pos["recv"], ref.pos["time"]
-        head = f"数据 {self.reference_index + 1}（{vol.name}）\n" if len(self.datasets) > 1 else ""
         self.face_info.setText(
             f"{SLICE_LABELS[mode]} {ref.pos[mode]}／{vol.slice_index_range(mode) - 1}")
-        self.face_info.setToolTip(
-            head
-            + f"共炮点面  S={s}  ({s * vol.ds:.0f} m)\n"
-            f"共检波点面  R={r}  ({r * vol.dx:.0f} m)\n"
-            f"时间切片  T={t}  ({t * vol.dt:.3f} s)")
+        coordinate = {"shot": f"{s * vol.ds:g} m", "recv": f"{r * vol.dx:g} m",
+                      "time": f"{t * vol.dt:g} s"}[mode]
+        self.face_info.setToolTip(coordinate)
 
-    # ================================================================== 交互
     def _on_variable_selected(self) -> None:
+        self.tools.sync_variable_values()
         info = self.table.current_info()
         if info is not None:
             self.status.setText(
@@ -2369,6 +2504,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_gated_controls()
         if self.datasets:
             self._refresh_all()
+            if checked:
+                self.sync_viewports(self.active)
 
     def _on_mode(self, key: str) -> None:
         self.tools.flush_seek()
@@ -2437,6 +2574,8 @@ class MainWindow(QtWidgets.QMainWindow):
         for field, old, new in zip(("dt", "dx", "ds"), self._scale_baseline, values):
             if old != new:
                 setattr(self.vol, field, new)
+                if field == "dt" and "time_known" in self.vol.meta:
+                    self.vol.meta["time_known"] = True
         self._scale_baseline = values
         self._refresh_all(sync_controls=False)
         self.status.setText(f"仅更新了数据 {self.active + 1} 的标尺。")
@@ -2468,15 +2607,15 @@ class MainWindow(QtWidgets.QMainWindow):
         # 方向：数值越大 → 半窗宽越小 → 裁掉的样点越多、画面越「硬」。
         # 也就是 200% 表示窗口减半、对比度翻倍，和滑块名字一致。
         self._clim_scale = 100.0 / max(1, int(value))
-        if self.datasets:
-            # 连续拖动时只保留最后一次：16ms 合并一次重绘，松手再补最终帧
+        if self.datasets and not self._clim_timer.isActive():
+            # 不重启已经排队的帧，连续拖动时也能看到中间结果。
             self._clim_timer.start()
 
     def _flush_contrast(self, _value: int | None = None) -> None:
         """滑杆松手 / 输入框提交：立刻补上最后一次对比度变化。"""
         if self._clim_timer.isActive():
             self._clim_timer.stop()
-        self._apply_contrast()
+            self._apply_contrast()
 
     def _apply_contrast(self) -> None:
         if self.datasets:
@@ -2491,10 +2630,25 @@ class MainWindow(QtWidgets.QMainWindow):
             return "shot"
         return None
 
+    def sync_viewports(self, slot):
+        """Match the visible window only when the selected sample grids agree."""
+        if not self.chk_sync.isChecked() or slot not in self.render_slots():
+            return
+        source = self.panels[slot].view
+        xr, yr = source.viewRange()
+        for k in self.render_slots():
+            if k == slot or self.datasets[k].mode != self.datasets[slot].mode:
+                continue
+            target = self.panels[k].view
+            if (source._full == target._full and source._extent == target._extent
+                    and target.viewRange() != [xr, yr]):
+                target.setRange(xRange=xr, yRange=yr, padding=0)
+
     def _apply_target_index(self, slot: int, axis: str | None, value: int) -> None:
         """把某个数据源的目标道切到 ``value``；同步打开时广播到全部数据源。"""
         if axis is None or not (0 <= slot < len(self.datasets)):
             return
+        self.sync_viewports(slot)
         switched = self.active != slot
         self.active = slot
         limit = {"shot": "ns", "recv": "nr", "time": "nt"}[axis]
@@ -2539,6 +2693,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if not self.datasets or not (0 <= k < len(self.datasets)):
             return
+        self.sync_viewports(k)
         # 双击复位的第一次 release 也会走到这里：先留一份撤销快照，双击时还原
         self._pick_undo = {
             "slot": k,
@@ -2711,9 +2866,16 @@ class MainWindow(QtWidgets.QMainWindow):
             choices.append(Selection.unpack(infos, spec))
         self._import_paths(paths, choices=choices)
 
-    def _import_paths(self, paths: list[str], pick: bool = True, choices=None) -> None:
+    def _import_paths(self, paths: list[str], pick: bool = True, choices=None) -> bool | None:
         """多选时集中核对变量和轴序，单文件沿用原有导入流程。"""
         if not paths:
+            return
+        if any(Path(p).suffix.lower() == ".svfig" for p in paths):
+            if len(paths) > 1:
+                self._error("请单独打开绘图工程", "一次只能打开一个 .svfig 工程。")
+                return
+            from .figure_project import open_project
+            open_project(self, Path(paths[0]).absolute())
             return
         # 扫掠播放中先停表：导入会改变切片位置，边播边载必然错乱
         if self._timer.isActive():
@@ -2747,7 +2909,8 @@ class MainWindow(QtWidgets.QMainWindow):
             for i, (path, choice) in enumerate(zip(paths, selections)):
                 remaining = list(zip(paths[i+1:], selections[i+1:]))
                 if not self._import_one(path, first=(i == 0), pick=pick, choice=choice, remaining=remaining):
-                    break
+                    return False
+            return True
         finally:
             self._import_busy = False
 
@@ -2797,6 +2960,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status.setText("扫描已取消或文件没有可用变量。")
             return False
 
+        if self._relocating and self._pending_var_key and not any(
+                v.key == self._pending_var_key for v in infos):
+            self._error("无法重新定位", f"所选文件中没有变量 {self._pending_var_key}，已保留原记录。")
+            return False
         snap = self.dataset_service._source_snapshot()
         p = Path(path)
         self.src_path = path
@@ -2926,18 +3093,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.datasets:
             self.recent_shortcuts.refresh(self._recent_entries())
 
-    def _push_recent(self, entry) -> None:
-        self._save_recent(session.push_recent(self._recent_entries(), entry))
-
     def _forget_recent(self, entry) -> None:
         keep = [e for e in self._recent_entries()
                 if (e.path, e.key) != (entry.path, entry.key)]
         self._save_recent(keep)
-
-    def _clear_recent(self) -> None:
-        self._settings.remove("session/extra")
-        self._save_recent([])
-        self.status.setText("已清除最近打开记录（不影响当前数据）。")
 
     def _restore_enabled(self) -> bool:
         return bool(self._settings.value("session/restore", True, type=bool))
@@ -2947,7 +3106,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.setText("下次启动将恢复上次的数据。" if on
                             else "下次启动不再自动恢复数据。")
 
-    def _recent_text(self, entry, mark: str, fm) -> str:
+    def _recent_text(self, entry, mark: str, fm, width=None) -> str:
         """菜单里那一行文字：文件名可以省略，**变量名尽量完整保留**。
 
         同一目录下常放同一份数据的多个处理结果，文件名几乎一样，
@@ -2955,12 +3114,16 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         elide = QtCore.Qt.TextElideMode.ElideMiddle
         name = Path(entry.path).name or entry.path
+        if entry.alias:
+            name = f"{entry.alias}  ·  {name}"
         key = f" · {entry.key}" if entry.key else ""
         # 变量名太长（比如 seismic_marchenko_result）时它自己也省略一下
-        if fm.horizontalAdvance(key) > self.RECENT_KEY_W:
+        width = width or self.RECENT_NAME_W
+        key_width = min(self.RECENT_KEY_W, width-65)
+        if fm.horizontalAdvance(key) > key_width:
             key = " · " + fm.elidedText(entry.key, elide,
-                                        self.RECENT_KEY_W - fm.horizontalAdvance(" · "))
-        budget = self.RECENT_NAME_W - fm.horizontalAdvance(key) \
+                                        key_width - fm.horizontalAdvance(" · "))
+        budget = width - fm.horizontalAdvance(key) \
             - fm.horizontalAdvance(mark)
         return fm.elidedText(name, elide, max(60, budget)) + key + mark
 
@@ -2969,47 +3132,62 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings.sync()
         menu = self.recent_menu
         menu.clear()
+        self.project_menu.clear()
+        self.session_menu.clear()
+        from .figure_project import recent
+        projects = recent(self)
+        history = self._other_sessions()
+        if self._cleared and not self.datasets:
+            menu.addAction(f"恢复清空前的 {len(self._cleared['sources'])} 份数据\tCtrl+Z", self.restore_cleared)
+            menu.addSeparator()
         items = self._recent_entries()
-        if not items:
+        if not items and not projects and not (not self.datasets and (history or self._cleared)):
             empty = menu.addAction("（还没有打开过文件）")
             empty.setEnabled(False)
         fm = menu.fontMetrics()
-        for i, entry in enumerate(items[:session.MAX_RECENT], start=1):
-            alive = entry.exists()
-            mark = "" if alive else "（缺失）"
-            act = menu.addAction(f"{i}. {self._recent_text(entry, mark, fm)}")
-            # 省略掉的完整信息放工具提示（菜单已开 setToolTipsVisible）
-            act.setToolTip(entry.path if not entry.key
-                           else f"{entry.path}\n变量 {entry.key}")
-            act.setEnabled(alive)
-            act.triggered.connect(lambda _c=False, e=entry: self._open_recent(e))
-        menu.addSeparator()
-        history = self._other_sessions()
+        menu.add_files(items[:session.MAX_RECENT])
+        if items and (projects or (history and not self.datasets)):
+            menu.addSeparator()
+        if projects:
+            previous = self.project_menu
+            menu.addMenu(previous)
+            for path in projects:
+                file = Path(path)
+                label = f"{file.name}　·　{file.parent.name}".replace("&", "&&")
+                action = previous.addAction(fm.elidedText(label, QtCore.Qt.ElideMiddle, 390))
+                action.setToolTip(path)
+                action.triggered.connect(lambda checked=False, p=path: self.open_path(p))
         if history and not self.datasets:
-            others = menu.addMenu("恢复独立工作区")
+            others = self.session_menu
+            menu.addMenu(others)
             for saved in history:
                 name = saved.entries[saved.active].label().replace("&", "&&")
                 if len(saved.entries) > 1:
                     name += f" 等 {len(saved.entries)} 份"
                 action = others.addAction(fm.elidedText(name, QtCore.Qt.ElideMiddle, 390))
-                action.setToolTip("\n".join(e.path for e in saved.entries))
+                action.setToolTip(saved.entries[saved.active].path)
                 action.triggered.connect(lambda checked=False, value=saved: self.restore_last_session(value))
-        clear = menu.addAction("清除最近记录")
-        clear.setEnabled(bool(items or history))
-        clear.triggered.connect(self._clear_recent)
 
     def _open_recent(self, entry) -> None:
         """打开一条最近记录：仍然走标准导入流程（会问对比还是替换）。"""
+        path = entry.path
         if not entry.exists():
-            self._error("文件不见了", f"找不到：\n{entry.path}\n\n已从最近列表里移除。")
-            self._forget_recent(entry)
-            return
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, f"重新定位 {Path(entry.path).name}", self._dir_hint(),
+                "地震数据 (*.sgy *.segy *.su *.npy *.npz *.mat);;所有文件 (*)")
+            if not path or Path(path).suffix.lower() == ".svfig":
+                return
         # 记住"要载入哪个变量"：多变量文件里用户上次选的未必是第一个
+        self._pending_entry = (entry, path)
         self._pending_var_key = entry.key or None
+        self._relocating = (entry, path) if path != entry.path else None
         try:
-            self._import_paths([entry.path])
+            if self._import_paths([path]) and path != entry.path:
+                self.status.setText(f"已重新定位至 {path}")
         finally:
+            self._pending_entry = None
             self._pending_var_key = None
+            self._relocating = None
 
     def _other_sessions(self):
         keys = sorted((k for k in self._settings.allKeys() if k.startswith("session/extra/")), reverse=True)
@@ -3027,7 +3205,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._preserve_session = False
         entries = [session.Entry(path=ds.path or "", key=ds.key or "",
-                                 name=ds.vol.name, mode=ds.mode, pos=dict(ds.pos),
+                                 name=ds.vol.name, alias=ds.alias, mode=ds.mode, pos=dict(ds.pos),
                                  scales=(ds.vol.dt, ds.vol.dx, ds.vol.ds),
                                  fingerprint=ds.vol.meta.get("file_version", ""))
                    for ds in self.datasets]
@@ -3061,19 +3239,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _merge_recent(self, entries):
         items = self._recent_entries()
+        # Replace the missing record before enforcing MAX_RECENT, inside the
+        # normal successful import's settings lock.
+        if self._relocating:
+            old, target = self._relocating
+            if any(e.path and Path(e.path) == Path(target) for e in entries):
+                items = [e for e in items if (e.path, e.key) != (old.path, old.key)]
         for entry in entries:
             if entry.path:
                 items = session.push_recent(items, entry)
         self._save_recent(items)
 
-    def restore_last_session(self, saved=None) -> bool:
+    def startup_session(self):
+        if _PERSIST_UI and not self.independent and self._restore_enabled():
+            return session.parse(self._settings.value("session/last", "", type=str))
+
+    def restore_last_session(self, saved=None, *, progress=None) -> bool:
         """Restore a checked snapshot, with a single cancellable read for the entire group."""
         if not _PERSIST_UI or self.datasets or self._restoring:
             return False
         if saved is None:
-            if self.independent or not self._restore_enabled():
-                return False
-            saved = session.parse(self._settings.value("session/last", "", type=str))
+            saved = self.startup_session()
         if not saved:
             return False
         self._restoring = True
@@ -3086,7 +3272,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.centralWidget().setEnabled(False)
             try:
                 ready = tasks.run_offthread(lambda ctx: restore_sources(saved, defaults, ctx),
-                                            parent=self, label="正在恢复工作区…")
+                                            parent=self, label="正在恢复工作区…", progress=progress)
             except tasks.Cancelled:
                 self.status.setText("已取消恢复。上次的工作区已保留。")
                 return False
@@ -3103,6 +3289,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if not ok:
                     continue
                 ds = self.datasets[-1]
+                ds.alias = entry.alias
                 if entry.mode in SLICE_LABELS:
                     ds.mode = entry.mode
                 ds.pos.update({k: v for k, v in entry.pos.items() if k in ds.pos})
@@ -3139,7 +3326,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @staticmethod
     def _is_supported(path: str) -> bool:
-        return bool(path) and Path(path).suffix.lower() in loaders.SUPPORTED_SUFFIXES
+        return bool(path) and Path(path).suffix.lower() in (*loaders.SUPPORTED_SUFFIXES, ".svfig")
 
     # ================================================================== 杂项
     def _confirm_large_load(self, estimate: dict) -> bool:
@@ -3189,6 +3376,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self._stop()
+        self._drop_analysis()
         self._remember_session(closing=True)
         self._save_ui_state()          # 记住左栏状态，下次启动照着还原
         # 先把拉出去的面板收回主窗口：否则它们归独立窗口（主窗口的子对象）所有，

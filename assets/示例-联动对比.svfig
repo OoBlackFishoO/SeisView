@@ -1,0 +1,202 @@
+{
+  "format": "SeisView",
+  "version": 1,
+  "active": 1,
+  "display": {
+    "chk_sync": true,
+    "chk_norm": false,
+    "chk_agc": false,
+    "chk_loop": true,
+    "chk_wiggle": false,
+    "chk_pure": false,
+    "cmap_combo": "seismic",
+    "clim_combo": "auto",
+    "combo_agc": 0,
+    "combo_dec": 2048,
+    "speed_combo": 70,
+    "spin_manual": 1.0,
+    "spin_wig": 60,
+    "contrast": 100,
+    "gain": 100,
+    "shown": [
+      "slice",
+      "trace"
+    ],
+    "layout": "B",
+    "order": [
+      "slice",
+      "trace"
+    ]
+  },
+  "sources": [
+    {
+      "key": "示例",
+      "name": "A · 原始振幅",
+      "mode": "shot",
+      "pos": {
+        "shot": 12,
+        "recv": 36,
+        "time": 175
+      },
+      "shape": [
+        24,
+        72,
+        700
+      ],
+      "scales": [
+        0.002,
+        12.5,
+        25.0
+      ],
+      "demo": 1
+    },
+    {
+      "key": "B",
+      "name": "B · 2 倍增益",
+      "mode": "shot",
+      "pos": {
+        "shot": 12,
+        "recv": 36,
+        "time": 175
+      },
+      "shape": [
+        24,
+        72,
+        700
+      ],
+      "scales": [
+        0.002,
+        12.5,
+        25.0
+      ],
+      "demo": 2
+    }
+  ],
+  "content": "slice_image",
+  "output": "png",
+  "scope": "active",
+  "settings": {
+    "xaxis": "center",
+    "yaxis": "samples",
+    "width_mm": 180.0,
+    "height_mm": 93.6,
+    "dpi": 300,
+    "font_pt": 7.8,
+    "line_width_pt": 0.6,
+    "font_family": "Arial",
+    "language": "zh",
+    "transparent": false,
+    "ticks_inside": true,
+    "x_tick_major": 0.0,
+    "y_tick_major": 0.0,
+    "x_numbers_side": "top",
+    "y_numbers_side": "left",
+    "xlabel_side": "top",
+    "ylabel_side": "left",
+    "title": "",
+    "xlabel": "横向距离 (m)",
+    "ylabel": "时间采样点序号",
+    "cmap": "gray",
+    "colorbar": false,
+    "colorbar_pos": "right",
+    "colorbar_label": false,
+    "xedge": false,
+    "yedge": false,
+    "start": 0.0,
+    "end": 1.4,
+    "levels": "symmetric",
+    "adjust": 0,
+    "low": "",
+    "high": "1.25"
+  },
+  "auto": [
+    true,
+    true,
+    true
+  ],
+  "layout": 1,
+  "residual": false,
+  "enhance": false,
+  "axes": true,
+  "cells": [
+    [
+      0,
+      12
+    ],
+    [
+      1,
+      12
+    ]
+  ],
+  "shots": true,
+  "ranges": true,
+  "clim": true,
+  "windows": [
+    [
+      4,
+      67,
+      35,
+      555
+    ],
+    [
+      4,
+      67,
+      35,
+      555
+    ]
+  ],
+  "limits": [
+    null,
+    null
+  ],
+  "preview": null,
+  "other_marks": {},
+  "marks": [
+    {
+      "kind": "zoom",
+      "panel": 0,
+      "a": [
+        0.37,
+        0.205
+      ],
+      "b": [
+        0.59,
+        0.425
+      ],
+      "center": [
+        0.735,
+        0.73
+      ],
+      "color": "#007D73",
+      "width": 1.1,
+      "head": 9.0,
+      "shape": "rect",
+      "zoom": 2.05,
+      "leader": true,
+      "group": 1
+    },
+    {
+      "kind": "zoom",
+      "panel": 1,
+      "a": [
+        0.37,
+        0.205
+      ],
+      "b": [
+        0.59,
+        0.425
+      ],
+      "center": [
+        0.735,
+        0.73
+      ],
+      "color": "#007D73",
+      "width": 1.1,
+      "head": 9.0,
+      "shape": "rect",
+      "zoom": 2.05,
+      "leader": true,
+      "group": 1
+    }
+  ]
+}

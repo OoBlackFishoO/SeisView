@@ -8,6 +8,7 @@ from PySide6 import QtCore, QtGui, QtSvg
 import numpy as np
 
 from . import render, view2d
+from .panel_links import extent_for, valid_window
 from .display_pipeline import DisplayPipeline
 from .export import ExportError
 from .figure_options import FIGURE_TEXT, PANEL_GAP_EM, PANEL_LETTER_EM
@@ -28,9 +29,9 @@ def shared_axes(dlg, opt):
         return False, False
     rows, cols = sheet.shape()
     xs, ys = [], []
-    for index, shot in sheet.cells():
+    for n, (index, shot) in enumerate(sheet.cells()):
         vol = dlg._entries[index]["vol"]
-        extent, x, y, _ = opt.section_axes(vol, "shot", shot)
+        extent, x, y, _ = extent_for(opt, vol, shot, sheet.links.windows[n])
         # Unconfirmed header geometry cannot establish common receiver coordinates.
         source = index if vol.meta.get("geometry_known") is False else None
         xs.append((x, extent[:2], vol.nr, vol.dx, source))
@@ -46,12 +47,17 @@ def validate(host, dlg):
     cells = dlg.sheet.cells()
     if (rows, cols) not in LAYOUTS or rows * cols != len(cells) + int(dlg.sheet.residual()):
         raise ExportError("请为每一格选择数据和炮索引。")
-    for index, shot in cells:
+    for n, (index, shot) in enumerate(cells):
         if index is None or not 0 <= index < len(host.datasets):
             raise ExportError("请选择有效的剖面数据。")
         vol = host.datasets[index].vol
         if vol.nr < 2 or not 0 <= shot < vol.ns:
             raise ExportError("炮索引超出当前数据范围，或数据仅有单道。")
+        box = dlg.sheet.links.windows[n]
+        if box is not None and not valid_window(box, vol):
+            raise ExportError("显示范围超出数据，请在「联动与范围」中重新设置。")
+    if dlg.sheet.links.ranges and not dlg.sheet.links.aligned():
+        raise ExportError("联动范围与数据网格不符，请重新确认「联动与范围」。")
     if dlg.sheet.residual():
         from .quality import grid_mismatch
         (i, sa), (j, sb) = cells
@@ -155,20 +161,36 @@ def _paint(painter, host, dlg, opt, cells, quick):
     agc = None if residual else settings.agc_window_for("shot")
     limit = min(settings.decimation or 1200, 1200)
 
-    def image(k, shot, sampled):
-        return display_face(host.datasets[k].vol, "shot", shot,
-                            max_side=limit if sampled else None, agc_window=agc)
+    links = dlg.sheet.links
 
-    # The same sample population fixes the amplitude range for proof and print.
-    samples = {cell: image(*cell, True) for cell in dict.fromkeys(cells)}
-    base = shared_clim([samples[cell] for cell in cells],
-                       "p98" if agc is not None else settings.clim_mode, settings.manual_halfwidth)
-    limits = DisplayPipeline.scale_window(base, settings)
-    if dlg.content() == "slice_image":
-        limits = dlg.levels.resolve(limits, lambda: (samples[cell] for cell in cells))
+    def image(n, sampled):
+        k, shot = cells[n]
+        return display_face(host.datasets[k].vol, "shot", shot,
+                            max_side=limit if sampled else None, agc_window=agc,
+                            window=links.windows[n])
+
+    samples = [image(n, True) for n in range(len(cells))]
+
+    def scale(items):
+        base = shared_clim(items, "p98" if agc is not None else settings.clim_mode,
+                           settings.manual_halfwidth)
+        scaled = DisplayPipeline.scale_window(base, settings)
+        if dlg.content() == "slice_image":
+            return dlg.levels.resolve(scaled, lambda: items)
+        return scaled
+
+    independent = links.different_limits()
+    if independent:
+        panel_bounds = [links.limits[n] or scale([item]) for n, item in enumerate(samples)]
+        dlg.levels.result.setText("各图独立")
+        dlg.levels.result.setToolTip("\n".join(f"{chr(65+n)}   {a:.4g} … {b:.4g}"
+                                              for n, (a, b) in enumerate(panel_bounds)))
+    else:
+        limits = scale(samples)
+        panel_bounds = [limits]*len(cells)
     if residual:
         from .quality import subtract
-        delta = subtract(*(samples[c] for c in cells))
+        delta = subtract(*samples)
         diff_limits = residual_limits(delta) if dlg.sheet.enhanced() else limits
     if not opt.transparent:
         painter.fillRect(0, 0, w, h, QtGui.QColor("white"))
@@ -193,7 +215,7 @@ def _paint(painter, host, dlg, opt, cells, quick):
             area = QtCore.QRectF(page.x()+start*page.width()/3, page.bottom(),
                                  span*page.width()/3, 2.65*f)
             _bar(painter, area, bottom, palette, bounds, "")
-    elif opt.colorbar:
+    elif opt.colorbar and not independent:
         bar = QtCore.QRectF(page)
         if opt.colorbar_pos == "bottom":
             page.setBottom(page.bottom()-f*(4.1 if opt.colorbar_label else 2.65))
@@ -210,23 +232,25 @@ def _paint(painter, host, dlg, opt, cells, quick):
     if cw < f*8 or ch < f*7:
         raise ExportError("图幅太小，请增大宽高或减小字号。")
     tile = replace(opt, width_mm=cw*25.4/opt.dpi, height_mm=ch*25.4/opt.dpi,
-                   colorbar=False, title="")
+                   colorbar=independent and opt.colorbar, title="")
     shared = shared_axes(dlg, opt)
     panels = [*cells, cells[0]] if residual else cells
     tick_width = None
     if shared[0]:
-        ranges = {opt.section_axes(host.datasets[k].vol, "shot", shot)[0][2:] for k, shot in cells}
+        ranges = {extent_for(opt, host.datasets[k].vol, shot, links.windows[n])[0][2:]
+                  for n, (k, shot) in enumerate(cells)}
         if len(ranges) > 1:
             tick_width = view2d.common_tick_width(tile, ranges, ch)
     for n, (k, shot) in enumerate(panels):
         ds = host.datasets[k]
-        extent, xlabel, ylabel, _ = opt.section_axes(ds.vol, "shot", shot)
-        if residual and n == 2:
-            data = delta if quick else subtract(*(image(*c, False) for c in cells))
+        diff = residual and n == 2
+        extent, xlabel, ylabel, _ = extent_for(opt, ds.vol, shot, links.windows[0 if diff else n])
+        if diff:
+            data = delta if quick else subtract(image(0, False), image(1, False))
             bounds = diff_limits
         else:
-            data = samples[k, shot] if quick else image(k, shot, False)
-            bounds = limits
+            data = samples[n] if quick else image(n, False)
+            bounds = panel_bounds[n]
         x = xlabel if opt.xlabel_override is None else opt.xlabel_override
         y = ylabel if opt.ylabel_override is None else opt.ylabel_override
         if dlg.content() == "wiggle_image":
@@ -265,21 +289,24 @@ def _paint(painter, host, dlg, opt, cells, quick):
             plot.deleteLater()
 
 
-def annotate(painter, plot, dest, dlg, opt, n, quick):
+def annotate(painter, plot, dest, dlg, opt, n, quick, marks=None):
     canvas = dlg.studio.canvas
     area = plot_area(plot, dest)
     if quick:
         w, h = opt.pixel_size()
         canvas.panels[n] = (Rect(area.x()/w, area.y()/h, area.width()/w, area.height()/h),
                             section_pixels(plot).copy())
-    elif canvas.marks:
+    else:
+        marks = canvas.marks if marks is None else marks
+        if not marks:
+            return
         pixels = section_pixels(plot)
-        for mark in canvas.marks:
+        for mark in marks:
             if mark.panel == n:
                 draw_mark(painter, mark, area, pixels, opt.dpi/72)
 
 
-def annotated_single(plot, dlg, options, path=None):
+def annotated_single(plot, dlg, options, path=None, *, marks=None):
     """Render the plot and marks into one paint device, preserving SVG vectors."""
     def paint(p):
         page = Rect(0, 0, *options.pixel_size())
@@ -287,7 +314,7 @@ def annotated_single(plot, dlg, options, path=None):
             p.fillRect(page, QtGui.QColor("white"))
         plot.scene().render(p, page, plot.getPlotItem().sceneBoundingRect(),
                             QtCore.Qt.AspectRatioMode.IgnoreAspectRatio)
-        annotate(p, plot, page, dlg, options, 0, False)
+        annotate(p, plot, page, dlg, options, 0, False, marks)
     return _page(dlg, options, path, paint)
 
 

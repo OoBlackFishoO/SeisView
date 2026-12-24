@@ -13,6 +13,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -232,19 +233,63 @@ class SessionRoundtripTest(unittest.TestCase):
             win.deleteLater()
             QtWidgets.QApplication.processEvents()
 
-    def test_recent_menu_shows_tooltips(self) -> None:
-        """菜单不开 setToolTipsVisible 的话，setToolTip 设了也白设。"""
+    def test_recent_menu_shows_directory_and_missing_action(self) -> None:
         win = self._window()
         try:
             win._save_recent([session.Entry(path="D:/x.npz", key="seismic")])
             win._fill_recent_menu()
             self.assertTrue(win.recent_menu.toolTipsVisible())
-            act = win.recent_menu.actions()[0]
-            self.assertIn("D:/x.npz", act.toolTip())
+            row = win.recent_menu.rows[0]
+            self.assertIn("seismic", row.title.text())
+            self.assertIn("D:", row.directory.text())
+            self.assertEqual(row.badge.text(), "重新定位")
         finally:
             win.close()
             win.deleteLater()
             QtWidgets.QApplication.processEvents()
+
+    def test_recent_relocate_preserves_other_rows_and_variable(self):
+        win = self._window()
+        self.addCleanup(win.close)
+        old = session.Entry("Z:/missing/source.npz", "seismic")
+        items = [old] + [session.Entry(f"Z:/missing/{i}.npz") for i in range(session.MAX_RECENT-1)]
+        win._save_recent(items)
+        moved = self._make_file("moved.npz")
+        wrong = moved.with_name("wrong.npz")
+        np.savez(wrong, another=np.ones((4, 32)))
+        with patch.object(QtWidgets.QFileDialog, "getOpenFileName",
+                          side_effect=[("", ""), (str(wrong), ""), (str(moved), "")]):
+            win._open_recent(old)
+            self.assertEqual(win._recent_entries(), items)
+            with patch.object(win, "_error") as error:
+                win._open_recent(old)
+                error.assert_called_once()
+            self.assertEqual(win._recent_entries(), items)
+            win._open_recent(old)
+        self.assertEqual(win._recent_entries()[1:], items[1:])
+        self.assertEqual(win._recent_entries()[0].key, "seismic")
+        self.assertEqual(Path(win._recent_entries()[0].path), moved)
+        self.assertIsNone(win._relocating)
+
+    def test_recent_duplicate_middle_folders_and_actions(self):
+        win = self._window()
+        self.addCleanup(win.close)
+        prefix = "D:/" + "shared/" * 20
+        suffix = "folder/" * 14 + "result.npz"
+        entries = [session.Entry(prefix+str(i)+"/"+suffix, "output") for i in range(8)]
+        win._save_recent(entries)
+        menu = win.recent_menu
+        menu.popup(QtCore.QPoint(5, 5))
+        QtWidgets.QApplication.processEvents()
+        self.addCleanup(menu.close)
+        self.assertEqual(len(set(r.directory.text() for r in menu.rows)), 8)
+        self.assertGreater(menu.scroll.verticalScrollBar().maximum(), 0)
+        with patch.object(win, "_open_recent") as select:
+            menu.rows[2].click()
+            select.assert_called_once_with(entries[2])
+        self.assertFalse(menu.isVisible())
+        win._forget_recent(entries[1])
+        self.assertEqual(win._recent_entries(), entries[:1]+entries[2:])
 
     def test_restore_can_be_switched_off(self) -> None:
         path = self._make_file("v2.npz")
