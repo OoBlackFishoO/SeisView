@@ -1,25 +1,29 @@
 """Linked shot indices and full-resolution, inclusive data windows for montage cells."""
 from PySide6 import QtCore, QtWidgets
 
+from .volume import face_shape
 from .widgets import MarkedCheckBox, WheelSafeSpinBox
 
 
-def full(vol):
-    return (0, vol.nr-1, 0, vol.nt-1)
+def full(vol, mode="shot"):
+    rows, cols = face_shape(vol, mode)
+    return (0, cols-1, 0, rows-1)
 
 
-def valid_window(box, vol):
+def valid_window(box, vol, mode="shot"):
+    rows, cols = face_shape(vol, mode)
     return (len(box) == 4 and all(type(i) is int for i in box)
-            and 0 <= box[0] < box[1] < vol.nr and 0 <= box[2] <= box[3] < vol.nt)
+            and 0 <= box[0] < box[1] < cols and 0 <= box[2] <= box[3] < rows)
 
 
-def extent_for(opt, vol, shot, box):
-    extent, x, y, label = opt.section_axes(vol, "shot", shot)
-    if box is None or not valid_window(box, vol):
+def extent_for(opt, vol, shot, box, mode="shot"):
+    rows, cols = face_shape(vol, mode)
+    extent, x, y, label = opt.section_axes(vol, mode, shot)
+    if box is None or not valid_window(box, vol, mode):
         return extent, x, y, label
     a, b, c, d = box
     x0, x1, y0, y1 = extent
-    dx, dy = (x1-x0)/vol.nr, (y1-y0)/vol.nt
+    dx, dy = (x1-x0)/cols, (y1-y0)/rows
     return (x0+a*dx, x0+(b+1)*dx, y0+c*dy, y0+(d+1)*dy), x, y, label
 
 
@@ -44,8 +48,8 @@ class Links:
             if multi and v.meta.get("geometry_known") is False:
                 return False
             shot = cells[0][1] if same_shot else shot
-            limits = opt.section_axes(v, "shot", shot)[0]
-            keys.append((v.nr, v.nt, v.dx, v.dt, limits, self.windows[i] if check_windows else None))
+            limits = opt.section_axes(v, self.sheet.mode, shot)[0]
+            keys.append((face_shape(v, self.sheet.mode), v.dx, v.dt, v.ds, limits, self.windows[i] if check_windows else None))
         return len(set(keys)) == 1
 
     def different_limits(self):
@@ -58,15 +62,15 @@ class Links:
         if self.ranges and self.aligned(check_windows=False, same_shot=self.shots):
             for i in range(1, len(s.cells())):
                 self.windows[i] = self.windows[0]
+        n = min(v.slice_index_range(s.mode) for v in self.volumes())
         if self.shots:
-            n = min(v.ns for v in self.volumes())
             value = min(n-1, s.fields[index][2].value())
             for _, _, spin in s.fields[:len(s.cells())]:
                 with QtCore.QSignalBlocker(spin):
                     spin.setValue(value)
+        s.navigation(n-1, s.fields[0][2].value())
+        s.enhance.setEnabled(not self.different_limits())
         labels = []
-        if self.shots:
-            labels.append("同炮")
         if self.different_limits():
             labels.append("独立色限")
         if self.ranges:
@@ -93,7 +97,7 @@ class RangeDialog(QtWidgets.QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         row = QtWidgets.QHBoxLayout()
         layout.addLayout(row)
-        self.shots = MarkedCheckBox("同步炮号")
+        self.shots = MarkedCheckBox(s.linked.text())
         self.clim = MarkedCheckBox("共用色限")
         self.ranges = MarkedCheckBox("同步显示范围")
         for b, checked in ((self.shots, links.shots), (self.ranges, links.ranges or s.residual()),
@@ -104,14 +108,16 @@ class RangeDialog(QtWidgets.QDialog):
         self.clim.setVisible(s.d.content() == "slice_image")
         self.clim.setEnabled(not s.residual())
         self.ranges.setEnabled(not s.residual())
-        min_shots = min(v.ns for v in links.volumes())
-        hint = QtWidgets.QLabel(f"同步以 A 为准，公共炮索引 0–{min_shots-1}。范围包含首尾采样，从 0 开始。")
+        min_shots = min(v.slice_index_range(s.mode) for v in links.volumes())
+        hint = QtWidgets.QLabel(f"同步以 A 为准，公共 {s.symbol} 索引 0–{min_shots-1}。范围包含首尾采样，从 0 开始。")
         hint.setObjectName("Hint")
         layout.addWidget(hint)
         grid = QtWidgets.QGridLayout()
         layout.addLayout(grid)
         self.optional = []
-        for i, text in enumerate(("子图", "首道", "末道", "首采样点", "末采样点", "色限下界", "色限上界")):
+        x = "炮" if s.mode == "recv" else "道"
+        y = "炮" if s.mode == "time" else "采样点"
+        for i, text in enumerate(("子图", "首"+x, "末"+x, "首"+y, "末"+y, "色限下界", "色限上界")):
             label = QtWidgets.QLabel(text)
             grid.addWidget(label, 0, i)
             if i > 4:
@@ -121,9 +127,10 @@ class RangeDialog(QtWidgets.QDialog):
             letter = "ABCD"[i]
             grid.addWidget(QtWidgets.QLabel(letter), i+1, 0)
             fields = []
-            for j, val in enumerate(links.windows[i] or full(vol)):
+            shape = face_shape(vol, s.mode)
+            for j, val in enumerate(links.windows[i] or full(vol, s.mode)):
                 w = WheelSafeSpinBox()
-                w.setRange(0, (vol.nr if j < 2 else vol.nt)-1)
+                w.setRange(0, (shape[1] if j < 2 else shape[0])-1)
                 w.setValue(val)
                 w.setMinimumWidth(88)
                 grid.addWidget(w, i+1, j+1)
@@ -153,7 +160,7 @@ class RangeDialog(QtWidgets.QDialog):
 
     def reset(self):
         for row, v in zip(self.rows, self.links.volumes()):
-            for w, val in zip(row, full(v)):
+            for w, val in zip(row, full(v, self.links.sheet.mode)):
                 w.setValue(val)
         self.update_rows()
 
@@ -180,10 +187,10 @@ class RangeDialog(QtWidgets.QDialog):
         windows, limits = [None]*4, [None]*4
         for i, (fields, vol) in enumerate(zip(self.rows, state.volumes())):
             box = tuple(w.value() for w in fields[:4])
-            if not valid_window(box, vol):
-                self.error.setText("请检查起止顺序，每幅图至少需要两道。")
+            if not valid_window(box, vol, state.sheet.mode):
+                self.error.setText("请检查起止顺序，每幅图至少需要两列。")
                 return
-            if box != full(vol):
+            if box != full(vol, state.sheet.mode):
                 windows[i] = box
             if not self.clim.isChecked() and any(w.text().strip() for w in fields[4:]):
                 try:

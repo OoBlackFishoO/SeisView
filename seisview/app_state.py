@@ -43,12 +43,10 @@ class WorkspaceState:
     default3_key: str = ""
     default3_order: tuple[str, ...] = ()
     pair_defaults: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    follow_layout: bool = True
+    size_mode: str = "smart"
     user_size: tuple[int, int] | None = None
     window_target: tuple[int, int] | None = None
     region_shown: dict[str, bool] = field(default_factory=lambda: {"left": True})
     three_auto_closed: bool = False
     is_2d: bool = False
     is_1d: bool = False
-    detached: dict = field(default_factory=dict)
-    drag_vis: set[str] = field(default_factory=set)

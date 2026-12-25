@@ -119,7 +119,6 @@ class FigureStudio(QtCore.QObject):
         layout.addLayout(info)
         self.note = QtWidgets.QLabel()
         self.note.setWordWrap(True)
-        self.note.setMinimumHeight(32)
         self.note.setObjectName("Hint")
         layout.addWidget(self.note)
         layout.addWidget(self.canvas.inspector)
@@ -333,12 +332,13 @@ class FigureStudio(QtCore.QObject):
         if d.sheet.active():
             note = self._sheet_note(opt)
         elif d.content() == "slice_image" and d.dataset_scope() == "all":
-            note = "切换预览数据可分别标注。滚轮缩放，拖动画布平移，双击复位。"
+            note = "切换数据可分别标注"
         else:
-            note = "滚轮缩放，拖动画布平移，双击复位。F11 最大化编辑。"
+            note = ""
         if opt.transparent:
             note = "透明区域以白色预览。 " + note
         self.note.setText(note)
+        self.note.setVisible(bool(note))
         # A different sheet needs new slices. Coalesce those changes longer than
         # text, palette or typography edits on an already rendered sheet.
         cells = tuple(d.sheet.cells()) if d.sheet.active() else ()
@@ -362,11 +362,13 @@ class FigureStudio(QtCore.QObject):
         if d.sheet.residual():
             notes.extend(("C = B − A", "原始振幅，AGC 关闭",
                           "C 单独使用对称 P98" if d.sheet.enhanced() else "三幅图共用配色和色限"))
+        if d.sheet.calculated():
+            notes.append("原始振幅相减 · 残差共享 P98" if d.sheet.enhanced() else "原始振幅相减 · AGC 关闭")
         if d.auto_font.isChecked() and opt.font_pt == d.spin_font_pt.minimum():
             notes.append(f"已用最小字号 {opt.font_pt:g} pt，可加宽图幅。")
-        if d.sheet.links.shots:
-            notes.append("已联动炮号，修改任意一格即可同步")
-        return "   ·   ".join(notes) or "S 为炮号，从 0 开始。每格可独立选择。"
+        if not notes:
+            notes.append("拖动交换子图 · 放大后按住 Shift 拖动")
+        return "   ·   ".join(notes)
 
     def refresh(self):
         self.timer.stop()

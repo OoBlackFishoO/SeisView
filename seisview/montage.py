@@ -13,7 +13,7 @@ from .display_pipeline import DisplayPipeline
 from .export import ExportError
 from .figure_options import FIGURE_TEXT, PANEL_GAP_EM, PANEL_LETTER_EM
 from .figure_marks import Rect, draw_mark, plot_area, section_pixels
-from .volume import display_face, shared_clim, residual_limits
+from .volume import face_shape, can_render_face, display_face, shared_clim, residual_limits
 
 LAYOUTS = ((1, 1), (1, 2), (1, 3), (2, 2))
 
@@ -31,11 +31,12 @@ def shared_axes(dlg, opt):
     xs, ys = [], []
     for n, (index, shot) in enumerate(sheet.cells()):
         vol = dlg._entries[index]["vol"]
-        extent, x, y, _ = extent_for(opt, vol, shot, sheet.links.windows[n])
+        extent, x, y, _ = extent_for(opt, vol, shot, sheet.links.windows[n], sheet.mode)
         # Unconfirmed header geometry cannot establish common receiver coordinates.
         source = index if vol.meta.get("geometry_known") is False else None
-        xs.append((x, extent[:2], vol.nr, vol.dx, source))
-        ys.append((y, extent[2:], vol.nt, vol.dt))
+        height, width = face_shape(vol, sheet.mode)
+        xs.append((x, extent[:2], width, vol.ds if sheet.mode == "recv" else vol.dx, source))
+        ys.append((y, extent[2:], height, vol.ds if sheet.mode == "time" else vol.dt))
     # The residual inherits A's grid, subject to the stricter validation below.
     share_x = rows > 1 and xs[:cols] == xs[cols:]
     share_y = all(len(set(ys[i:i+cols])) == 1 for i in range(0, len(ys), cols))
@@ -51,10 +52,21 @@ def validate(host, dlg):
         if index is None or not 0 <= index < len(host.datasets):
             raise ExportError("请选择有效的剖面数据。")
         vol = host.datasets[index].vol
-        if vol.nr < 2 or not 0 <= shot < vol.ns:
-            raise ExportError("炮索引超出当前数据范围，或数据仅有单道。")
+        mode = dlg.sheet.mode
+        if not can_render_face(vol, mode) or not 0 <= shot < vol.slice_index_range(mode):
+            raise ExportError("该方向无法形成剖面，或切片索引超出范围。")
+        _, other = dlg.sheet.operands(n)
+        if other is not None:
+            from .quality import grid_mismatch
+            if dlg.sheet.residual() or dlg.content() != "slice_image":
+                raise ExportError("请切换到剖面图，并取消 C = B − A 后再选择差值。")
+            reason = grid_mismatch(vol, host.datasets[other].vol)
+            if reason:
+                raise ExportError(reason)
+            if np.prod(face_shape(vol, mode)) > 8_000_000:
+                raise ExportError("残差分析每幅最多支持 800 万个采样点。")
         box = dlg.sheet.links.windows[n]
-        if box is not None and not valid_window(box, vol):
+        if box is not None and not valid_window(box, vol, mode):
             raise ExportError("显示范围超出数据，请在「联动与范围」中重新设置。")
     if dlg.sheet.links.ranges and not dlg.sheet.links.aligned():
         raise ExportError("联动范围与数据网格不符，请重新确认「联动与范围」。")
@@ -67,7 +79,7 @@ def validate(host, dlg):
         reason = grid_mismatch(a, b)
         if reason:
             raise ExportError(reason)
-        if a.nr * a.nt > 8_000_000:
+        if np.prod(face_shape(a, mode)) > 8_000_000:
             raise ExportError("残差分析每幅最多支持 800 万个采样点。")
     return cells
 
@@ -158,16 +170,23 @@ def _paint(painter, host, dlg, opt, cells, quick):
     settings = host._display_settings()
     cmap = opt.cmap or settings.cmap
     residual = dlg.sheet.residual()
-    agc = None if residual else settings.agc_window_for("shot")
+    mode = dlg.sheet.mode
+    computed = dlg.sheet.calculated()
+    agc = None if residual or computed else settings.agc_window_for(mode)
     limit = min(settings.decimation or 1200, 1200)
 
     links = dlg.sheet.links
 
     def image(n, sampled):
         k, shot = cells[n]
-        return display_face(host.datasets[k].vol, "shot", shot,
-                            max_side=limit if sampled else None, agc_window=agc,
-                            window=links.windows[n])
+        def face(index):
+            return display_face(host.datasets[index].vol, mode, shot,
+                                max_side=limit if sampled else None, agc_window=agc,
+                                window=links.windows[n])
+        if n in computed:
+            from .quality import subtract
+            return subtract(face(dlg.sheet.operands(n)[1]), face(k))
+        return face(k)
 
     samples = [image(n, True) for n in range(len(cells))]
 
@@ -176,11 +195,17 @@ def _paint(painter, host, dlg, opt, cells, quick):
                            settings.manual_halfwidth)
         scaled = DisplayPipeline.scale_window(base, settings)
         if dlg.content() == "slice_image":
-            return dlg.levels.resolve(scaled, lambda: items)
+            return dlg.levels.resolve(dlg.sheet.screen_limits or scaled, lambda: items)
         return scaled
 
-    independent = links.different_limits()
-    if independent:
+    grouped = computed if dlg.sheet.enhanced() else []
+    independent = links.different_limits() or bool(grouped)
+    if grouped and not links.different_limits():
+        originals = [v for i, v in enumerate(samples) if i not in grouped]
+        limits = scale(originals or samples)
+        enhanced = residual_limits(np.concatenate([samples[i].ravel() for i in grouped]))
+        panel_bounds = [enhanced if i in grouped else limits for i in range(len(samples))]
+    elif independent:
         panel_bounds = [links.limits[n] or scale([item]) for n, item in enumerate(samples)]
         dlg.levels.result.setText("各图独立")
         dlg.levels.result.setToolTip("\n".join(f"{chr(65+n)}   {a:.4g} … {b:.4g}"
@@ -206,8 +231,8 @@ def _paint(painter, host, dlg, opt, cells, quick):
         header = QtCore.QRectF(page.x(), page.y(), page.width(), 1.8*f)
         painter.drawText(header, QtCore.Qt.AlignmentFlag.AlignCenter, opt.title)
         page.setTop(header.bottom())
-    label = FIGURE_TEXT[opt.language]["shot"][2]
-    if dlg.sheet.enhanced() and opt.colorbar:
+    label = FIGURE_TEXT[opt.language][mode][2]
+    if residual and dlg.sheet.enhanced() and opt.colorbar:
         # Two scales under their respective panels. Never use the input scale for C.
         bottom = replace(opt, colorbar_pos="bottom", colorbar_label=False)
         page.setBottom(page.bottom()-2.65*f)
@@ -237,14 +262,14 @@ def _paint(painter, host, dlg, opt, cells, quick):
     panels = [*cells, cells[0]] if residual else cells
     tick_width = None
     if shared[0]:
-        ranges = {extent_for(opt, host.datasets[k].vol, shot, links.windows[n])[0][2:]
+        ranges = {extent_for(opt, host.datasets[k].vol, shot, links.windows[n], mode)[0][2:]
                   for n, (k, shot) in enumerate(cells)}
         if len(ranges) > 1:
             tick_width = view2d.common_tick_width(tile, ranges, ch)
     for n, (k, shot) in enumerate(panels):
         ds = host.datasets[k]
         diff = residual and n == 2
-        extent, xlabel, ylabel, _ = extent_for(opt, ds.vol, shot, links.windows[0 if diff else n])
+        extent, xlabel, ylabel, _ = extent_for(opt, ds.vol, shot, links.windows[0 if diff else n], mode)
         if diff:
             data = delta if quick else subtract(image(0, False), image(1, False))
             bounds = diff_limits

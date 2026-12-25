@@ -84,8 +84,8 @@ class SectionStyles(QtWidgets.QWidget):
             return d.sheet.cells()[:2]
         i = d.sheet.eligible[0]
         j = d.sheet.eligible[1] if len(d.sheet.eligible) > 1 else i
-        shot = d._entries[i]["pos"].get("shot", 0)
-        count = d._entries[j]["vol"].ns
+        shot = d._entries[i]["pos"].get(d._mode, 0)
+        count = d._entries[j]["vol"].slice_index_range(d._mode)
         return [(i, shot), (j, (shot+1) % count if i == j else min(shot, count-1))]
 
     def update_icons(self):
@@ -95,14 +95,15 @@ class SectionStyles(QtWidgets.QWidget):
         cells = self._pair()
         k = self.studio.source_index if d.dataset_scope() == "all" else d._active
         single = cells[0] if d.sheet.active() or k not in d.sheet.eligible else (
-            k, d._entries[k]["pos"].get("shot", 0))
-        signature = tuple(cells), single
+            k, d._entries[k]["pos"].get(d._mode, 0))
+        signature = d._mode, tuple(cells), single
         if self.signature == signature:
             return
 
         def sample(k, shot):
             v = d._entries[k]["vol"]
-            return v.slice_view("shot", shot)[::max(1, v.nt//100), ::max(1, v.nr//180)]
+            face = v.slice_view(d._mode, shot)
+            return face[::max(1, face.shape[0]//100), ::max(1, face.shape[1]//180)]
 
         a, b = (sample(*cell) for cell in cells)
         current = a if single == cells[0] else sample(*single)
@@ -141,6 +142,7 @@ class SectionStyles(QtWidgets.QWidget):
         self.studio.applying = True
         try:
             if residual:
+                sheet.direction.setCurrentIndex(sheet.direction.findData(d._mode))
                 for (_, source, spin), (k, shot) in zip(sheet.fields, self._pair()):
                     source.setCurrentIndex(source.findData(k))
                     spin.setValue(shot)

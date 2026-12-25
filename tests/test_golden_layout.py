@@ -119,21 +119,18 @@ class GoldenLayoutTest(unittest.TestCase):
         win = self.win
         win._apply_layout("B")
         QtTest.QTest.qWait(420)
-        win._zone_frozen = None
-        self.assertFalse(win._layout_anim_running())
-
-        wrap = win.workspace
-        self.assertGreater(wrap.width(), 10)
-        self.assertGreater(wrap.height(), 10)
-
-        def side_at(fx: float, fy: float) -> str | None:
-            pos = wrap.mapToGlobal(
-                QtCore.QPoint(int(wrap.width() * fx), int(wrap.height() * fy)))
-            return win._zone_side_at(pos, "trace")
-
-        self.assertEqual(side_at(0.5, 0.10), "first")
-        self.assertIsNone(side_at(0.5, 0.50))
-        self.assertEqual(side_at(0.5, 0.90), "second")
+        from seisview.drop_plan import DropTargets
+        targets = DropTargets(win, "trace", win.docking._rects(False))
+        def at(fraction):
+            rect = win.work_host.rect()
+            return targets.at(QtCore.QPoint(rect.width()//2, round(rect.height()*fraction)))
+        self.assertEqual(at(.10).preset, "BT")
+        self.assertIsNone(at(.50))
+        self.assertIsNone(at(.90))  # Already in the bottom row.
+        win._apply_layout("BT")
+        QtTest.QTest.qWait(320)
+        targets = DropTargets(win, "trace", win.docking._rects(False))
+        self.assertEqual(at(.90).preset, "B")
 
 
 if __name__ == "__main__":                       # pragma: no cover

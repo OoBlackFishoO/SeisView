@@ -42,7 +42,7 @@ class ExportService:
         self.host = host
 
     # ------------------------------------------------------------ 入口
-    def open_dialog(self, *, project=None) -> None:
+    def open_dialog(self, *, project=None, analysis=None) -> None:
         """打开「导出 / 转换」对话框并按选择执行。"""
         host = self.host
         if not host.datasets:
@@ -71,6 +71,8 @@ class ExportService:
         dlg.content_ctl.set_value("slice_image" if host.active in host.render_slots() else "wave_image")
         dlg._on_content()
         try:
+            if analysis is not None:
+                dlg.sheet.inherit(**analysis)
             if project is not None:
                 from .figure_project import apply
                 apply(dlg, *project)
@@ -201,6 +203,9 @@ class ExportService:
             raise exporter.ExportError("当前没有可导出的二维剖面。")
         if dlg.dataset_scope() == "all":
             return slots
+        single = getattr(getattr(dlg, "sheet", None), "single", None)
+        if single and dlg.content() == "slice_image":
+            return (single[0],)
         if self.host.active not in slots:
             raise exporter.ExportError("当前数据没有二维剖面，请先选中要导出的面板。")
         return (self.host.active,)
@@ -303,11 +308,21 @@ class ExportService:
         ds = host.datasets[k]
         settings = host._display_settings()
         options = self._render_options(dlg, quick)
-        img, clim = host._panel_image(k, full=not quick)
+        single = getattr(getattr(dlg, "sheet", None), "single", None)
+        if single and single[0] == k and dlg.dataset_scope() == "active":
+            from .panel_links import extent_for
+            from .volume import display_face
+            _, mode, index, window = single
+            img = display_face(ds.vol, mode, index, max_side=1200 if quick else None,
+                               agc_window=settings.agc_window_for(mode), window=window)
+            clim = dlg.sheet.screen_limits or host._panel_image(k)[1]
+            extent, xlabel, ylabel, cbar = extent_for(options, ds.vol, index, window, mode)
+        else:
+            img, clim = host._panel_image(k, full=not quick)
+            extent, xlabel, ylabel, cbar = options.section_axes(ds.vol, ds.mode, ds.pos["shot"])
         if hasattr(dlg, "levels"):
             clim = dlg.levels.resolve(clim, lambda: (
                 host._panel_image(i, full=False)[0] for i in self._slice_slots(dlg)))
-        extent, xlabel, ylabel, cbar = options.section_axes(ds.vol, ds.mode, ds.pos["shot"])
         if options.xlabel_override is not None:
             xlabel = options.xlabel_override
         if options.ylabel_override is not None:

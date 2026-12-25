@@ -46,7 +46,7 @@ class RecentRow(QtWidgets.QPushButton):
         self.setFixedHeight(max(48, self.fontMetrics().height()*2+12))
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         grid = QtWidgets.QGridLayout(self)
-        grid.setContentsMargins(12, 4, 8, 4)
+        grid.setContentsMargins(12, 4, 8 if menu else 12, 4)
         grid.setSpacing(1)
         grid.setColumnStretch(0, 1)
         self.title, self.directory = QtWidgets.QLabel(), QtWidgets.QLabel()
@@ -54,6 +54,8 @@ class RecentRow(QtWidgets.QPushButton):
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
             label.setTextFormat(Qt.PlainText)
             label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+            if not menu:
+                label.setAlignment(Qt.AlignCenter)
             grid.addWidget(label, n, 0)
         self.clicked.connect(self.open_entry)
         if menu:
@@ -106,7 +108,12 @@ class RecentRow(QtWidgets.QPushButton):
             width -= self.badge.sizeHint().width()+36
         width = max(90, width)
         fm = self.title.fontMetrics()
-        title = self.number + self.host._recent_text(self.entry, "", fm, width - fm.horizontalAdvance(self.number))
+        path = Path(self.entry.path)
+        if (not self.menu and path.suffix.lower() == ".npy" and self.entry.key == path.stem
+                and not self.entry.alias):
+            title = fm.elidedText(path.name, Qt.ElideMiddle, width)
+        else:
+            title = self.number + self.host._recent_text(self.entry, "", fm, width - fm.horizontalAdvance(self.number))
         directory = directory_text(self.entry, self.entries, self.directory.fontMetrics(), width)
         self.title.setText(title)
         self.directory.setText(directory)

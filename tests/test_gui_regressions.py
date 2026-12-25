@@ -144,6 +144,8 @@ class GuiRegressionTest(unittest.TestCase):
 
     # ---------------------------------------------------------------- A1
     def test_group_toggle_keeps_scroll_position(self):
+        # Ensure there is still scrollable content after collapsing the group.
+        self.win.resize(self.win.width(), 540)
         self.win._set_all_groups(True, animate=False)
         QtTest.QTest.qWait(40)
         bar = self.win.left_body.verticalScrollBar()
@@ -252,6 +254,12 @@ class GuiRegressionTest(unittest.TestCase):
         area = panel.view.image_rect()
         geo = panel.hover.geometry()
         self.assertTrue(area.contains(geo), f"HUD {geo} 越出图像区 {area}")
+        panel.view._pointer = QtCore.QPointF(geo.center())
+        panel.set_hover("R 332  4150.0 m\nT 945  0.945 s\n原值  -1.17770e-03")
+        self.assertLess(panel.hover.geometry().left(), geo.left())
+        self.assertFalse(panel.hover.geometry().contains(geo.center()))
+        self.assertTrue(panel.hover.text().endswith("-1.17770e-03"))
+        panel.view._pointer = None
         # 读数变长也不会改变面板宽度（它不参与布局）
         panel.set_hover("R 99999  999999.9 m\nT 99999  99.999 s")
         QtTest.QTest.qWait(30)
@@ -646,25 +654,20 @@ class GuiRegressionTest(unittest.TestCase):
         self.assertLessEqual(abs(self.win.width() - w), 6, (self.win.width(), w))
         self.assertLessEqual(abs(self.win.height() - h), 6, (self.win.height(), h))
 
-    def test_reorder_pickup_hides_panel_but_keeps_slot(self):
-        """拿起一幅剖面时原位置必须消失，但槽位宽度不能被邻居吃掉。"""
-        self.win._solo("slice")
+    def test_reorder_keeps_panel_and_slot_during_pickup(self):
+        w = self.win
+        w._solo("slice")
         QtTest.QTest.qWait(300)
-        panel = self.win.panels[0]
-        holder = self.win.panel_holders[0]
-        width = holder.width()
-        sizes = list(self.win.slice_split.sizes())
-        self.win._begin_drag(panel.header, panel, QtCore.QPoint(10, 10))
-        d = self.win._drag
-        self.win._open_drag_layer(d)
-        self.assertFalse(panel.isVisible())
-        self.assertEqual(holder.width(), width)
-        self.assertEqual(self.win.slice_split.sizes(), sizes)
-        self.assertIs(d.get("pinned_holder"), holder)
-        self.win._discard_drag_layer(d, restore=True)
-        self.win._drag = None
-        self.assertTrue(panel.isVisible())
-        self.assertEqual(holder.width(), width)
+        src, dst = w.panels[:2]
+        sizes = list(w.slice_split.sizes())
+        w._begin_drag(src.header, src, src.header.mapToGlobal(src.header.rect().center()))
+        w._move_drag(dst.mapToGlobal(dst.rect().center()))
+        self.assertTrue(src.isVisible())
+        self.assertTrue(w.docking.overlay.isVisible())
+        self.assertEqual(w.slice_split.sizes(), sizes)
+        w.docking.cancel()
+        self.assertTrue(src.isVisible())
+        self.assertEqual(w.slice_split.sizes(), sizes)
 
     def test_log_contrast_range_and_mapping(self):
         row = self.win.contrast

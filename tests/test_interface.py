@@ -125,6 +125,11 @@ class InterfaceTest(unittest.TestCase):
         self.assertTrue(w.slice_empty.isVisible() and w.welcome_settings.isVisible())
         self.assertFalse(w.body_split.isVisible() or w.btn_open.isVisible())
         self.assertTrue(w.btn_recent.isVisible())
+        w.recent_shortcuts.refresh([Entry("D:/data/mme_output.npy", "mme_output")])
+        row = w.recent_shortcuts.buttons[0]
+        self.assertEqual(row.title.text(), "mme_output.npy")
+        for label in (row.title, row.directory):
+            self.assertTrue(label.alignment() & QtCore.Qt.AlignHCenter)
         entries = [Entry(f"D:/data/file&{n}.mat", f"shot_{n}") for n in range(5)]
         w._save_recent(entries)
         self.assertTrue(w.recent_shortcuts.isVisible())
@@ -187,6 +192,29 @@ class InterfaceTest(unittest.TestCase):
             QtTest.QTest.mouseClick(button.more, QtCore.Qt.LeftButton)
             self.assertEqual(menu.call_args.args[:2], (other, button))
         self.assertEqual(w.active, active)
+
+    def test_axis_order_in_source_menu_preserves_variable_picker(self):
+        w = self.w
+        path = self.folder / "example.npz"
+        data = np.zeros((4, 16, 80), dtype="f4")
+        np.savez(path, example=data)
+        spec = dict(key="example", shape=list(data.shape), roles=["shot", "recv", "time"],
+                    scales=[.002, 10., 15.], remember=False)
+        w.clear_data()
+        w.open_selections([str(path)], [spec])
+        self.assertTrue(w.btn_load.isHidden())
+        class Menu(QtWidgets.QMenu):
+            def exec(self, *_):
+                return next(a for a in self.actions() if a.text().startswith("重新确认") and a.isVisible())
+
+        with patch.object(QtWidgets, "QMenu", Menu), patch.object(w, "load_variable") as load:
+            w.tools.source_menu(0, w.file_label, QtCore.QPoint())
+            load.assert_called_once_with("example")
+        items = [loaders.VariableInfo(k, data.shape, "float32", data.nbytes) for k in ("example", "other")]
+        w.table.fill(items)
+        w.tools.source_visibility()
+        self.assertFalse(w.btn_load.isHidden())
+        self.assertEqual(w.btn_load.text(), "载入所选变量")
 
     def test_source_hover_only_identifies_file_and_container_variable(self):
         from seisview.models import Dataset
@@ -333,13 +361,16 @@ class InterfaceTest(unittest.TestCase):
         from unittest.mock import PropertyMock
         w = self.w
         w.tools.setFixedWidth(1010)
-        for limits, label in [((-.913, .913), "±0.913"), ((-2, 7), "-2 … 7")]:
+        widths = []
+        for limits, label in [((-1234, 4500), "-1.23e+03 … 4.5e+03"), ((-.913, .913), "±0.913"), ((-2, 7), "-2 … 7")]:
             with patch.object(type(w), "_clim", new_callable=PropertyMock, return_value=limits):
                 w.tools.sync()
                 self.app.processEvents()
                 self.assertEqual(w.tools.scale.text(), label)
                 self.assertTrue(w.tools.scale.isVisible())
                 self.assertGreaterEqual(w.tools.scale.width(), w.tools.scale.sizeHint().width())
+                widths.append(w.tools.scale.minimumWidth())
+        self.assertLess(widths[1], widths[0])
 
     def test_raw_values_in_both_directions(self):
         d = ArrayViewDialog("wave", np.arange(120, dtype=float), self.w)

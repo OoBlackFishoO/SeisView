@@ -6,7 +6,6 @@ from unittest.mock import patch
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
 from golden_utils import ensure_app, make_window
-from seisview import __version__
 from seisview.about import AboutDialog, HOME, LATEST, ROOT, history, stable_tag, version_number
 from seisview.preferences import PreferencesDialog
 
@@ -47,17 +46,21 @@ class AboutTests(unittest.TestCase):
     def test_local_history(self):
         d = self.dialog
         self.assertIsNone(d.manager)
-        self.assertEqual(list(history())[:3], ["v"+__version__, "v0.6.10", "v0.5.0"])
-        self.assertEqual(len(history()), 8)
+        self.assertEqual(list(history())[:4], ["v0.8.1", "v0.7.8", "v0.6.10", "v0.5.0"])
+        self.assertEqual(len(history()), 9)
+        self.assertIn("v0.7.8", d.previous.text())
+        self.assertIn("四图对比", d.details.toPlainText())
+        d.versions.setCurrentIndex(1)
         self.assertIn("v0.6.10", d.previous.text())
         self.assertIn("f-k", d.details.toPlainText())
-        d.versions.setCurrentIndex(1)
+        d.versions.setCurrentIndex(2)
         self.assertIn("v0.5.0", d.previous.text())
         self.assertIn("Ctrl+N", d.details.toPlainText())
         self.assertIsNone(d.manager)
         self.assertIn("MIT License", (ROOT / "LICENSE").read_text(encoding="utf8"))
 
     def test_stable_only(self):
+        self.assertGreater(version_number("v0.8.0"), version_number("0.8.0.dev1"))
         self.assertGreater(version_number("v0.7.10"), version_number("v0.7.8"))
         for tag, draft, pre in [("v0.8.0rc1", False, False), ("v1.0.0", True, False),
                                 ("v0.8.0", False, True), ("bad", False, False)]:
@@ -68,7 +71,7 @@ class AboutTests(unittest.TestCase):
         d = self.dialog
         for tag, code, text in [("v1.0.0", 429, "限制"), ("v2.0.0", 503, "网络"),
                                 ("invalid", 200, "无法识别"), ("v0.5.0", 200, "高于"),
-                                ("v"+__version__, 200, "最新"), ("v99.0.0", 200, "发现")]:
+                                ("v0.7.8", 200, "最新"), ("v99.0.0", 200, "发现")]:
             reply = Reply(tag, code)
             with patch.object(QtNetwork.QNetworkAccessManager, "get", return_value=reply) as get:
                 d.check.click()
@@ -76,7 +79,8 @@ class AboutTests(unittest.TestCase):
                 get.assert_called_once()
                 self.assertEqual(get.call_args.args[0].url().toString(), LATEST)
                 self.assertFalse(d.check.isEnabled())
-                reply.finished.emit()
+                with patch("seisview.about.__version__", "0.7.8"):
+                    reply.finished.emit()
                 self.assertIn(text, d.status.text())
                 self.assertFalse(d.timeout.isActive())
         self.assertFalse(d.download.isHidden())

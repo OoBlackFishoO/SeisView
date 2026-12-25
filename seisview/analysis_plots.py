@@ -53,6 +53,7 @@ class Section(Plot):
     picked = QtCore.Signal(tuple)
     selected = QtCore.Signal(tuple)
     adjusted = QtCore.Signal(tuple)
+    dragFinished = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
@@ -78,6 +79,11 @@ class Section(Plot):
         self.vb.setMouseEnabled(x=not locked, y=not locked)
 
     def load(self, face, labels):
+        # Keep zoom, selection handles and image items across matching slices.
+        if (face.shape[1] > 1 and getattr(self, "_section_grid", None) == (face.shape, labels)):
+            self.face = face
+            return
+        self._section_grid = (face.shape, labels)
         self.clear()
         self.rows, self.cols = face.shape
         self.wave = self.cols == 1
@@ -108,8 +114,10 @@ class Section(Plot):
                                symbolBrush="#fff1cc", symbolPen="#87520b")
         self.face = face
 
-    def color_section(self, image, cmap, levels):
-        self.backdrop.setImage(render.to_rgba(image, cmap, levels), autoLevels=False)
+    def color_section(self, image, cmap, levels, rgba=None):
+        if rgba is None:
+            rgba = render.to_rgba(image, cmap, levels)
+        self.backdrop.setImage(rgba, autoLevels=False)
         self.backdrop.setRect(QtCore.QRectF(-.5, -.5, self.cols, self.rows))
 
     def mark(self, bounds, trace, points):
@@ -249,6 +257,7 @@ class Section(Plot):
             else:
                 self.update_drag(pos, True)
             self.drag = self.press = None
+            self.dragFinished.emit()
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
@@ -281,38 +290,55 @@ class SpectrumPlot(Plot):
             line.setAcceptedMouseButtons(Qt.NoButton)
             line.hide()
             self.cursors.append(line)
-        self._grid = None
+        self._grid = self._curve_style = None
+        self._curves = []
 
     def curves(self, lines, unit, names, active):
         self._hide_cursor()
-        self.clear()
-        self.samples = []
-        self.image.clear()
-        self.bar.hide()
-        self.legend.show()
-        self.setTitle(None)
-        self.showGrid(x=True, y=True, alpha=.16)
         self.sample_data = (lines, unit)
-        self.axes(f"频率 ({unit})", "振幅")
-        self.addItem(self.cursors[0], ignoreBounds=True)
-        pens = view2d.screen_line_styles(3)
-        high = 0
-        for i, freq, amp in lines:
-            width = (2.5 if i == active else 1.4) if len(lines) > 1 else 1.8
-            curve = self.plot(freq, amp, pen=view2d.line_pen(pens[i], width),
-                              name=escape(names[i]), autoDownsample=True)
-            curve.setZValue(int(i == active))
-            high = max(high, float(amp.max()))
+        pens = view2d.screen_line_styles(len(names))
+        style_key = unit, active, tuple((i, names[i], pens[i]) for i, _, _ in lines)
+        if self._curve_style == style_key:
+            # Scrubbing changes the samples, not the axes, pens or legend.
+            for curve, (_, freq, amp) in zip(self._curves, lines):
+                curve.setData(freq, amp)
+        else:
+            self.clear()
+            self.samples = []
+            self.image.clear()
+            self.bar.hide()
+            self.legend.show()
+            self.setTitle(None)
+            self.showGrid(x=True, y=True, alpha=.16)
+            self.axes(f"频率 ({unit})", "振幅")
+            self.addItem(self.cursors[0], ignoreBounds=True)
+            self._curves = []
+            for i, freq, amp in lines:
+                width = (2.5 if i == active else 1.4) if len(lines) > 1 else 1.8
+                curve = self.plot(freq, amp, pen=view2d.line_pen(pens[i], width),
+                                  name=escape(names[i]), autoDownsample=True)
+                curve.setZValue(int(i == active))
+                self._curves.append(curve)
+            self._curve_style = style_key
+        high = max(float(amp.max()) for _, _, amp in lines)
         grid = (0., float(lines[0][1][-1]), 0., high*1.1 or 1., unit)
         if grid != self._grid:
+            # A new peak changes the fit target, not an explicitly zoomed band.
+            same_band = self._grid and self._grid[:2] == grid[:2] and self._grid[-1] == unit
             self._grid = grid
-            self.vb.setLimits(xMin=None, xMax=None, yMin=None, yMax=None,
-                              minXRange=None, minYRange=None)
-            self.fit(*grid[:4])
+            if same_band and not self.fit_button.isHidden():
+                self.full = grid[:2], grid[2:4]
+                self.fit_button.set_home(self.full)
+            else:
+                self.vb.setLimits(xMin=None, xMax=None, yMin=None, yMax=None,
+                                  minXRange=None, minYRange=None)
+                self.fit(*grid[:4])
 
     def heat(self, samples, names, current, axis, unit, depth):
         self._hide_cursor()
         if not self.samples:
+            self._curve_style = None
+            self._curves.clear()
             self.clear()
             self.legend.hide()
             self.showGrid(x=False, y=False)
@@ -385,20 +411,5 @@ class SpectrumPlot(Plot):
 
     def save_png(self, path, caption):
         self._hide_cursor()
-        size = self.size()*2
-        target = QtGui.QImage(size.width(), size.height()+72, QtGui.QImage.Format_RGB32)
-        target.fill(QtGui.QColor(style.GL_BG))
-        painter = QtGui.QPainter(target)
-        try:
-            painter.setPen(QtGui.QColor(style.TEXT))
-            font = self.font()
-            font.setPixelSize(24)
-            painter.setFont(font)
-            painter.drawText(QtCore.QRect(25, 0, size.width()-50, 72), Qt.AlignCenter,
-                             painter.fontMetrics().elidedText(caption, Qt.ElideMiddle, size.width()-50))
-            self.render(painter, QtCore.QRectF(0, 72, size.width(), size.height()))
-        finally:
-            painter.end()
-        out = QtCore.QSaveFile(str(path))
-        if not out.open(QtCore.QIODevice.WriteOnly) or not target.save(out, "PNG") or not out.commit():
-            raise OSError(out.errorString())
+        from .analysis_export import plot_file
+        plot_file(path, [self], [caption])

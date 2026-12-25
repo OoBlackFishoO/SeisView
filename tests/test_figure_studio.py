@@ -363,13 +363,14 @@ class StudioTests(unittest.TestCase):
     def test_drag_hints_and_render_settings_do_not_rebuild_ui(self):
         w = self.win
         tree = w.work_tree
-        w._zone_frozen = ("x", (0., 0., 1., 1.))
-        for side in ["first", "second", "first"]:
-            w._apply_drag_preview("slice", {"target": ("ST", "slice"), "side": side})
-            self.assertIsNotNone(w.workspace._preview)
+        src, dst = w.panels
+        w._begin_drag(src.header, src, src.header.mapToGlobal(src.header.rect().center()))
+        for panel in (dst, src, dst):
+            w._move_drag(panel.mapToGlobal(panel.rect().center()))
+            self.assertEqual(w._drag["intent"] is not None, panel is dst)
             self.assertIs(w.work_tree, tree)
-        w._clear_drag_layout()
-        self.assertIsNone(w.workspace._preview)
+        w.docking.cancel(immediate=True)
+        self.assertIsNone(w.docking.overlay)
         with patch.object(w, "_sync_controls") as sync:
             w.chk_agc.click()
             w.chk_agc.click()

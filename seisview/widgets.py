@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from itertools import islice
 import math
 import os
@@ -428,6 +427,7 @@ class PlayheadTrack(QtWidgets.QWidget):
     """细轨道 + 刻度 + 游标，支持点击与拖动定位。"""
 
     seek = QtCore.Signal(int)
+    seekFinished = QtCore.Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -436,6 +436,7 @@ class PlayheadTrack(QtWidgets.QWidget):
         self.setMouseTracking(True)
         self._count = 0
         self._pos = 0
+        self._reference = None
         self._hover = -1
         self._dragging = False
 
@@ -476,6 +477,11 @@ class PlayheadTrack(QtWidgets.QWidget):
                 x = self._x_of(i, w)
                 p.drawLine(int(x), int(mid - 3), int(x), int(mid + 3))
 
+            if self._reference is not None and self._reference != self._pos:
+                mark = round(self._x_of(self._reference, w))
+                p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 2))
+                p.drawLine(mark, int(mid - 6), mark, int(mid + 6))
+
             if 0 <= self._hover < self._count:
                 xh = self._x_of(self._hover, w)
                 p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_MUTE), 1))
@@ -487,6 +493,11 @@ class PlayheadTrack(QtWidgets.QWidget):
             p.setBrush(QtGui.QColor(style.ACCENT))
             p.setPen(QtCore.Qt.PenStyle.NoPen)
             p.drawEllipse(QtCore.QPointF(x, mid), 3.5, 3.5)
+
+    def set_reference(self, index: int | None) -> None:
+        if self._reference != index:
+            self._reference = index
+            self.update()
 
     def _x_of(self, index: int, w: int) -> float:
         if self._count <= 1:
@@ -515,7 +526,9 @@ class PlayheadTrack(QtWidgets.QWidget):
             self.seek.emit(idx)
 
     def mouseReleaseEvent(self, ev) -> None:
-        self._dragging = False
+        if self._dragging and ev.button() == QtCore.Qt.LeftButton:
+            self._dragging = False
+            self.seekFinished.emit(self._index_of(ev.position().x()))
         self.update()
 
     def leaveEvent(self, ev) -> None:
@@ -1028,7 +1041,7 @@ class LineStyleEditor(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(5)
-        for i in range(3):
+        for i in range(len(DEFAULT_LINE_STYLES)):
             holder = QtWidgets.QWidget()
             row = QtWidgets.QHBoxLayout(holder)
             row.setContentsMargins(0, 0, 0, 0)
@@ -1435,7 +1448,7 @@ class ExportDialog(QtWidgets.QDialog):
         self.chk_cbar_label.setVisible(visible)
 
     def _on_layout(self):
-        self._mode = "shot" if self.sheet.active() else self._workspace_mode
+        self._mode = self.sheet.display_mode()
         self.studio.fit_sheet()
         self._on_format()
 
@@ -1788,7 +1801,7 @@ class ExportDialog(QtWidgets.QDialog):
     def _on_content(self, _key: str = "") -> None:
         """切换导出内容：重建格式清单、显隐对应设置块。"""
         content = self.content()
-        self._mode = "shot" if self.sheet.active() else self._workspace_mode
+        self._mode = self.sheet.display_mode()
         self.studio.fit_sheet()
         if self._last_task:
             self._formats_by_task[self._last_task] = self.fmt()
@@ -1827,6 +1840,9 @@ class ExportDialog(QtWidgets.QDialog):
         self.slices_body.setVisible(content == "slices")
         self.figure_body.setVisible(self.is_image())
         lines = content in ("wiggle_image", "wave_image")
+        if not lines:
+            self.legend_row.hide()
+            self.legend_custom.hide()
         self.btn_lines.setVisible(lines)
         self.line_style_box.setVisible(lines and self.btn_lines.isChecked())
         self.colorbar_box.setVisible(content == "slice_image")
@@ -1919,7 +1935,7 @@ class ExportDialog(QtWidgets.QDialog):
             count = len(slots) if self._scope_all() else 1
             if self.sheet.active():
                 rows, cols = self.sheet.shape()
-                detail = f"{rows} × {cols}  共炮点拼图"
+                detail = f"{rows} × {cols}  {self.sheet.direction.currentText()}拼图"
             elif content == "wave_image":
                 span = self.time_range() or (0, self._time_max())
                 detail = f"{self.entry_count() if self.overlay_enabled() else 1} 条波形    ·    {span[0]:g} – {span[1]:g} s"
@@ -1927,6 +1943,9 @@ class ExportDialog(QtWidgets.QDialog):
                 detail = f"{len(slots)} 幅剖面叠加" if self.overlay_enabled() and len(slots) > 1 else "单幅波形剖面"
             elif self._scope_all():
                 detail = f"{count} 幅剖面分别导出"
+            elif self.sheet.single:
+                k, mode, index, _ = self.sheet.single
+                detail = f"数据 {k+1} · {SLICE_LABELS[mode]} {index}"
             else:
                 detail = f"{SLICE_LABELS[self._mode]} {self._current_index(self._mode)}"
             output = f"{count} 个 {self.fmt().upper()} 文件"
@@ -2036,7 +2055,7 @@ class ExportDialog(QtWidgets.QDialog):
             lines.append(self.scale_label.text())
             if self.sheet.active():
                 for n, (k, s) in enumerate(self.sheet.cells()):
-                    lines.append(f"{chr(65+n)}    数据 {k+1}    S = {s}    {self._entries[k]['display_name']}")
+                    lines.append(f"{chr(65+n)}    {self.sheet.fields[n][1].currentText()}    {self.sheet.symbol} = {s}")
                 if self.sheet.residual():
                     lines.append("C    B − A（原始振幅）" + ("   独立 P98" if self.sheet.enhanced() else "   共用色限"))
             lines.append(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
@@ -2189,7 +2208,7 @@ class PanelCapsule(QtWidgets.QFrame):
       "只看这一块"由快捷键 1/2/3、Tab 承担；
     * 「⇄」交换可换序的两块；刷新键 = 复位布局／找回所有面板；
     * 摆法默认值在「窗口设置 → 默认布局」里配，不再占用胶囊；
-    * 「剖面」图标下方用 1–3 个圆点表示"现在有几块、哪几块被拉出成了独立窗口"。
+    * 「剖面」图标下方用 1–4 个圆点表示"当前可见剖面数量"。
       不写数字——数字会被读成"这块属于数据 2"，而它其实要表达"有 2 块"。
     """
 
@@ -2235,7 +2254,7 @@ class PanelCapsule(QtWidgets.QFrame):
         lay.addWidget(self.reset_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
         self.setFixedHeight(32 + self.DOT_ON + 3)
-        self._dots: list[bool] = []
+        self._dots = 0
         self._effect = QtWidgets.QGraphicsOpacityEffect(self)
         self._effect.setOpacity(self.IDLE_OPACITY)
         self.setGraphicsEffect(self._effect)
@@ -2243,13 +2262,8 @@ class PanelCapsule(QtWidgets.QFrame):
         self._fade.setDuration(style.MOTION["fast"])
         self._fade.setEasingCurve(style.ease_out())
 
-    def set_slice_dots(self, count: int, detached: list[bool] | None = None) -> None:
-        """剖面有几块、哪几块被拉出为独立窗口。只有 ≥ 2 块时才画点。"""
-        if count < 2:
-            self._dots = []
-        else:
-            self._dots = [bool(detached[i]) if detached and i < len(detached) else False
-                          for i in range(count)]
+    def set_slice_dots(self, count: int) -> None:
+        self._dots = count if count >= 2 else 0
         self.update()
 
     def enterEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
@@ -2274,19 +2288,15 @@ class PanelCapsule(QtWidgets.QFrame):
         if not self._dots:
             return
         btn = self.buttons["slice"]
-        total = len(self._dots) * self.DOT_ON + (len(self._dots) - 1) * self.DOT_GAP
+        total = self._dots * self.DOT_ON + (self._dots - 1) * self.DOT_GAP
         x = btn.geometry().center().x() - total / 2.0 + self.DOT_ON / 2.0
         y = btn.geometry().bottom() + 3 + self.DOT_ON / 2.0
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         color = QtGui.QColor(style.ACCENT)
-        for detached in self._dots:
-            if detached:                # 空心 = 这一块已经被拉出成独立窗口
-                p.setPen(QtGui.QPen(color, 1.2))
-                p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-            else:                       # 实心 = 这一块还在主窗口里
-                p.setPen(QtCore.Qt.PenStyle.NoPen)
-                p.setBrush(color)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(color)
+        for _ in range(self._dots):
             p.drawEllipse(QtCore.QPointF(x, y), self.DOT_ON / 2.0, self.DOT_ON / 2.0)
             x += self.DOT_ON + self.DOT_GAP
         p.end()
@@ -2653,429 +2663,6 @@ class FoldCard(QtWidgets.QFrame):
 
 
 # ==================================================================== 拖动辅助
-class DragLayer(QtWidgets.QWidget):
-    """拖动面板时跟着鼠标的半透明快照窗口（"手上拿着这块面板"的视觉）。
-
-    它**不接收鼠标事件**：拖动是靠原控件按下时的隐式鼠标抓取来跟踪的，
-    这一层只要一抢事件，拖动就会断在半路。
-    """
-
-    def __init__(self, pixmap: QtGui.QPixmap):
-        super().__init__(None, QtCore.Qt.WindowType.Tool
-                         | QtCore.Qt.WindowType.FramelessWindowHint
-                         | QtCore.Qt.WindowType.WindowStaysOnTopHint)
-        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.label = QtWidgets.QLabel()
-        self.label.setPixmap(pixmap)
-        lay.addWidget(self.label)
-        dpr = float(pixmap.devicePixelRatio() or 1.0)
-        self.resize(max(1, int(pixmap.width() / dpr)),
-                    max(1, int(pixmap.height() / dpr)))
-
-
-class _NCCALCSIZE_PARAMS(ctypes.Structure):
-    """WM_NCCALCSIZE 的 lParam 结构（只需要 rgrc 那一项）。"""
-    _fields_ = [("rgrc", ctypes.c_int * 4 * 3),
-                ("lppos", ctypes.c_void_p)]
-
-
-# WM_NCCALCSIZE：系统在算"客户区留多大"，我们在这里把边框吃掉（见 FloatingPanel.nativeEvent）
-WM_NCCALCSIZE = 0x0083
-
-
-class FloatingPanel(QtWidgets.QWidget):
-    """面板被拉出后所在的极简窗口：**无系统边框、无系统标题栏**，只自绘 1px 描边。
-
-    * 拖动 = 拖面板自己的标题栏（与在主窗口里是同一个手势）；
-    * 收回 = 把窗口拖回主窗口工作区松手（与拖出完全对称），或点右上角悬停才出现的小箭头；
-    * 缩放 = 右下角一块隐形抓角 —— 无边框窗口没地方放系统缩放手柄，只能自己留热区。
-
-    为什么不用系统边框：Windows 的非客户区是 DWM 画的，Win11 才能改颜色、Win10 不能
-    （只有"深色/浅色"两档）。要**任意配色**就只能自绘。所以这里走"无边框 + 自绘描边"，
-    再向 DWM 讨一点系统质感（柔和阴影 + Win11 圆角），见 :meth:`_apply_dwm`。
-    """
-
-    returned = QtCore.Signal(object)          # 参数：面板控件本身
-    GRIP = 10                                 # 右下角抓角边长
-    MIN_SIZE = (160, 120)
-    # 描边两态：聚焦时几乎与背景同色（等于没有边框，保持极简），
-    # 失焦时提亮一档 —— 切到别的窗口再回来时才找得到这块面板在哪。
-    # 两只颜色**现取**主题（类属性会把导入那一刻的颜色固化住）。
-    @staticmethod
-    def _border_on() -> str:
-        return style.PANEL
-
-    @staticmethod
-    def _border_off() -> str:
-        return style.LINE_HI
-
-    def __init__(self, panel: QtWidgets.QWidget, size=(980, 760), parent=None):
-        super().__init__(parent, QtCore.Qt.WindowType.Window
-                         | QtCore.Qt.WindowType.FramelessWindowHint)
-        self.panel = panel
-        self._set_floating(panel, True)
-        lay = QtWidgets.QVBoxLayout(self)
-        # 留 1px：那一圈是 DWM 的系统边框（顺带带来阴影与圆角），
-        # 我们的描边就画在它下面这一层，颜色始终由我们说了算。
-        lay.setContentsMargins(1, 1, 1, 1)
-        lay.setSpacing(0)
-        lay.addWidget(panel)
-        self.resize(int(size[0]), int(size[1]))
-        # 初始尺寸仍**与窗内等大**，但不再钉死尺寸：钉死会让窗口变成"不可缩放"，
-        # 而 Windows 只吸附**可缩放**的窗口 —— 于是 Aero Snap、Win+方向键、Snap Layouts
-        # 全用不了，这正是"拖出的窗口不是 windows 窗口、不能全屏也不能系统分屏"的根源。
-        # 面板自身的最小尺寸在浮动期间放开（见 _set_floating），所以初始尺寸仍精确等于
-        # 等大值，不会被面板内容顶宽；用户从边缘或右下角都能拉大。
-        self.setMinimumSize(*self.MIN_SIZE)
-
-        self.btn_back = QtWidgets.QToolButton(self)
-        self.btn_back.setObjectName("Chevron")
-        self.btn_back.setIcon(QtGui.QIcon(icons.panel_back(16, style.TEXT_DIM)))
-        self.btn_back.setIconSize(QtCore.QSize(16, 16))
-        self.btn_back.setFixedSize(22, 22)
-        self.btn_back.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setToolTip("收回主窗口")
-        self.btn_back.clicked.connect(lambda: self.returned.emit(self.panel))
-        self.btn_back.setVisible(False)
-        # 「全屏 / 还原」：**自己实现的全屏**（showFullScreen），不走系统的最大化 ——
-        # 系统最大化会给可缩放的无边框窗口加一圈边框条（顶部那条偏宽的白条就是它），
-        # 全屏则一点边都不带，画满整块屏幕。
-        self.btn_full = QtWidgets.QToolButton(self)
-        self.btn_full.setObjectName("Chevron")
-        self.btn_full.setIconSize(QtCore.QSize(16, 16))
-        self.btn_full.setFixedSize(22, 22)
-        self.btn_full.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.btn_full.clicked.connect(self.toggle_fullscreen)
-        self._sync_full_btn()
-        self.btn_full.setVisible(False)
-        self._place_buttons()
-        self._grip_origin = None
-        self.setMouseTracking(True)
-
-    def _sync_full_btn(self) -> None:
-        full = self.isFullScreen()
-        self.btn_full.setIcon(QtGui.QIcon(
-            icons.expand(16, style.TEXT_DIM, restore=full)))
-        self.btn_full.setAccessibleName("退出全屏" if full else "全屏显示这块面板")
-
-    def toggle_fullscreen(self) -> None:
-        """在全屏与窗口之间切换。
-
-        全屏用 ``showFullScreen``：无边框窗口铺满屏幕，**没有系统边框条**；
-        退出时回到拉出那一刻的浮窗尺寸。
-        """
-        if self.isFullScreen():
-            self.showNormal()
-        else:
-            self.showFullScreen()
-        self._sync_full_btn()
-        self._place_buttons()
-
-    def keyPressEvent(self, ev) -> None:               # noqa: N802 （Qt 接口名）
-        """Esc：浮窗全屏时先退出全屏，否则收回主窗口。"""
-        if ev.key() == QtCore.Qt.Key.Key_Escape:
-            if self.isFullScreen():
-                self.toggle_fullscreen()
-            else:
-                self.returned.emit(self.panel)
-            return
-        super().keyPressEvent(ev)
-
-    def _place_buttons(self) -> None:
-        """右上角那两颗悬浮按钮（收回 / 全屏）。
-
-        离外沿留 9px：WS_THICKFRAME 让系统把最外**7px** 当成缩放边框（鼠标在那儿会被系统
-        吃掉拿去缩放），按钮压进去就会点不中。
-        """
-        m, gap = 9, 4
-        x = max(0, self.width() - self.btn_back.width() - m)
-        self.btn_back.move(x, m)
-        self.btn_full.move(max(0, x - self.btn_full.width() - gap), m)
-
-    @staticmethod
-    def _set_floating(widget: QtWidgets.QWidget, on: bool) -> None:
-        """给面板打上/摘掉"浮窗里"的标记（描边由样式表按这个属性去掉）。
-
-        浮动期间还要**放开面板自身的硬最小尺寸**：不放开的话，面板内容（三维那块里
-        有一排定位按钮）的最小宽度会把浮窗顶宽，"拉出时与窗内等大"就不成立了。
-        收回时按记下的原值恢复。
-        """
-        widget.setProperty("floating", bool(on))
-        if on:
-            if not hasattr(widget, "_docked_min"):
-                widget._docked_min = widget.minimumSize()
-            widget.setMinimumSize(1, 1)
-        elif hasattr(widget, "_docked_min"):
-            widget.setMinimumSize(widget._docked_min)
-        widget.style().unpolish(widget)
-        widget.style().polish(widget)
-
-    # ------------------------------------------------------------ 自绘描边 + 系统质感
-    def paintEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
-        """在窗口最外圈画 1px 描边（聚焦/失焦两色）。"""
-        super().paintEvent(ev)
-        painter = QtGui.QPainter(self)
-        try:
-            painter.setPen(QtGui.QPen(QtGui.QColor(
-                self._border_on() if self.isActiveWindow() else self._border_off())))
-            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
-        finally:
-            painter.end()
-
-    def restyle(self) -> None:
-        """换主题：描边色与两颗悬浮图标跟着走（描边是在 paintEvent 现取的，重画即可）。"""
-        self.btn_back.setIcon(QtGui.QIcon(icons.panel_back(16, style.TEXT_DIM)))
-        self._sync_full_btn()
-        self._apply_dwm()          # 边框色也是按主题取的，换主题要重下一遍
-        self.update()
-
-    def changeEvent(self, ev) -> None:                  # noqa: N802 （Qt 接口名）
-        if ev.type() == QtCore.QEvent.Type.ActivationChange:
-            self.update()                               # 聚焦态变了，描边要换色
-        elif ev.type() == QtCore.QEvent.Type.WindowStateChange:
-            # 系统最大化 / 还原来回切之后要让系统**重算一次非客户区**：否则客户区会卡在
-            # 旧尺寸上（实测还原后窗口 500×300、客户区却还是最大化时的 1920×1032）。
-            self._refresh_frame()
-        super().changeEvent(ev)
-
-    def _refresh_frame(self) -> None:
-        """让系统重新算一遍非客户区（等价于"重新套一次窗口样式"）。"""
-        if os.name != "nt" or QtGui.QGuiApplication.platformName() != "windows":
-            return
-        try:                                             # pragma: no cover (平台相关)
-            hwnd = self._hwnd(self)
-            if not hwnd:
-                return
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, None, 0, 0, 0, 0,
-                0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)   # NOSIZE|NOMOVE|NOZORDER|
-                                                              # NOACTIVATE|FRAMECHANGED
-        except Exception:
-            pass
-
-    def showEvent(self, ev) -> None:                    # noqa: N802 （Qt 接口名）
-        super().showEvent(ev)
-        self._apply_native_style()
-        self._apply_dwm()
-
-    def nativeEvent(self, eventType, message):          # noqa: N802 （Qt 接口名）
-        """把 ``WS_THICKFRAME`` 带来的**系统边框吃进客户区**（WM_NCCALCSIZE）。
-
-        为什么需要：Qt 的 ``FramelessWindowHint`` 在创建窗口时就把 ``WS_THICKFRAME`` 去掉
-        了，而我们为了让 Windows 认它"可缩放"（Aero Snap / Win+方向键 / 系统边缘缩放都
-        要求这个）只能在创建之后补上。于是系统按"有边框的窗口"给客户区四边各留出
-        **7px** 非客户区（实测），那圈边框由系统绘制 —— ``DWMWA_BORDER_COLOR`` 也改不了
-        它的颜色，这就是那条去不掉的偏宽"白条"（顺带还把客户区缩了 7px，与 Qt 自己以为
-        的尺寸对不上）。
-
-        这里在系统算客户区时把矩形直接设成整个窗口：边框就不存在了，外观回到我们的自绘
-        1px 描边，而"可缩放 + 吸附"的资格（``WS_THICKFRAME``）与系统边缘缩放全部保留。
-
-        用 ``nativeEvent`` 而不是应用级 ``QAbstractNativeEventFilter``：WM_NCCALCSIZE 是
-        **SendMessage 同步发**的（在 ``SetWindowPos`` 里），根本不过消息队列，应用级过滤器
-        看不到它。
-        """
-        if eventType == b"windows_generic_MSG" and os.name == "nt" \
-                and QtGui.QGuiApplication.platformName() == "windows":
-            try:                                         # pragma: no cover (平台相关)
-                from ctypes import wintypes
-                msg = wintypes.MSG.from_address(int(message))
-                if msg.message == WM_NCCALCSIZE and msg.wParam:
-                    user32 = ctypes.windll.user32
-                    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-                    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-                    style = user32.GetWindowLongPtrW(msg.hWnd, -16)   # GWL_STYLE
-                    if style & 0x01000000:               # WS_MAXIMIZE：系统最大化中
-                        # 这个状态下**不吃**边框：吃掉它会让 Qt/系统的尺寸记账打架
-                        # （实测最大化后客户区会变成比窗口还大，还原来回切会卡住）。
-                        # 代价只是"系统最大化"时仍有一圈系统边框，而正常状态没有。
-                        return False
-                    params = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
-                    # rgrc[1] 是系统这次算出的**新窗口矩形**；把它赋给 rgrc[0]
-                    # （客户区）就等于"客户区铺满整个窗口" —— 四边边框因此消失。
-                    # 注意**不能**用 GetWindowRect：那时窗口还没改成新尺寸。
-                    for i, val in enumerate(params.rgrc[1]):
-                        params.rgrc[0][i] = val
-                    return True, 0
-            except Exception:
-                pass
-        return super().nativeEvent(eventType, message)
-
-    @staticmethod
-    def _hwnd(widget) -> "ctypes.c_void_p | None":       # pragma: no cover (平台相关)
-        """把 ``winId()`` 包成 ``HWND`` —— 直接传 int 会被 ctypes 按 32 位截断。"""
-        if os.name != "nt":
-            return None
-        try:
-            import ctypes
-            from ctypes import wintypes
-            return wintypes.HWND(int(widget.winId()))
-        except Exception:
-            return None
-
-    def _apply_native_style(self) -> None:
-        """让这个**无边框**窗口在 Windows 眼里仍然是"可缩放"的普通窗口。
-
-        为什么必须显式加：Qt 的 ``FramelessWindowHint`` 会把 ``WS_THICKFRAME`` 一起去掉
-        （实测窗口 style = WS_POPUP|WS_CLIPCHILDREN|WS_CLIPSIBLINGS），于是 Shell 把它
-        当成"不可缩放"的窗口 —— 而 Aero Snap、Win+方向键、Snap Layouts **只吸附可缩放的
-        窗口**。这就是"拖出的窗口不是 windows 窗口、不能全屏也不能用系统分屏"的根源。
-
-        加上 ``WS_THICKFRAME`` 后：系统接管非客户区的缩放边框（边缘光标会变成缩放箭头），
-        窗口获得吸附资格；再补 ``WS_EX_APPWINDOW``，让它出现在任务栏 / Alt+Tab —— 浮窗是
-        "有 owner 的窗口"，不加这条在任务栏里根本看不见，这也是"浮窗丢了找不到"的一个原因。
-        ``WS_CAPTION`` 保持不加：外观仍是我们的自绘描边，不加系统标题栏。
-        """
-        if os.name != "nt" or QtGui.QGuiApplication.platformName() != "windows":
-            return                                   # 离屏/非 Windows：不动手
-        try:                                         # pragma: no cover (平台相关)
-            import ctypes
-            from ctypes import wintypes
-            hwnd = self._hwnd(self)
-            if not hwnd:
-                return
-            user32 = ctypes.windll.user32
-            GWL_STYLE, GWL_EXSTYLE = -16, -20
-            WS_THICKFRAME, WS_MAXIMIZEBOX, WS_MINIMIZEBOX = 0x00040000, 0x00010000, 0x00020000
-            WS_EX_APPWINDOW = 0x00040000
-            get = user32.GetWindowLongPtrW
-            get.restype, get.argtypes = ctypes.c_ssize_t, [wintypes.HWND, ctypes.c_int]
-            put = user32.SetWindowLongPtrW
-            put.restype, put.argtypes = (ctypes.c_ssize_t,
-                                         [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t])
-            style = get(hwnd, GWL_STYLE)
-            put(hwnd, GWL_STYLE,
-                style | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX)
-            ex = get(hwnd, GWL_EXSTYLE)
-            put(hwnd, GWL_EXSTYLE, ex | WS_EX_APPWINDOW)
-            # 样式改完要让系统重算一次非客户区，否则新边框不生效
-            user32.SetWindowPos(
-                hwnd, None, 0, 0, 0, 0,
-                0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)   # NOSIZE|NOMOVE|NOZORDER|
-                                                             # NOACTIVATE|FRAMECHANGED
-        except Exception:
-            pass
-
-    def _apply_dwm(self) -> None:
-        """向 DWM 讨一点系统质感：柔和的窗口阴影（Win11 上还有圆角）。
-
-        做法是把 DWM 的边框往里延伸 1px —— 这 1px 由系统合成，于是系统会给无边框
-        窗口补上阴影/圆角。我们自己的描边画在它这一层下面，所以颜色仍完全可控。
-        Windows 以外、或调用失败时直接退化成"只有自绘描边"，不影响使用。
-        """
-        if os.name != "nt" or QtGui.QGuiApplication.platformName() != "windows":
-            return
-        try:                                             # pragma: no cover (平台相关)
-            import ctypes
-
-            class MARGINS(ctypes.Structure):
-                _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int),
-                            ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
-
-            hwnd = self._hwnd(self)
-            if not hwnd:
-                return
-            dwm = ctypes.windll.dwmapi
-            dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(MARGINS(1, 1, 1, 1)))
-            pref = ctypes.c_int(2)                       # DWMWCP_ROUND
-            dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
-            # 边框色 = 我们的面板色。窗口一旦被系统最大化/吸附，DWM 会画一圈**系统边框**，
-            # 默认是系统主题的浅色（就是用户看到的那条偏宽的"白条"）；把它染成主题色，
-            # 这圈边框就看不见了。属性 34 是 Win11（22000+）才有，Win10 会被忽略。
-            col = QtGui.QColor(style.PANEL)
-            cref = ctypes.c_uint32(col.red() | (col.green() << 8) | (col.blue() << 16))
-            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(cref), ctypes.sizeof(cref))
-        except Exception:
-            pass
-
-    # ------------------------------------------------------------ 悬停才出现的收回按钮
-    def enterEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
-        self.btn_back.setVisible(True)
-        self.btn_full.setVisible(True)
-        super().enterEvent(ev)
-
-    def leaveEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
-        self.btn_back.setVisible(False)
-        self.btn_full.setVisible(False)
-        super().leaveEvent(ev)
-
-    def resizeEvent(self, ev) -> None:                  # noqa: N802 （Qt 接口名）
-        super().resizeEvent(ev)
-        self._place_buttons()
-
-    def closeEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
-        """浮窗没有关闭按钮，但 Alt+F4 / 系统关闭仍会走到这里。
-
-        不能让它就这么消失：窗口一隐藏，这块面板就既不在主窗口、也不在任何可见的
-        浮窗里 —— "面板丢了、怎么点都找不回来"正是这么发生的。一律改成"收回主窗口"。
-        """
-        ev.ignore()
-        self.returned.emit(self.panel)
-
-    def _keep_reachable(self) -> None:
-        """整块窗口跑到所有屏幕之外时，把它拉回最近一块屏幕的中间。
-
-        浮窗没有系统标题栏，一旦完全落在屏幕外就再也点不到、拖不回来（换屏 / 拔掉副屏
-        时最容易发生）。只在"与任何屏幕都不相交"时才动手，正常拖动不受影响。
-        """
-        app = QtWidgets.QApplication.instance()
-        screens = list(app.screens()) if app is not None else []
-        if not screens:
-            return
-        fg = self.frameGeometry()
-        for scr in screens:
-            if scr.availableGeometry().intersects(fg):
-                return
-        cursor = QtGui.QCursor.pos()
-        best = min(screens, key=lambda s: (s.availableGeometry().center()
-                                           - cursor).manhattanLength())
-        avail = best.availableGeometry()
-        self.move(avail.left() + max(0, (avail.width() - self.width()) // 2),
-                  avail.top() + max(0, (avail.height() - self.height()) // 2))
-
-    def moveEvent(self, ev) -> None:                    # noqa: N802 （Qt 接口名）
-        super().moveEvent(ev)
-        self._keep_reachable()
-
-    # ------------------------------------------------------------ 右下角隐形抓角
-    def _in_grip(self, pos: QtCore.QPoint) -> bool:
-        return (pos.x() >= self.width() - self.GRIP
-                and pos.y() >= self.height() - self.GRIP)
-
-    def mousePressEvent(self, ev) -> None:              # noqa: N802 （Qt 接口名）
-        if (ev.button() == QtCore.Qt.MouseButton.LeftButton
-                and self._in_grip(ev.position().toPoint())):
-            self._grip_origin = (ev.globalPosition().toPoint(), self.size())
-            ev.accept()
-            return
-        super().mousePressEvent(ev)
-
-    def mouseMoveEvent(self, ev) -> None:               # noqa: N802 （Qt 接口名）
-        pos = ev.position().toPoint()
-        if self._grip_origin is None:
-            # 抓角上换个对角缩放光标 —— 无边框窗口没有任何"这里能拉"的暗示，
-            # 光标是唯一的提示手段
-            self.setCursor(QtCore.Qt.CursorShape.SizeFDiagCursor
-                           if self._in_grip(pos)
-                           else QtCore.Qt.CursorShape.ArrowCursor)
-            super().mouseMoveEvent(ev)
-            return
-        start, size = self._grip_origin
-        delta = ev.globalPosition().toPoint() - start
-        self.resize(max(self.MIN_SIZE[0], size.width() + delta.x()),
-                    max(self.MIN_SIZE[1], size.height() + delta.y()))
-        ev.accept()
-
-    def mouseReleaseEvent(self, ev) -> None:            # noqa: N802 （Qt 接口名）
-        self._grip_origin = None
-        super().mouseReleaseEvent(ev)
-
-
-# ==================================================================== 默认分屏
 class SplitDefaultsDialog(QtWidgets.QWidget):
     """四种面板组合的默认摆法；整块缩略图可点选。"""
 

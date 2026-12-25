@@ -8,6 +8,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import style, view2d
+from .models import MAX_DATASETS
 from .recent_files import RecentRow
 from .widgets import ArrayViewDialog, ColormapCombo, MarkedCheckBox, PlayheadTrack, WheelSafeComboBox
 from .volume import SeisVolume
@@ -54,7 +55,7 @@ class RecentShortcuts(QtWidgets.QWidget):
         self.host = host
         column = QtWidgets.QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(2)
+        column.setSpacing(5)
         label = QtWidgets.QLabel("最近打开")
         label.setObjectName("Hint")
         column.addWidget(label, 0, QtCore.Qt.AlignHCenter)
@@ -107,7 +108,7 @@ def welcome(host):
     column.addStretch(4)
     center = QtCore.Qt.AlignHCenter
     for text, name in (("拖入地震数据", "Welcome"),
-                       ("NPY、NPZ、MAT、SEG-Y、SU　最多 3 份", "Hint")):
+                       (f"NPY、NPZ、MAT、SEG-Y、SU　最多 {MAX_DATASETS} 份", "Hint")):
         label = QtWidgets.QLabel(text)
         label.setObjectName(name)
         column.addWidget(label, 0, center)
@@ -164,9 +165,10 @@ def display_state(host):
     state["chk_pure"] = host.wave_mode.value() == "pure"
     state.update({k: getattr(host, k).currentData() for k in _COMBOS})
     state.update({k: getattr(host, k).value() for k in _VALUES})
-    state["shown"] = [k for k, v in host._content_shown.items() if v]
-    state["layout"] = host._layout_preset
-    state["order"] = list(host._pair_order)
+    shown, preset, order = host.section_grid.preferred_layout()
+    state["shown"] = [k for k, v in shown.items() if v]
+    state["layout"] = preset
+    state["order"] = list(order)
     return state
 
 
@@ -201,15 +203,48 @@ def apply_display(host, state):
         order = state.get("order")
         if isinstance(order, list) and all(isinstance(k, str) for k in order) and sorted(order) == sorted(host._free_pair()):
             host._pair_order = list(order)
+        host.section_grid.apply_saved_layout()
         host._build_work_tree()
         host._relayout_content(animate=False)
+
+
+class SourceTitle(QtWidgets.QLabel):
+    renameRequested = QtCore.Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self.text():
+            self.renameRequested.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+
+class NameEditor(QtWidgets.QLineEdit):
+    """An in-place alias edit. Only Return commits it."""
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if event.reason() != QtCore.Qt.PopupFocusReason:
+            self.hide()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.deleteLater()
 
 
 class SourceButton(QtWidgets.QPushButton):
     """独立的更多操作按钮，点击时不切换数据。"""
 
+    renameRequested = QtCore.Signal()
+
     def __init__(self):
         super().__init__()
+        self.single = False
         self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.setMinimumHeight(30)
         self.full_name = self.source_tip = ""
@@ -220,8 +255,17 @@ class SourceButton(QtWidgets.QPushButton):
         self.more.setFocusPolicy(QtCore.Qt.NoFocus)
         self.more.hide()
 
-    def bind(self, number, ds):
-        self.full_name = f"{number}    {ds.display_name}"
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton:
+            self.renameRequested.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def bind(self, number, ds, single=False):
+        self.single = single
+        self.more.setVisible(single or self.underMouse())
+        self.full_name = ds.display_name if single else f"{number}    {ds.display_name}"
         self.more.setAccessibleName(f"管理数据 {number}")
         self.setAccessibleName(self.full_name)
         self.source_tip = ds.hint
@@ -243,11 +287,11 @@ class SourceButton(QtWidgets.QPushButton):
 
     def leaveEvent(self, ev):
         super().leaveEvent(ev)
-        self.more.hide()
+        self.more.setVisible(self.single)
         QtWidgets.QToolTip.hideText()
 
     def hideEvent(self, ev):
-        self.more.hide()
+        self.more.setVisible(self.single)
         super().hideEvent(ev)
 
 
@@ -312,21 +356,55 @@ class Workbench(QtWidgets.QFrame):
         self._cmap = None
         self.has_gradient = False
         self.source_buttons = []
-        for i in range(3):
+        for i in range(MAX_DATASETS):
             button = SourceButton()
             button.more.clicked.connect(
                 lambda checked=False, k=i, b=button: self.source_menu(k, b, b.more.geometry().bottomLeft()))
-            button.clicked.connect(lambda _checked=False, k=i: host._on_active_changed(k))
+            button.clicked.connect(lambda _checked=False, k=i: host._on_active_changed(k) if host.active != k else None)
+            button.renameRequested.connect(lambda k=i: self.rename(k))
             button.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
             button.customContextMenuRequested.connect(
                 lambda pt, k=i, b=button: self.source_menu(k, b, pt))
             host.source_rows.addWidget(button)
             self.source_buttons.append(button)
 
+        self.rename_key = QtGui.QShortcut(QtGui.QKeySequence("F2"), host, lambda: self.rename(host.active))
+        self.rename_key.setAutoRepeat(False)
+        host.file_label.renameRequested.connect(lambda: self.rename(host.active, host.file_label))
         for widget in (host.file_label, host.dataset_combo):
             widget.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
             widget.customContextMenuRequested.connect(
                 lambda pt, item=widget: self.source_menu(host.active, item, pt))
+
+    def rename(self, index, parent=None):
+        h = self.host
+        if not 0 <= index < len(h.datasets) or h._import_busy or h._restoring:
+            return
+        ds = h.datasets[index]
+        if parent is None:
+            parent = self.source_buttons[index]
+        if not parent.isVisible():
+            parent = h.file_label
+        if parent.width() < 100:
+            parent = self.source_buttons[index] if self.source_buttons[index].isVisible() else h.file_label
+        if isinstance(QtWidgets.QApplication.focusWidget(), NameEditor):
+            return
+        editor = NameEditor(parent)
+        editor.setAccessibleName("显示名称")
+        editor.setPlaceholderText(ds.auto_name)
+        editor.setMaxLength(48)
+        editor.setText(ds.display_name)
+        editor.setGeometry(parent.rect())
+        editor.setStyleSheet("QLineEdit {padding: 0 6px; min-height: 0;}")
+        def commit():
+            name = editor.text().strip()
+            editor.hide()
+            if index < len(h.datasets) and h.datasets[index] is ds:
+                self.set_alias(index, "" if name == ds.auto_name else name)
+        editor.returnPressed.connect(commit)
+        editor.show()
+        editor.setFocus()
+        editor.selectAll()
 
     def source_menu(self, index, widget, point):
         h = self.host
@@ -334,29 +412,46 @@ class Workbench(QtWidgets.QFrame):
             return
         ds = h.datasets[index]
         menu = QtWidgets.QMenu()
-        rename = menu.addAction("重命名显示名称…")
+        rename = menu.addAction("修改显示名称")
+        restore = menu.addAction("恢复自动命名")
+        restore.setVisible(bool(ds.alias))
+        infos = self.sources.get(str(ds.path))
+        if infos is None and ds.path and h.src_path == ds.path:
+            infos = h.table.infos()
+        info = next((item for item in infos or () if item.key == ds.key), None)
+        axes = menu.addAction("重新确认轴序…")
+        axes.setVisible(bool(info and 1 < info.ndim <= 3 and not info.roles))
+        axes.setEnabled(not (h._import_busy or h._restoring))
         copy = menu.addAction("复制文件路径")
         folder = menu.addAction("打开所在文件夹")
         copy.setVisible(bool(ds.path))
         folder.setVisible(bool(ds.path))
-        remove = None
-        if len(h.datasets) > 1:
-            menu.addSeparator()
-            remove = menu.addAction("从对比移除这份数据")
+        menu.addSeparator()
+        replace = menu.addAction("替换数据…")
+        remove = menu.addAction("移除数据" if len(h.datasets) == 1 else "从对比移除")
         chosen = menu.exec(widget.mapToGlobal(point))
         if not chosen or index >= len(h.datasets) or h.datasets[index] is not ds:
             return
         if chosen is rename:
-            dialog = QtWidgets.QInputDialog(h)
-            dialog.setWindowTitle("重命名显示名称")
-            dialog.setLabelText("仅修改显示名称，留空恢复自动命名。")
-            dialog.setTextValue(ds.alias)
-            field = dialog.findChild(QtWidgets.QLineEdit)
-            field.setMaxLength(48)
-            field.setPlaceholderText(ds.auto_name)
-            if dialog.exec() and index < len(h.datasets) and h.datasets[index] is ds:
-                self.set_alias(index, dialog.textValue())
-            dialog.deleteLater()
+            self.rename(index, widget if widget is h.file_label else None)
+        elif chosen is restore:
+            self.set_alias(index, "")
+        elif chosen is axes:
+            previous = h.active
+            if previous != index:
+                h._on_active_changed(index)
+            if not h.load_variable(ds.key) and previous != index:
+                h._on_active_changed(previous)
+        elif chosen is replace:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                h, "替换 " + ds.display_name, h._dir_hint(),
+                "地震数据 (*.sgy *.segy *.su *.npy *.npz *.mat)")
+            if path and index < len(h.datasets) and h.datasets[index] is ds:
+                previous = h.active
+                if previous != index:
+                    h._on_active_changed(index)
+                if not h._import_paths([path], replace_current=True) and previous != index:
+                    h._on_active_changed(previous)
         elif chosen is copy:
             QtWidgets.QApplication.clipboard().setText(ds.path)
         elif chosen is folder:
@@ -364,7 +459,10 @@ class Workbench(QtWidgets.QFrame):
             if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(directory)):
                 h.status.setText(f"无法打开目录 {directory}")
         elif chosen is remove:
-            h.dataset_service.remove_dataset(index)
+            if len(h.datasets) == 1:
+                h.clear_data()
+            else:
+                h.dataset_service.remove_dataset(index)
 
     def set_alias(self, index, name):
         h = self.host
@@ -438,9 +536,7 @@ class Workbench(QtWidgets.QFrame):
         h = self.host
         multi = len(h.table.infos()) > 1
         h.table.setVisible(multi)
-        h.btn_load.setVisible(multi or bool(h.src_path and h.table.infos() and h.table.infos()[0].ndim > 1
-                                           and not h.table.infos()[0].roles))
-        h.btn_load.setText("载入所选变量" if multi else "重新确认轴序")
+        h.btn_load.setVisible(multi)
         self.sync_variable_values()
 
     def sync_variable_values(self):
@@ -455,20 +551,23 @@ class Workbench(QtWidgets.QFrame):
         name = ds.display_name
         count = f" 等 {len(h.datasets)} 份数据" if len(h.datasets) > 1 else ""
         h.setWindowTitle(f"{name}{count}")
-        h.sources.setVisible(len(h.datasets) > 1)
+        single = len(h.datasets) == 1
+        h.sources.show()
         colors = view2d.screen_line_styles(len(h.datasets))
         for k, button in enumerate(self.source_buttons):
             button.setVisible(k < len(h.datasets))
             if k >= len(h.datasets):
                 continue
-            button.bind(k+1, h.datasets[k])
+            button.bind(k+1, h.datasets[k], single)
             bg = style.CARD if k == h.active else style.PANEL
             color = colors[k][0]
-            border = color if k == h.active else style.LINE
+            border = color if not single and k == h.active else style.LINE
+            if single:
+                color, bg = style.TEXT, style.PANEL
             sheet = (f"QPushButton {{text-align:left; color:{color}; background:{bg};"
                                  f"border:1px solid {border}; padding:4px 32px 4px 9px; border-radius:5px;}}"
                                  f"QPushButton:hover {{background:{style.BTN_HOVER};}}"
-                                 f"QToolButton {{background:transparent; color:{color}; font-size:16px;"
+                                 f"QToolButton {{background:transparent; color:{style.TEXT_DIM if single else color}; font-size:16px;"
                                  f"padding:0 0 4px; border:0; border-radius:4px;}}"
                                  f"QToolButton:hover {{background:{style.LINE_HI};}}")
             if sheet != button.styleSheet():
@@ -519,16 +618,22 @@ class Workbench(QtWidgets.QFrame):
         text = ("共享 " if len(slots) > 1 else "") + limits
         if h.chk_agc.isChecked() and h.mode != "time":
             text = "AGC  " + text
-        self.scale.setText(text if slots else "单道波形")
         cmap = h.cmap_combo.cmap()
         if cmap != self._cmap:
             self._cmap = cmap
             self.gradient.setPixmap(ColormapCombo._gradient_icon(cmap).pixmap(64, 10).scaled(68, 9))
         self.has_gradient = bool(slots)
-        if len(slots) >= 2:
+        if not slots:
+            text = "单道波形"
+        elif len(slots) >= 2:
             intervals = {(d.vol.dt, d.vol.dx, d.vol.ds) for d in h.datasets}
             if len(intervals) > 1:
-                self.scale.setText("标尺不同 · " + text)
+                text = "标尺不同 · " + text
+        if text != self.scale.text():
+            # QLabel includes its previous minimum in the next size hint.
+            # Drop that constraint before measuring a shorter color range.
+            self.scale.setMinimumWidth(0)
+            self.scale.setText(text)
         self.fit_legend()
 
     def resizeEvent(self, event):

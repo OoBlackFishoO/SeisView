@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.update(SEISVIEW_NO_PERSIST="1", SEISVIEW_SETTINGS=str(folder/"settings.ini"),
                           SEISVIEW_LOG_DIR=str(folder))
     # 让所有 OpenGL 上下文共享资源（必须在 QApplication 之前设）。
-    # 三维面板可以整块拉到独立窗口 / 再放回来，控件会被 reparent、GL 上下文随之重建；
+    # 重建工作区的分屏布局时控件可能被 reparent，GL 上下文随之重建。
     # 不共享的话，pyqtgraph 缓存在类上的着色器程序在新上下文里全部失效，三维面板
     # 会变成一片空白并刷一屏 GLError。共享之后程序与顶点缓冲跨上下文仍有效。
     surface = len(argv) == 4 and argv[1] == "--startup-surface"

@@ -44,33 +44,20 @@ class ResizePreview(QtWidgets.QWidget):
 
 
 class Workspace(QtWidgets.QWidget):
-    """右侧工作区容器：把悬浮胶囊摆到自己的右上角，并在拖动时给出落位预览。
+    """右侧工作区容器：把悬浮胶囊摆到自己的右上角，。
 
     胶囊和预览都不进布局（是本控件的子控件 + raise_），所以不占高度、也不跟着
     面板收放移动；工作区因此比原来"顶部一整行按钮"多出约 40px 给画面。
     """
 
     MARGIN = 8
-    PREVIEW_PAD = 3         # 预览矩形往内缩一点，边界看得清
-    PREVIEW_ALPHA = 0.22    # 半透明：看得见"这块会占哪"，又不挡住下面的波形
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.capsule: QtWidgets.QWidget | None = None
-        hint = QtWidgets.QFrame(self)
-        hint.setObjectName("EdgeHint")
-        eff = QtWidgets.QGraphicsOpacityEffect(hint)
-        eff.setOpacity(self.PREVIEW_ALPHA)
-        hint.setGraphicsEffect(eff)
-        hint.hide()
-        self._hint = hint
-        self._preview: tuple | None = None
 
     def resizeEvent(self, ev) -> None:                  # noqa: N802 （Qt 接口名）
         super().resizeEvent(ev)
         self.place_capsule()
-        if self._preview is not None:
-            self.show_drop_preview(self._preview)
 
     def place_capsule(self) -> None:
         if self.capsule is None:
@@ -80,32 +67,11 @@ class Workspace(QtWidgets.QWidget):
                           self.MARGIN)
         self.capsule.raise_()
 
-    def show_drop_preview(self, rect: tuple | None = None) -> None:
-        """落位预览：把"松手后这一块会占据的区域"画成半透明矩形；``None`` 收起。
-
-        ``rect`` 是 0~1 的相对矩形 ``(x, y, w, h)``。用"区域"而不是"贴边一条亮带"：
-        看到的形状就是排完之后的形状，不用再靠脑补猜"贴这条边会变成哪种分屏"。
-        """
-        self._preview = rect
-        if rect is None:
-            self._hint.hide()
-            return
-        x, y, w, h = rect
-        pad = self.PREVIEW_PAD
-        self._hint.setGeometry(
-            int(x * self.width()) + pad, int(y * self.height()) + pad,
-            max(6, int(w * self.width()) - 2 * pad),
-            max(6, int(h * self.height()) - 2 * pad))
-        self._hint.show()
-        self._hint.raise_()
-        if self.capsule is not None:
-            self.capsule.raise_()          # 预览压在胶囊下面，别挡住那三个图标
-
 
 def pane_header(text: str, handle: bool = True):
     """内容面板的标题行：抓手 + 标题，返回 (控件, 水平布局, 标题标签)。
 
-    与设置分组不同，这里的标题行**只有拖动一个手势**（拉出为独立窗口 / 换序），
+    与设置分组不同，这里的标题行**只有拖动一个手势**（调整布局或换序），
     没有折叠三角 —— 面板的种类级显隐统一交给右上角的胶囊。这也是为了避免
     再出现"两种三角长得一样、点下去收掉的东西不一样"的老问题。
 

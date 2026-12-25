@@ -350,21 +350,6 @@ QFrame#Panel {{
     border: 1px solid {LINE};
     border-radius: 6px;
 }}
-/* 拖动换序时的高亮落点：正在被拖过去的那个剖面面板亮一圈强调色边框 */
-QFrame#Panel[dropTarget="true"] {{
-    border: 2px solid {ACCENT};
-    background-color: {CARD};
-}}
-/* 拖动经过面板左右边缘的"感应带"：亮起一条竖条，提示"松手会插到这个位置" */
-QFrame#Panel[dropLeft="true"] {{
-    border-left: 3px solid {ACCENT};
-    background-color: {CARD};
-}}
-QFrame#Panel[dropRight="true"] {{
-    border-right: 3px solid {ACCENT};
-    background-color: {CARD};
-}}
-
 /* 没有数据时剖面区里的引导文字 */
 QLabel#EmptyHint {{
     color: {TEXT_MUTE};
@@ -571,12 +556,6 @@ QToolButton#RailBtn:checked {{
     background: {ACCENT_DIM};
 }}
 
-/* ---------------------------------------------------------- 拖动 / 浮窗 */
-/* 被拉出去的面板在独立窗口里：去掉描边与圆角，就是一块贴片（极简） */
-QFrame#Panel[floating="true"] {{
-    border: 0px;
-    border-radius: 0px;
-}}
 /* ---------------------------------------------------------- 悬浮图标胶囊 */
 /* 工作区右上角的面板开关：浮在内容之上，不占布局高度 */
 QFrame#Capsule {{
@@ -618,12 +597,6 @@ QToolButton#HeadBtn {{
     padding: 1px;
 }}
 QToolButton#HeadBtn:hover {{ background: {CARD}; }}
-/* 拖动时的工作区**落位预览**：松手后这一块会占的区域（半透明见 Workspace._preview_opacity） */
-QFrame#EdgeHint {{
-    background: {ACCENT};
-    border: 1px solid {ACCENT};
-    border-radius: 3px;
-}}
 QMenu {{
     background-color: {CARD};
     border: 1px solid {LINE_HI};

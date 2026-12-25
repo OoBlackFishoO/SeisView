@@ -48,10 +48,14 @@ def run(win, folder, splash=None):
     def exercise(three):
         header = win.slice_header
         pos = header.mapToGlobal(header.rect().center())
-        area = win.workspace
+        area = win.work_host
         win._begin_drag(header, win.slice_wrap, pos)
         size = win.size()
+        before = win.docking._rects(False)
+        start = perf_counter()
         win._move_drag(area.mapToGlobal(area.rect().center()))
+        app.processEvents()
+        log("pickup", len(before), "ms", round((perf_counter()-start)*1000, 2))
         settle(230)
         root = win.work_tree
         times = []
@@ -64,12 +68,22 @@ def run(win, folder, splash=None):
             times.append((perf_counter()-start)*1000)
             assert root is win.work_tree
             settle(12)
-        log("drag", len(win._layout_vis())+1, "ms p50/p95/max",
+        log("drag", len(win._layout_vis()), "ms p50/p95/max",
             np.percentile(times, [50, 95, 100]).round(2), "stable size", size == win.size(), win.left_body.viewport().width())
-        assert win._drag.get("intent"), win._drag
+        assert win.docking._rects(False) == before
+        if not win._drag["intent"]:
+            dest = area.mapToGlobal(QtCore.QPoint(32, 36))
+            win._move_drag(dest)
+        assert win._drag["intent"], win._drag
+        settle(140)
+        win.grab().save(str(folder / f"drag{len(before)}.png"))
+        start = perf_counter()
         win._finish_drag(dest)
+        app.processEvents()
+        log("commit", len(before), "ms", round((perf_counter()-start)*1000, 2))
         settle(500)
-        assert area._preview is None and len(win._layout_vis()) == 2+int(three)
+        assert win.docking.overlay is None and len(win._layout_vis()) == 2+int(three)
+        assert win.size() == size and win.docking._rects(False) != before
         capture("docked3" if three else "docked2")
 
     try:
@@ -78,16 +92,27 @@ def run(win, folder, splash=None):
         assert win.btn_sample.isVisible() and win.btn_compare_sample.isVisible()
         assert win.welcome_settings.isVisible() and not win.body_split.isVisible()
         capture("welcome")
+        from .session import Entry
+        win.recent_shortcuts.refresh([Entry(f"D:/SeisView/{case}/mme_output.npy", "mme_output")
+                                      for case in ("模型 A/原始记录", "模型 B/处理结果")])
+        settle(180)
+        capture("welcome-recent")
+        win.recent_shortcuts.refresh([])
         from .about import AboutDialog, ROOT
-        from . import __version__
         about = AboutDialog(win)
         about.show()
         settle(120)
-        assert about.versions.currentText() == "v" + __version__
+        from . import __version__
+        from .about import history
+        assert any(label.text() == "v" + __version__ for label in about.findChildren(QtWidgets.QLabel))
+        assert about.versions.currentText() == next(iter(history()))
+        assert "v0.7.8" in about.previous.text() and "四图对比" in about.details.toPlainText()
+        about.versions.setCurrentIndex(1)
         assert "v0.6.10" in about.previous.text() and "f-k" in about.details.toPlainText()
         assert about.manager is None and (ROOT / "LICENSE").read_text(encoding="utf8").startswith("MIT")
+        about.versions.setCurrentIndex(0)
         about.grab().save(str(folder / "about.png"))
-        about.versions.setCurrentIndex(1)
+        about.versions.setCurrentIndex(2)
         assert "v0.5.0" in about.previous.text() and "Ctrl+N" in about.details.toPlainText()
         about.close()
         about.deleteLater()
@@ -146,6 +171,50 @@ def run(win, folder, splash=None):
         settle()
         assert win._analysis is inspector and not inspector.isMinimized()
         log("analysis minimize and restore passed")
+        nav = inspector.navigation
+        original = inspector.index.value()
+        track = inspector.playhead
+        assert nav.isVisible() and track.width() > 120 and not nav.workspace.isVisible()
+        track_width = track.width()
+        for event, pos in ((QtCore.QEvent.MouseButtonPress, 1), (QtCore.QEvent.MouseMove, 6),
+                           (QtCore.QEvent.MouseButtonRelease, 7)):
+            p = QtCore.QPoint(round(track._x_of(pos, track.width())), track.height()//2)
+            left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoButton
+            app.sendEvent(track, QtGui.QMouseEvent(
+                event, QtCore.QPointF(p), QtCore.QPointF(track.mapToGlobal(p)),
+                none if event == QtCore.QEvent.MouseMove else left,
+                none if event == QtCore.QEvent.MouseButtonRelease else left, QtCore.Qt.NoModifier))
+            settle(160 if event == QtCore.QEvent.MouseMove else 60)
+            if event == QtCore.QEvent.MouseMove:
+                assert inspector._drawn == inspector._spectra[0][2] == 6
+                assert not nav.workspace.isVisible() and track.width() == track_width
+                assert inspector.action.isEnabled() and win.pos["shot"] == original
+        settle(200)
+        assert track.position() == inspector._drawn == 7 and win.pos["shot"] == original
+        assert inspector.action.isEnabled() and not nav.following and nav.workspace.isVisible()
+        inspector.grab().save(str(folder / "analysis-navigation.png"))
+        inspector.diff_tab.click()
+        settle(240)
+        assert inspector.difference.position == 7 and nav.isVisible()
+        nav._seek(4)
+        settle(200)
+        panel = inspector.difference
+        assert panel.position == 4 and win.pos["shot"] == original
+        np.testing.assert_array_equal(panel.delta, win.datasets[0].vol.data[4].T)
+        nav._commit(7)
+        log("live spectrum and difference before release passed")
+        nav.next.click()
+        assert inspector.difference.position == 8
+        settle(100)
+        assert inspector.difference.footer.isVisible() and not inspector.info.isVisible()
+        assert not inspector.difference.details.isVisible()
+        inspector.grab().save(str(folder / "difference-navigation.png"))
+        nav.return_action.trigger()
+        assert not nav.workspace.isVisible() and inspector.difference.position == original
+        inspector.pages.button(0).click()
+        settle(200)
+        assert inspector.index.value() == original
+        log("analysis local seek, shared difference position and follow passed")
 
         def drag_section(start, end):
             section = inspector.section
@@ -297,13 +366,13 @@ def run(win, folder, splash=None):
             app.processEvents()
         log("three-source cycle passed")
         move_mouse(triple.spectrum, triple.spectrum.mapFromScene(triple.spectrum.vb.sceneBoundingRect().center()))
-        assert all("dB" in field.text() for _, field in triple.readout.fields)
+        assert all("dB" in field.text() for _, field in triple.readout.fields if field.isVisible())
         triple.grab().save(str(folder / "fk-three.png"))
         assert triple.diff_tab.isEnabled()
         triple.diff_tab.click()
         settle()
         diff = triple.difference
-        assert diff.isVisible() and len(diff.pairs) == 3
+        assert diff.isVisible() and diff.reference.count() == 3
         np.testing.assert_allclose(diff.delta, diff.arrays[0])
         assert diff.bar.levels == win._clim
         triple.grab().save(str(folder / "difference-shared.png"))
@@ -324,7 +393,8 @@ def run(win, folder, splash=None):
         settle(120)
         assert diff.bar.levels == win._clim
         log("split open, hover actions, matched section colors and raw difference under AGC passed")
-        diff.pair.button(2).click()
+        diff.minuend.setCurrentIndex(2)
+        diff.reference.setCurrentIndex(1)
         initial = diff.delta.copy()
         diff.swap.click()
         np.testing.assert_allclose(diff.delta, -initial)
@@ -348,10 +418,29 @@ def run(win, folder, splash=None):
         diff.views[0].scaleBy((.8, .8))
         settle()
         np.testing.assert_allclose(diff.views[2].viewRange(), diff.views[0].viewRange())
+        height = diff.plots[0].height()
         move_mouse(diff.plots[2], diff.plots[2].viewport().rect().center())
-        assert "差值 (" in diff.readout.text()
+        assert diff.plots[0].height() == height
+        assert "采样点" in diff.readout.full_text()
+        assert all(item.text() for item in diff.amplitudes)
         assert diff.fit_button.isVisible()
         triple.grab().save(str(folder / "difference.png"))
+        height = diff.plots[0].height()
+        diff.detail.click()
+        settle(120)
+        assert diff.details.isVisible() and diff.scale.width() >= diff.scale.sizeHint().width()
+        triple.grab().save(str(folder / "difference-details.png"))
+        diff.detail.click()
+        settle(120)
+        assert diff.plots[0].height() == height
+        original_size = triple.size()
+        triple.resize(850, 575)
+        settle(180)
+        assert diff.controls.geometry().top() > triple.tabs.geometry().bottom() or (
+            diff.controls.geometry().left() > triple.tabs.geometry().right())
+        triple.grab().save(str(folder / "difference-narrow.png"))
+        triple.resize(original_size)
+        settle(180)
         diff.fit_button.click()
         settle(80)
         assert not diff.fit_button.isVisible()
@@ -369,6 +458,69 @@ def run(win, folder, splash=None):
         assert len({v._line.getXPos() for v in views}) == 1
         assert all(np.allclose(v.viewRange(), views[2].viewRange()) for v in views)
         capture("linked-views")
+        win._append_dataset(build_sample_volume(), "", "D")
+        settle(450)
+        grid = win.section_grid
+        assert grid.quad and not win._content_shown["right"]
+        assert abs(grid.sizes()[0] - grid.sizes()[1]) <= 2
+        assert grid.rows[0].sizes() == grid.rows[1].sizes()
+        win._on_pick(3, 21, 92)
+        assert len({p.view._line.getXPos() for p in win.panels}) == 1
+        assert all(np.allclose(p.view.viewRange(), views[0].viewRange()) for p in win.panels)
+        capture("quad")
+        src, dst = win.panels[0], win.panels[3]
+        win._begin_drag(src.header, src, src.header.mapToGlobal(src.header.rect().center()))
+        win._move_drag(dst.mapToGlobal(dst.rect().center()))
+        settle(180)
+        assert win._drag["intent"].order == (3, 1, 2, 0)
+        win.grab().save(str(folder / "swap-quad.png"))
+        win.docking.cancel()
+        settle(220)
+        assert win.docking.overlay is None
+        win.open_analysis()
+        four = win._analysis
+        settle(300)
+        assert len(four.spectrum.sample_data[0]) == 4
+        four.grab().save(str(folder / "four-spectra.png"))
+        from . import analysis_export
+        analysis_export.write(four, folder/"four.csv", "csv")
+        analysis_export.write(four, folder/"four.svg", "svg")
+        four.close()
+        paper = ExportDialog([dict(label=ds.key, vol=ds.vol, pos=ds.pos, display_name=ds.display_name)
+                              for ds in win.datasets], win.active, folder, "sheet",
+                             line_styles=win.line_styles, mode=win.mode, parent=win)
+        paper.studio.bind(win.export_service.preview_figure, win.render_slots())
+        paper.content_ctl.set_value("slice_image")
+        paper._on_content()
+        paper.show()
+        paper.sheet.match.click()
+        settle(400)
+        assert len(paper.studio.canvas.panels) == 4 and paper.sheet.linked.isChecked()
+        paper.sheet.set_operands(2, 1, 0)
+        paper.sheet.set_operands(3, 2, 0)
+        paper.sheet.enhance.click()
+        settle(400)
+        assert not paper.studio.canvas.image.isNull() and paper.sheet.enhanced()
+        paper.grab().save(str(folder / "four-residuals.png"))
+        paper.close()
+        paper.deleteLater()
+        log("four spectra, SVG, CSV, workspace composition and grouped residuals passed")
+        grid.toggle(2)
+        settle()
+        assert [p.isVisible() for p in win.panels] == [False, False, True, False]
+        capture("quad-detail")
+        grid.cycle()
+        assert win.active == 3 and grid.detail == 3
+        grid.restore()
+        win._toggle_content("right")
+        settle(640)
+        verify_gl("quad-reopened")
+        win._toggle_content("right")
+        settle()
+        win.panels[3].remove_source.click()
+        settle()
+        assert not grid.quad and grid.rows[0].count() == 3
+        log("four synchronized sections, detail, 3D override and return passed")
         win.panels[1].remove_source.click()
         settle()
         assert len(win.datasets) == 2 and win.datasets[win.active].key == "C"
@@ -378,10 +530,31 @@ def run(win, folder, splash=None):
         win.btn_sample.click()
         settle(650)
         assert len(win.datasets) == 1
+        assert win.btn_add.isVisible() and not win.cards["compare"].isVisible()
+        source = win.tools.source_buttons[0]
+        assert source.isVisible() and source.more.isVisible()
+        from .workbench import NameEditor
+        win.tools.rename(0)
+        editor = source.findChild(NameEditor)
+        assert editor and editor.isVisible()
+        editor.setText("单份数据测试")
+        editor.returnPressed.emit()
+        settle(80)
+        assert win.datasets[0].display_name == "单份数据测试"
+        win.tools.set_alias(0, "")
         win.open_analysis()
         settle(180)
         assert win._analysis.diff_tab.isHidden()
         win._analysis.grab().save(str(folder / "single-analysis.png"))
+        single = win._analysis
+        single.select_region((6, 28, 120, 310))
+        single.refresh()
+        for x in range(7, 15):
+            single.adjust_region((x, x+22, 120, 310))
+            assert single.action.isEnabled() and single.action.text() == "导出频谱"
+            settle(24)
+        assert single.ensure_result() and single.selection == (14, 36, 120, 310)
+        log("single source rename and selection export readiness passed")
         win._analysis.close()
         log("sample comparison and single volume passed")
         if "right" in win._layout_vis():
@@ -478,6 +651,22 @@ def run(win, folder, splash=None):
         assert rotated != verify_gl("changed")
         exercise(True)
         verify_gl("docked")
+        # Switch the pinned axis too. This moves the GL pane between splitters.
+        area = win.work_host
+        root, size = win.work_tree, win.size()
+        for name, expected in (("right", "AL"), ("trace", "BT")):
+            head = getattr(win, name+"_header")
+            panel = getattr(win, name+"_frame")
+            end = area.mapToGlobal(QtCore.QPoint(25, 46))
+            win._begin_drag(head, panel, head.mapToGlobal(head.rect().center()))
+            win._move_drag(end)
+            settle(165)
+            assert win._drag["intent"].preset == expected
+            win._finish_drag(end)
+            settle(370)
+            assert win._layout_key() == expected and root is win.work_tree
+            assert win.size() == size and win.docking.overlay is None
+            verify_gl("move-"+name)
         win._toggle_content("right")
         settle()
         win._toggle_content("right")
@@ -497,6 +686,8 @@ def run(win, folder, splash=None):
             if i == 3:
                 d.sheet.share_axes.click()
             settle(400)
+            if i == 3:
+                d.grab().save(str(folder / "figure-four.png"))
             opt = d.figure_options()
             d.studio.buttons["column"].click()
             d.studio.buttons["default"].click()
@@ -588,7 +779,6 @@ def run(win, folder, splash=None):
         win.file_refresh.reload_button.click()
         assert np.array_equal(win.vol.data, data*2) and win.pos["recv"] == 5
         log("file change notification and reload passed")
-        from .session import Entry
         entries = [Entry(str(path), "values")]
         for name in ("原始记录", "处理结果", "对比试验", "迭代 01", "迭代 02", "迭代 03", "迭代 04"):
             other = folder / name / path.name
@@ -674,6 +864,41 @@ def run(win, folder, splash=None):
             log("startup surface connected", splash.socket is not None,
                 "renderer", splash.process.state(), "exit", splash.process.exitCode())
             assert splash.process.state() == QtCore.QProcess.NotRunning
+        # Match a dense single-file workspace without allocating a 1.4 GiB volume.
+        from .volume import SeisVolume
+        win.clear_data()
+        win._size_mode, win._user_size = "smart", None
+        r = np.linspace(-1, 1, 601)[:, None]
+        t = np.arange(1024) - 46 - 300*r**2
+        face = (np.cos(t*.43)*np.exp(-(t/23)**2) - .0011777).astype("f4")
+        volume = SeisVolume("mme_output", np.broadcast_to(face, (601, 601, 1024)))
+        win._install_primary(volume, "", "mme_output")
+        settle(600)
+        if "right" not in win._layout_vis():
+            win._toggle_content("right")
+            settle(600)
+        rect = win.panels[0].view.image_rect()
+        log("single 601 x 1024 window", win.size(), "plot", rect.size(), "aspect", rect.width()/rect.height())
+        editor = win.slice_slider.editor.lineEdit()
+        assert editor.width() >= editor.fontMetrics().horizontalAdvance(editor.text()) + 4
+        assert .93 <= rect.width()/rect.height() <= 1.10
+        panel = win.panels[0]
+        move_mouse(panel.view, rect.bottomRight() - QtCore.QPoint(25, 28))
+        settle(100)
+        assert panel.hover.isVisible() and panel.hover.geometry().left() < rect.center().x()
+        assert panel.hover.text() == panel.hover._full
+        assert "-1.17770e-03" in panel.hover.text()
+        log("single scale", win.tools.scale.isVisible(), win.tools.scale.width(), "track", win.playhead.width())
+        capture("single-dense")
+        win._toggle_content("right")
+        settle(500)
+        rect = panel.view.image_rect()
+        log("single without volume", win.size(), "plot", rect.size(), "aspect", rect.width()/rect.height())
+        assert not panel.hover.isVisible() or rect.contains(panel.hover.geometry())
+        move_mouse(panel.view, rect.center() + QtCore.QPoint(42, 24))
+        settle(80)
+        assert panel.hover.isVisible() and rect.contains(panel.hover.geometry())
+        capture("single-dense-2d")
         log("PASS")
         app.exit(0)
     except BaseException:

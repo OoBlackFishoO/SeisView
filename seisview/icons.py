@@ -2,7 +2,7 @@
 
 为什么不用图片资源
 ------------------
-图标要跟着状态换色换形（面板在 / 已收起、打开 / 已拉出、分组图标要跟识别色走），
+图标要跟着状态换色换形（面板在 / 已收起、分组图标要跟识别色走），
 代码绘制像随手调画笔一样方便，也不用维护一堆分辨率的位图文件。
 这与 ``view2d.line_swatch_pixmap`` 是同一套思路，风格天然统一。
 
@@ -225,28 +225,8 @@ def chevron(size: int = 12, ink=None, down: bool = True) -> QtGui.QPixmap:
     return _end(p, pm)
 
 
-def panel_back(size: int = 16, ink=None) -> QtGui.QPixmap:
-    """独立窗口上那颗"收回主窗口"的小图标：一条竖杠 + 指过去的箭头。"""
-    ink = style.TEXT_DIM if ink is None else ink
-    pm, p = _begin(size)
-    p.setPen(_pen(ink, 1.5))
-    p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-    p.drawLine(QtCore.QPointF(4.6, 5.0), QtCore.QPointF(4.6, 13.0))
-    p.drawLine(QtCore.QPointF(15.0, 9.0), QtCore.QPointF(6.0, 9.0))
-    p.setPen(QtCore.Qt.PenStyle.NoPen)
-    p.setBrush(QtGui.QColor(ink))
-    p.drawPolygon(_poly((8.6, 6.4), (4.6, 9.0), (8.6, 11.6)))
-    return _end(p, pm)
-
-
 def expand(size: int = 16, ink=None, restore: bool = False) -> QtGui.QPixmap:
-    """独立窗口上那颗「全屏 / 还原」图标：四个角括号。
-
-    ``restore=False``：角括号**朝外**（像把画面推向四角）= 进入全屏；
-    ``restore=True`` ：角括号**朝内**（像把画面收拢回来）= 退出全屏。
-    与"收回主窗口"的箭头（:func:`panel_back`）刻意做成完全不同的形状 —— 一个是把
-    窗口铺满屏幕，一个是把面板放回主窗口，混在一起点错代价很高。
-    """
+    """大图编辑与还原。"""
     ink = style.TEXT_DIM if ink is None else ink
     pm, p = _begin(size)
     p.setPen(_pen(ink, 1.6))

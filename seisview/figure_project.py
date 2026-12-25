@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import loaders, montage, tasks
-from .dataset_service import MAX_DATASETS
+from .models import MAX_DATASETS
 from .figure_assistant import apply_patch, controls, value
 from .figure_marks import Mark
 from .file_refresh import read_checked, source_roles
@@ -73,7 +73,11 @@ def capture(d, folder):
     preview = d.studio.source_index if d.dataset_scope() == "all" else None
     others = {str(k): [asdict(m) for m in canvas.source_marks(k)]
               for k in d.studio.slots if k != preview and canvas.source_marks(k)} if preview is not None else {}
-    return dict(format="SeisView", version=1, active=h.active, display=display_state(h),
+    single = sheet.single if not cells and d.content() == "slice_image" and d.dataset_scope() == "active" else None
+    extended = single or (cells and (sheet.mode != "shot" or sheet.calculated() or sheet.screen_limits))
+    return dict(format="SeisView", version=2 if extended else 1, active=h.active, display=display_state(h),
+                direction=sheet.mode, subtract=[sheet.operands(i)[1] for i in range(len(cells))],
+                screen_limits=sheet.screen_limits if cells or single else None, single=single,
                 sources=[reference(ds, folder) for ds in h.datasets],
                 content=d.content(), output=d.fmt(), scope=d.dataset_scope(),
                 settings={k: value(w) for k, (_, w) in fields(d).items()},
@@ -173,7 +177,7 @@ def parse(path, locate=None):
         raw = f.read(MAX_BYTES + 1)
     require(len(raw) <= MAX_BYTES, "工程文件过大。")
     data = json.loads(raw)
-    require(data["format"] == "SeisView" and data["version"] == 1)
+    require(data["format"] == "SeisView" and data["version"] in (1, 2))
     sources = data["sources"]
     require(isinstance(sources, list) and 1 <= len(sources) <= MAX_DATASETS and type(data["active"]) is int
             and 0 <= data["active"] < len(sources) and isinstance(data["display"], dict))
@@ -304,16 +308,38 @@ def apply(d, path, data):
         require(type(data[k]) is bool)
     layout = data["layout"]
     require(type(layout) is int and 0 <= layout <= 3)
+    mode = data.get("direction", "shot")
+    require(mode in AXES)
+    sheet.direction.setCurrentIndex(sheet.direction.findData(mode))
+    single = data.get("single")
+    if single is not None:
+        from .panel_links import valid_window
+        from .volume import can_render_face
+        k, axis, pos, window = single
+        require(layout == 0 and axis == mode and type(k) is int and k in sheet.eligible)
+        vol = d._entries[k]["vol"]
+        require(can_render_face(vol, mode) and type(pos) is int and 0 <= pos < vol.slice_index_range(mode))
+        require(window is None or valid_window(window, vol, mode))
+        sheet.single = (k, mode, pos, tuple(window) if window else None)
+    screen = data.get("screen_limits")
+    if screen is not None:
+        require(len(screen) == 2 and all(number(x, -3e38, 3e38) for x in screen)
+                and screen[1] > screen[0])
+        sheet.screen_limits = tuple(screen)
     sheet.shapes.button(layout).setChecked(True)
     sheet.delta.setChecked(data["residual"])
     sheet.enhance.setChecked(data["enhance"])
     sheet.share_axes.setChecked(data["axes"])
     n = len(sheet.cells()) if sheet.active() else 0
     require(len(data["cells"]) == len(data["windows"]) == len(data["limits"]) == n)
+    operands = data.get("subtract", [None]*n)
+    require(len(operands) == n)
     for i, (source, shot) in enumerate(data["cells"]):
         _, box, spin = sheet.fields[i]
         require(type(source) is int and source in sheet.eligible)
-        box.setCurrentIndex(box.findData(source))
+        other = operands[i]
+        require(other is None or type(other) is int and other in sheet.eligible and other != source)
+        sheet.set_operands(i, source, other)
         require(type(shot) is int and 0 <= shot <= spin.maximum())
         spin.setValue(shot)
         limits = data["limits"][i]

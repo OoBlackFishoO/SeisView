@@ -15,14 +15,12 @@ from PySide6 import QtCore, QtWidgets
 
 from . import loaders, tasks
 from .loaders import LoadCancelled, LoadError
-from .models import Dataset
+from .models import MAX_DATASETS, Dataset
 from .volume import (SeisVolume, compare_plan, compare_refusal, compare_summary,
                      volume_rank)
 from .widgets import ArrayViewDialog, VariableChoiceDialog, ask_axis_order
 
 _LOG = logging.getLogger("seisview.dataset")
-
-MAX_DATASETS = 3
 
 # 超过这个体量、且 SEG-Y 用不了零拷贝视图时，载入前先问一句
 LARGE_LOAD_BYTES = int(1.5 * 1024 ** 3)
@@ -443,13 +441,11 @@ class DatasetService:
         host._drop_analysis()
         host._stop_layout_anim()
         host._stop_all_size_anims()       # 面板/树马上要销毁，别让旧动画继续摸它们
-        # 拉出去的浮窗先收回主窗口：否则数据清了，那些窗口还孤零零留在桌面上
-        for widget in list(host._detached):
-            host._close_detached(widget, silent=True)
+        host.docking.cancel(immediate=True)
 
         # ---- 数据集合
         # 先把每块面板的图 / 叠加曲线 / 提示线 / 读数显式复位，再移除面板与数据。
-        # 只依赖 deleteLater 的话，对比多面板 + 浮窗/缓存的组合下容易留残影。
+        # 只依赖 deleteLater 的话，对比多面板 + 缓存的组合下容易留残影。
         for panel in list(host.panels):
             panel.reset_view_state()
 
@@ -484,22 +480,18 @@ class DatasetService:
                                     "含 0 长度维度，无法载入。")
             return False
         first_load = not host.datasets
-        prev_shape = tuple(host.datasets[0].vol.shape) if host.datasets else None
         if path:
             vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
         ds.mode = self.default_mode(vol)
+        host.section_grid.reset_sources()
         host.datasets = [ds]
         host.active = 0
         host.pipeline.set_base_clims([(-1.0, 1.0)])
         host._recompute_base_clim(0)
-        # 换了数据维度/形状：窗口尺寸重新按新数据的自然尺寸算，用户尺寸锚作废 ——
-        # 否则先看过三维、再载入二维时，窗口还保持旧的大尺寸，剖面被拉得很宽。
-        if first_load or prev_shape != tuple(vol.shape):
-            host._user_size = None
         # 刚载入：按数据维度给一次默认排版
         if show_3d is None:
-            show_3d = host._show_3d_on_open if path else True
+            show_3d = (host._show_3d_on_open and not host._defer_volume) if path else True
         self.default_view_for(vol, show_3d=show_3d)
         host._is_2d = bool(vol.is_single_shot)
         host._is_1d = bool(vol.is_single_trace)
@@ -541,8 +533,11 @@ class DatasetService:
         host.pipeline.append_base_clim()
         host._recompute_base_clim(host.active)
         self.after_dataset_change()
-        host.status.setText(f"已作为第 {host.active + 1} 份对比数据载入。"
-                            f"（{compare_summary(plan, len(vols))}）")
+        if host.section_grid.quad:
+            host.status.setText("四图对比　双击标题放大　拖动标题换位")
+        else:
+            host.status.setText(f"已作为第 {host.active + 1} 份对比数据载入。"
+                                f"（{compare_summary(plan, len(vols))}）")
         return True
 
     def replace_active(self, vol: SeisVolume, path: str, key: str) -> bool:
@@ -578,18 +573,16 @@ class DatasetService:
                       "time": min(old.pos.get("time", 0), vol.nt - 1)}
         else:
             ds.mode = self.default_mode(vol)
-            # 维度/形状变了：旧窗口尺寸不再代表这份数据的自然比例，排版也按新维度重置
-            host._user_size = None
-            self.default_view_for(vol, show_3d=host._show_3d_on_open if path else True)
+            if not host.section_grid.quad:
+                self.default_view_for(vol, show_3d=host._show_3d_on_open if path else True)
         host.datasets[k] = ds
-        host._is_2d = bool(vol.is_single_shot)
-        host._is_1d = bool(vol.is_single_trace)
         host._recompute_base_clim(k)
         self.after_dataset_change()
         return True
 
     def after_dataset_change(self, animate_layout: bool = True) -> None:
         """数据集合发生变化后统一收尾。"""
+        self.host.docking.cancel(immediate=True)
         host = self.host
         host._pick_undo = None
         host.focus_action.setChecked(False)
@@ -607,10 +600,9 @@ class DatasetService:
                 for ds in host.datasets:
                     ds.mode = plan.primary_mode
             host.mode_ctl.set_value(host.mode)
-            host._rebuild_slice_panels()
-            host._sync_panel_slots()           # 低维数据不占剖面区（只进波形面板）
-            host._sync_panel_chips()           # 剖面块数圆点跟着**可见块数**走
             self.sync_dimensional_defaults()
+            host._rebuild_slice_panels()
+            host._sync_panel_chips()           # 剖面块数圆点跟着**可见块数**走
             host.btn_export.setEnabled(True)
             host.btn_clear.show()
             host.btn_analysis.show()
@@ -638,6 +630,8 @@ class DatasetService:
             host._sync_left_empty_hint()
             host._sync_rail()
             host._refresh_all()
+            if host.section_grid.quad:
+                host.sync_viewports(0)
             host._update_face_info()
             summary = host.vol.meta.get("summary")     # SEG-Y/SU 带自己的载入摘要
             if summary:
@@ -667,7 +661,6 @@ class DatasetService:
 
         * 一维（单道）：只留单道波形；
         * 三维：根据导入偏好决定是否同时打开三维面板。
-        * 三维：三块全开。
         """
         host = self.host
         if vol is not None and vol.is_single_trace:

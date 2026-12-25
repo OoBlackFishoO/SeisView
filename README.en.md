@@ -6,7 +6,27 @@ SeisView is a desktop visualization and conversion tool for seismic data. It pro
 
 ![Side-by-side comparison](assets/workspace-compare.png)
 
-## Workspace in v0.7.8
+## Four-way comparison
+
+Open or drop up to four compatible datasets. With one dataset open, click ＋ 添加对比数据 below the filename to add another. Comparison controls appear when the second dataset loads. Four visible sections form a **2 × 2** grid. One to three sections keep their single row. Single traces join the waveform comparison without occupying a section cell.
+
+- Drag section titles to swap plots. With three plots, aim at an edge to insert at the highlighted line. Drag either vertical divider in the grid to resize both rows together.
+- Drag a group header to preview the new layout. The window stays the same size. Press **Esc** or release outside a highlighted target to cancel. Reduce motion in Settings to keep previews without transitions.
+- **Double-click a section title** for a larger view. Press **Ctrl+Tab** to cycle through the sources. Press **Esc**, click 返回四图 or double-click the title again to restore the grid. Double-clicking the plot still resets the zoom.
+- The grid initially hides the 3D view and, on short displays, the waveform pane. Reopen either from the upper right. Leaving the grid restores the previous pane combination.
+- With synchronization enabled, matching sections share zoom, pan and trace selection. All four use a common color scale. The difference page has two named selectors for the result and reference. Swap them to reverse the sign.
+
+## Analysis window
+
+Small selections update during dragging. Larger selections update on release. Copy and export check that the result matches the current selection.
+
+Press **F6** to open the analysis window. Its bottom track uses zero-based shot (S), receiver (R) or time (T) indices and hides for a single slice. Spectra need a time axis, so a time slice opens as a shot gather on the spectrum page.
+
+- Click or drag the track, type an index or press **Page Up / Page Down**. Dragging updates the section together with its spectrum or regional statistics. Both inputs and the difference image update together. Fast drags can skip intermediate slices. Releasing always selects the final index.
+- The analysis window follows the main workspace until you seek locally. A short tick marks the workspace position. When the positions differ, the 主界面 menu lets you return to the workspace slice or show the analysis slice in the workspace. Following resumes when the two positions match. When workspace synchronization is off, only the selected analysis source or difference pair moves.
+- Matching grids share the analysis position along the same axis. Changing slices preserves trace and region selections and section zoom. Measurement points are kept separately for each source, axis and slice while the analysis window stays open.
+
+## Workspace
 
 Click the version badge or select [设置 → 关于 SeisView](assets/about.png) to read release notes and the MIT license offline, open the GitHub repository or report an issue. Only the Check for updates button queries GitHub for a stable release. It sends no workspace data and leaves installation to you.
 
@@ -17,7 +37,8 @@ Click the version badge or select [设置 → 关于 SeisView](assets/about.png)
 - The startup sweep keeps moving independently as the workspace loads. Skip restoration to start with an empty window.
 - Hover over or drag the green reference line to see shot and receiver numbers. The label flips near the right edge.
 - SeisView distinguishes identical filenames by the nearest differing directory or by variable name. Source numbers and colors follow the current workspace order.
-- Hover over a comparison entry and use **…** to manage it without switching sources. You can also right-click the source name in the title bar or comparison list to set a display name, copy the path or open the folder. Clear the name to restore automatic naming. Workspaces, recent entries and figure projects retain aliases. Source files and variable names stay unchanged.
+- Use **…** beside any source, including a single file, to replace or remove it, copy its path or open its folder. For arrays with editable axes, select 重新确认轴序… in this menu to review the axis order. Double-click a source name or press **F2** to edit its display name. Enter confirms, Esc cancels, and a blank name restores automatic naming. Workspaces, recent entries and figure projects retain aliases. Source files and variable names stay unchanged.
+- In 设置 → 启动与窗口, 智能适应 fits the main window to the section shape and count, then respects manual resizing. 保持当前尺寸 keeps the current window size. 始终适应数据 recalculates it on data, layout and orientation changes. 保存时恢复推荐尺寸 resets the size once on save. The analysis window remembers its own size and split ratio.
 - After clearing data, use **Ctrl+Z** in the empty workspace or restore the previous group from Recent in the same window. Restoration rereads unchanged files and restores axis order, positions and display settings. The undo record expires when you close the window.
 - Figure projects default to Documents/SeisView/绘图工程. Subsequent saves start in the last project folder. Recent provides a project picker and the last six projects. Reopening a project proposes an image with the same stem in the project folder.
 
@@ -32,9 +53,9 @@ Click the version badge or select [设置 → 关于 SeisView](assets/about.png)
 
 ### Browse and compare
 
-1. On the [welcome screen](assets/workspace-welcome.png), reopen one of the three most recent entries, try one synthetic volume or compare two. In the comparison, B is twice A, so B − A matches A. To compare your own data, open two or three files together. Check variables, axis order and scales together. If the sampling intervals match, you can copy the first file’s scales to the remaining rows. The batch dialog uses milliseconds for the sampling interval and the sidebar uses seconds.
+1. On the [welcome screen](assets/workspace-welcome.png), reopen one of the three most recent entries, try one synthetic volume or compare two. In the comparison, B is twice A, so B − A matches A. To compare your own data, open two to four files together. Check variables, axis order and scales together. If the sampling intervals match, you can copy the first file’s scales to the remaining rows. The batch dialog uses milliseconds for the sampling interval and the sidebar uses seconds.
 2. Choose the source and slice direction in the sidebar. Enter a zero-based index or drag the playback track. Click a section or enter the trace index beside the waveform. In the [raw values window](assets/workspace-values.png), click the curve, select a row or type the sample index to locate a value.
-3. Open 分析 → 差值分析 to compare two raw sections. The default is the second section minus the first. With three sections, choose **2 − 1, 3 − 1 or 3 − 2** using the sidebar numbers. Single traces only participate in waveform comparisons. Matching sections are subtracted automatically by index. Check the origins, trace order and amplitude units before interpreting differences. When only slice direction or position differs, 同步并计算 aligns the second input to the first once, leaving any third dataset and global synchronization unchanged. Incompatible grids, inconsistent sampling intervals and insufficient seismic headers block subtraction. Scroll to zoom, drag with the left button to pan and double-click to reset. All three panels share a window. Switching between aligned pairs preserves the window and updates the statistics. The limit is eight million samples per section.
+3. Open 分析 → 差值分析 to compare two raw sections. The default is the second section minus the first. With three sections, choose **2 − 1, 3 − 1 or 3 − 2** using the sidebar numbers. Single traces only participate in waveform comparisons. Matching sections are subtracted automatically by index. Check the origins, trace order and amplitude units before interpreting differences. When only slice direction or position differs, 同步并计算 aligns the second input to the first once, leaving the remaining datasets and global synchronization unchanged. Incompatible grids, inconsistent sampling intervals and insufficient seismic headers block subtraction. Scroll to zoom, drag with the left button to pan and double-click to reset. All three panels share a window. Switching between aligned pairs preserves the window and updates the statistics. The limit is eight million samples per section.
    Select 交换顺序 to reverse subtraction. Move the pointer to read both inputs and the difference at the same sample. By default all three panels follow the main palette, lower and upper limits, and contrast. When the main view applies AGC, the difference page uses raw amplitudes and calculates shared limits from the two original sections. The label 原始振幅 · 未用 AGC identifies this mode. To increase contrast in the difference image alone, scroll or drag upward on its color bar. You can also enter a positive half-width for symmetric limits, including scientific notation. Double-click the bar or clear the value to restore shared limits.
    The adaptive setting uses the maximum absolute difference. P99 and P95 use absolute differences across all finite samples in the entire section, independent of zoom. A zero percentile falls back to the maximum absolute difference. A section with no finite nonzero differences uses the shared limit. The controls leave input images, statistics and figure export settings unchanged.
 4. Recent files show their variable names and parent directories. A green check marks loaded entries. Right-click or use the ellipsis to open the containing folder, copy the path or remove an entry. Use 重新定位 to locate a missing file. The record changes only after a successful import.
@@ -47,11 +68,11 @@ Click the version badge or select [设置 → 关于 SeisView](assets/about.png)
 
 - **Data loading**: reads `.npy`, `.npz`, `.mat`, `.sgy` / `.segy` and `.su` files. Files can be dragged into the window or opened from the command line.
 - **Linked views**: the 3D volume, common-shot slice, common-receiver slice, time slice and single-trace waveform stay linked. Selecting a face on the volume or a trace on a slice keeps the slice position and target trace consistent across views.
-- **Multi-dataset comparison**: displays up to three datasets side by side, with synchronized slices and target traces. All panels share one color-scale window, and overlaid curves are colored by dataset order. Datasets of different dimensions can be mixed: a 3D volume next to its 2D slice, a 2D slice with a single-trace waveform overlay, or 3D + 2D + trace together.
+- **Multi-dataset comparison**: displays up to four datasets, with synchronized slices and target traces. All panels share one color-scale window, and overlaid curves are colored by dataset order. Datasets of different dimensions can be mixed: a 3D volume next to its 2D slice, a 2D slice with a single-trace waveform overlay, or 3D + 2D + trace together.
 - **Recent files & session restore**: the top-bar "Recent" menu lists recently opened files with their variable names (hover for the full path). The main workspace is restored by default when launching without a file.
 - **Display controls**: density image or wiggle-only rendering, color-scale mode, contrast, AGC and render decimation. Controls specific to other data types stay hidden. Temporarily unavailable actions appear dimmed.
 - **Sweep browsing**: the playhead or playback moves through slices continuously for inspecting lateral continuity.
-- **Workspace layout**: single-view and split-view modes with several preset layouts. Panels can be reordered, torn off into floating windows, or docked back.
+- **Workspace layout**: single-view and split-view modes with several preset layouts. Drag panel titles to rearrange the workspace. **Ctrl+N** opens a separate workspace.
 - **Export and conversion** supports whole volumes, individual slices, section figures, wiggle plots and waveforms. Combine shots from multiple sources into a single PNG or SVG.
 - **Diagnostics**: run logs and crash logs are written locally; error dialogs offer a button to open the log folder.
 
@@ -126,7 +147,7 @@ Choose a panel combination in [Default Layout](assets/workspace-layout.png) and 
 | 3D panel | Drag to rotate, wheel to zoom; click a face to switch to that slice |
 | Slice panel | Left-drag to pan, wheel to zoom, double-click to reset; click to select the target trace |
 | Waveform panel | Shows the current trace; overlays multiple datasets in comparison mode |
-| Panel header | Drag to move or tear off; the slice group header moves all panels, while the inner `⇄` grip only swaps dataset order |
+| Panel header | Drag to move a group or use a section title to reorder individual datasets |
 
 With single traces only, slice, density and playback controls disappear until you add section data.
 
@@ -144,9 +165,19 @@ Press **F6** or choose 分析. You can minimize the analysis window and use the 
 
 Move the pointer over any spectrum to see values below the plot for the same frequency bin across datasets. Readings remain visible when the pointer leaves. A new selection, trace or spectrum type clears them.
 
-With two or three datasets, click 切换数据 or press **Ctrl+Tab** to cycle through them in load order. The source selector also switches the section and spectrum together. Matching grids retain the slice, channel and selection. Amplitude spectra overlay by default and the active curve is thicker. Clear 叠加 for one curve.
+With two to four datasets, click 切换 or press **Ctrl+Tab** to cycle through them in load order. The source selector also switches the section and spectrum together. Matching grids retain the slice, channel and selection. Amplitude spectra overlay by default and the active curve is thicker. Clear 叠加 for one curve.
 
-Time-frequency and f-k maps use the full panel. Pan or zoom once and switch datasets to compare the same view. Double-click to reset. 统一色标 uses the highest spectral amplitude across aligned selections as 0 dB. A factor of two corresponds to 6.02 dB. Check that amplitude units agree. Hover for same-bin readings across datasets. Clear 统一色标 to normalize to the current dataset alone. Incompatible grids are excluded from joint comparisons and reopen at their own slice when selected. Export saves the current spectrum and viewport as a PNG.
+Time-frequency and f-k maps use the full panel. Pan or zoom once and switch datasets to compare the same view. Double-click to reset. 统一色标 uses the highest spectral amplitude across aligned selections as 0 dB. A factor of two corresponds to 6.02 dB. Check that amplitude units agree. Hover for same-bin readings across datasets. Clear 统一色标 to normalize to the current dataset alone. Incompatible grids are excluded from joint comparisons and reopen at their own slice when selected. The main export button saves the current viewport as PNG. Its arrow offers other formats.
+
+| Analysis | Additional outputs |
+|---|---|
+| Amplitude | SVG or CSV with one frequency column and one column per curve |
+| Spectrogram and f-k | SVG or the current dB matrix as NPY with axes, units, sampling, window and normalization in a JSON sidecar |
+| Measurement | Copy results or save the section and measurement line as PNG |
+| Region | Copy the table or save CSV. The upper-right selector sets the reference for correlation and relative error |
+| Difference | Single or three-panel PNG, or the full raw difference slice as NPY with a JSON sidecar |
+
+Images follow the displayed viewport. SVG embeds raster heatmaps. Numeric spectra cover the full analysis selection. Keep each JSON file with its matrix. Choose 进入科研绘图… to compose sections at the local analysis position without moving the workspace.
 
 Spectra require finite samples. From a time slice, spectra use the current shot gather. Measurement and statistics tables can be copied to a spreadsheet.
 
@@ -166,7 +197,7 @@ Exports pause playback and stage files before replacing their targets. Completed
 
 ### Figure presets and preview
 
-Choose a density style independently of the output dimensions. Opening the dialog still inherits workspace colors and limits. Thumbnails use sampled shot gathers. Check the proof before exporting. Both built-in styles start with the color bar hidden. Enable it manually to keep it visible across style changes.
+Choose a density style independently of the output dimensions. Opening the dialog still inherits workspace colors and limits. Thumbnails use sampled sections. Check the proof before exporting. Both built-in styles start with the color bar hidden. Enable it manually to keep it visible across style changes.
 
 | Style | Behavior |
 | --- | --- |
@@ -174,7 +205,11 @@ Choose a density style independently of the output dimensions. Opening the dialo
 | Residual analysis | C shows raw B − A. All panels share a palette and limits and bypass AGC. Optional residual enhancement gives C its own symmetric P98 range. [Example](assets/residual-example.png) |
 | My templates | Save, update, rename and delete local styles. The two most recently used appear beside the built-in styles. |
 
-Multi-panel figures use standalone letters such as (a) and (b). Clear C = B − A in the three-panel layout to select C manually. Residuals require matching shapes, shot indices, dt, dx and ds, with up to eight million samples per panel. Confirm origins, trace order and amplitude units separately.
+The initial layout remains a single panel. Press 按当前对比排版 to arrange renderable sections in workspace order as one panel, 1 × 2, 1 × 3 or 2 × 2. This carries over the slice direction, positions, color map, limits and visible sample ranges. Link the indices for a shared navigation track. Drag a panel onto another in selection mode to swap them with their annotations. Hold Shift while zoomed in.
+
+For a custom residual, choose 选择差值… in a density cell and select the two inputs. The left input is the minuend. With shared limits, 增强残差 gives all computed differences a separate common symmetric P98 scale. Subtraction disables AGC for the whole sheet. Figure projects retain the direction and operand order.
+
+Multi-panel figures use standalone letters such as (a) and (b). Clear C = B − A in the three-panel layout to select C manually. Residuals require matching shapes, slice indices, dt, dx and ds, with up to eight million samples per panel. Confirm origins, trace order and amplitude units separately.
 
 Draw multiple arrows and magnified insets on any density panel. Expand the proof to hide the settings. Drag arrow endpoints or move the entire line. Select a mark to edit color, stroke width and arrowhead size. Move the source and inset independently. Resize the sampled region with its corners, or drag inset corners to change magnification. Choose a rectangle, ellipse or circle and toggle the leader. Magnification ranges from 1.1× to 12×. The source region shrinks if needed to keep the inset inside its panel. [Example](assets/figure-annotations.png)
 
@@ -190,7 +225,7 @@ Colors and amplitude limits (CLim) follow the main view by default. Drag the sli
 
 Press Ctrl+E. Select the figure type under Draw figures, or open Convert data to choose a whole volume or individual slices and [preview the raw values](assets/export-data.png).
 
-For section and wiggle plots, select **1 × 2, 1 × 3 or 2 × 2**. Pick a source and a zero-based shot index S for each panel. For example, choose A/12, B/3, C/12 and A/20. You can also reuse one source throughout. Single traces use the waveform view. Each panel uses its own scale and the selected coordinates. Density plots share amplitude limits by default. Export writes one file without changing the main view. Choose the single-panel layout to return to the active slice.
+For section and wiggle plots, select **1 × 2, 1 × 3 or 2 × 2**. Pick a source and a zero-based shot, receiver or time index for each panel. For example, choose A/12, B/3, C/12 and A/20. You can also reuse one source throughout. Single traces use the waveform view. Each panel uses its own scale and the selected coordinates. Density plots share amplitude limits by default. Export writes one file without changing the main view. Choose the single-panel layout to return to the active slice.
 
 **Share axes** (共享坐标轴) is optional for multi-panel sections and wiggle plots. Panels in the same row can share a vertical axis. A 2 × 2 figure can also share horizontal axes within each column. Tick marks remain on every panel. Titles and numbers appear along the selected outer edges. Each direction requires matching ranges, units and sampling. The preview reports which axes are shared. Saved templates remember the setting.
 
@@ -241,6 +276,13 @@ dist\SeisView\SeisView.exe
 - OpenGL 4.x for the 3D view (if unavailable, slice and waveform views still work and a message is shown in the right panel)
 
 ## Changelog
+
+### v0.8.1 compared with v0.7.8
+
+- Compare four sections in a 2 × 2 grid and browse slices independently in the analysis window.
+- Inspect aligned amplitudes in each plot header and expand the difference statistics on demand.
+- Export spectral curves and regional tables as CSV, save matrices with JSON metadata, or export annotated measurements and three-panel comparisons.
+- Match the workspace layout, swap panels with their annotations and compare multiple residuals on one scale.
 
 ### v0.7.8 compared with v0.6.10
 

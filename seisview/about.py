@@ -35,7 +35,8 @@ def stable_tag(payload):
 
 
 def version_number(tag):
-    return tuple(map(int, tag.removeprefix("v").split(".")))
+    base, _, preview = tag.removeprefix("v").partition(".dev")
+    return (*map(int, base.split(".")), not preview, int(preview or 0))
 
 
 def action(text, callback, name="Link"):

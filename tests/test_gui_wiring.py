@@ -27,6 +27,7 @@ CONTROLLERS = (
 )
 # 控制器自身持有的实例属性（其余 ``self.x`` 必须是本类方法，或 ``self.host``）
 _OWN_ATTRS = {
+    "docking": {"overlay"},
     "display_pipeline": {
         "raw_cache", "panel_cache", "shared_base_cache", "face_clim_cache",
         "base_clims", "clims", "active_clim", "stats", "has_valid_stats", "host",
@@ -74,8 +75,6 @@ class GuiWiringTest(unittest.TestCase):
         self.win = make_window()
 
     def tearDown(self) -> None:
-        for widget in list(self.win._detached):
-            self.win._close_detached(widget, silent=True)
         self.win.close()
         self.win.deleteLater()
         QtTest.QTest.qWait(10)
@@ -167,32 +166,26 @@ class GuiWiringTest(unittest.TestCase):
         finally:
             dlg.close()
 
-    def test_tear_off_creates_floating_panel(self) -> None:
-        """拖出面板：FloatingPanel 的 parent 必须是窗口，否则拉不出独立窗口。"""
-        install(self.win, synthetic_volume())
-        target = self.win.trace_frame
-        stamp = target.size()
-        drag = {
-            "target": target, "size": stamp,
-            "offset": QtCore.QPoint(0, 0),
-            "pinned_holder": None, "layer": None,
-        }
-        outside = self.win.frameGeometry().bottomRight() + QtCore.QPoint(60, 60)
-
-        self.win.docking._tear_off(drag, outside)
-
-        panel = self.win._detached.get(target)
-        self.assertIsNotNone(panel)
-        self.assertTrue(panel.isVisible())
-        self.assertIs(panel.parentWidget(), self.win)
-
-        self.win._close_detached(target)
-        QtTest.QTest.qWait(30)
-        self.assertNotIn(target, self.win._detached)
+    def test_drag_outside_cancels_without_floating_panel(self):
+        w = self.win
+        install(w, synthetic_volume())
+        before, size = w._slots(), w.size()
+        header = w.trace_header
+        w._begin_drag(header, w.trace_frame, header.mapToGlobal(header.rect().center()))
+        w._move_drag(w.work_host.mapToGlobal(QtCore.QPoint(60, 40)))
+        outside = w.frameGeometry().bottomRight() + QtCore.QPoint(60, 60)
+        w._finish_drag(outside)
+        QtTest.QTest.qWait(350)
+        self.assertIsNone(w._drag)
+        self.assertIsNone(w.docking.overlay)
+        self.assertIs(w.trace_frame.window(), w)
+        self.assertEqual(w._slots(), before)
+        self.assertEqual(w.size(), size)
 
     # ---------------------------------------------------------- 一维 / 二维
     def test_2d_disables_3d_button_and_fits_slice(self) -> None:
-        """二维数据：三维键置灰；换数据后窗口按剖面自然尺寸重算，不沿用旧锚点。"""
+        """始终适应数据时，换成二维剖面后重新计算推荐尺寸、禁用三维。"""
+        self.win._size_mode = "auto"
         install(self.win, synthetic_volume())
         self.win.resize(1600, 980)
         QtTest.QTest.qWait(120)

@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import math
-from itertools import combinations
 import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import render, style
+from . import icons, render, style
 from .widgets import ElidedLabel, WheelSafeComboBox
+from .display_pipeline import DisplayPipeline
 from .view2d import FitButton
 from .volume import SLICE_LABELS, face_shape, shared_clim
 
@@ -30,11 +30,13 @@ def grid_mismatch(a, b):
     return ""
 
 
-def difference(a, b):
+def difference(a, b, *, position=None):
     reason = mismatch(a, b)
     if reason:
         raise ValueError(reason)
-    x, y = (d.vol.slice_view(d.mode, d.pos[d.mode]) for d in (a, b))
+    if position is None:
+        position = a.pos[a.mode]
+    x, y = (d.vol.slice_view(d.mode, position) for d in (a, b))
     return x, y, subtract(x, y)
 
 
@@ -43,6 +45,16 @@ def subtract(x, y):
         delta = np.subtract(y, x, dtype=np.float64)
     delta[~np.isfinite(delta)] = np.nan
     return delta
+
+
+def _delta_limits(delta, index):
+    valid = np.abs(delta[np.isfinite(delta)])
+    peak = float(valid.max(initial=0))
+    limits = {1: peak}
+    if index in (2, 3):
+        p99, p95 = np.percentile(valid, (99, 95), overwrite_input=True) if valid.size else (0, 0)
+        limits.update({2: float(p99) or peak, 3: float(p95) or peak})
+    return limits
 
 
 def window_stats(delta, bounds):
@@ -134,17 +146,20 @@ class DifferenceScale(QtWidgets.QWidget):
             self.reset.emit()
 
 
-class DifferencePanel(QtWidgets.QWidget):
+class DifferencePanel(QtWidgets.QFrame):
     """Compare one pair at a time, with one shared sample window."""
 
-    def __init__(self, host, slots):
+    ready = QtCore.Signal(bool)
+
+    def __init__(self, host, slots, navigation=None):
         super().__init__()
         self.setObjectName("Panel")
         self.resize(1080, 550)
         self.slots = tuple(slots)
+        self.navigation = navigation
         self._state = None
         self.arrays = None
-        self.reversed = False
+        self.indices = self.slots[:2]
         self.sources = {i: host.datasets[i] for i in slots}
         self.delta = None
         self._grid = None
@@ -155,28 +170,46 @@ class DifferencePanel(QtWidgets.QWidget):
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(12)
-        top = QtWidgets.QHBoxLayout()
-        layout.addLayout(top)
-        self.pairs = list(combinations(slots, 2))
-        self.pair = QtWidgets.QButtonGroup(self)
-        for index, (i, j) in enumerate(self.pairs):
-            button = QtWidgets.QPushButton(f"{j+1} − {i+1}")
-            button.setObjectName("Toggle")
-            button.setCheckable(True)
-            button.setAutoDefault(False)
-            self.pair.addButton(button, index)
-            button.setChecked(index == 0)
-            top.addWidget(button)
-            button.setVisible(len(self.pairs) > 1)
-        self.swap = QtWidgets.QPushButton("交换顺序")
+        layout.setSpacing(8)
+        self.controls = QtWidgets.QFrame()
+        self.controls.setObjectName("DifferenceControls")
+        self.controls.setStyleSheet("QFrame#DifferenceControls {background:transparent; border:0;}")
+        top = QtWidgets.QHBoxLayout(self.controls)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(7)
+        layout.addWidget(self.controls)
+        self.minuend, self.reference = WheelSafeComboBox(), WheelSafeComboBox()
+        for box, label in ((self.minuend, "被减数"), (self.reference, "参考数据")):
+            box.setAccessibleName(label)
+            box.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            box.setMinimumContentsLength(8)
+            for i in self.slots:
+                box.addItem(style.source_icon(i), "", i)
+            box.setVisible(len(self.slots) > 2)
+            top.addWidget(box, 1)
+            if box is self.minuend:
+                minus = QtWidgets.QLabel("−")
+                minus.setObjectName("Title")
+                minus.setVisible(len(self.slots) > 2)
+                top.addWidget(minus)
+        self.minuend.currentIndexChanged.connect(self._choose)
+        self.reference.currentIndexChanged.connect(self._choose)
+        self.swap = QtWidgets.QPushButton()
+        self.swap.setObjectName("Ghost")
+        self.swap.setAccessibleName("交换相减顺序")
+        self.swap.setToolTip("交换相减顺序")
+        self.swap.setIcon(QtGui.QIcon(icons.swap(17, style.TEXT)))
+        self.swap.setFixedSize(34, 30)
         self.swap.setAutoDefault(False)
         self.swap.clicked.connect(self._swap)
-        top.addWidget(self.swap)
         self.heading = ElidedLabel(tip_if_elided=True)
         self.heading.setTextFormat(QtCore.Qt.PlainText)
-        self.heading.setObjectName("Title")
+        self.heading.setObjectName("SourceName")
+        self.heading.setAlignment(QtCore.Qt.AlignCenter)
+        self.heading.setVisible(len(self.slots) == 2)
         top.addWidget(self.heading, 1)
+        top.addWidget(self.swap)
+        top.addSpacing(12)
         top.addWidget(QtWidgets.QLabel("差值色限"))
         self.preset = WheelSafeComboBox()
         self.preset.setAccessibleName("差值色限模式")
@@ -193,7 +226,7 @@ class DifferencePanel(QtWidgets.QWidget):
         self.limit.setAccessibleName("差值色限")
         self.limit.setToolTip("输入正数设置对称色限，清空复位")
         self.limit.setClearButtonEnabled(True)
-        self.limit.setFixedWidth(138)
+        self.limit.setFixedWidth(130)
         self.limit.editingFinished.connect(self._apply_limit)
         self.limit.textChanged.connect(self._limit_changed)
         top.addWidget(self.limit)
@@ -208,14 +241,26 @@ class DifferencePanel(QtWidgets.QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(12)
         self.views, self.images, self.labels = [], [], []
-        self.plots = []
+        self.plots, self.amplitudes = [], []
         for _ in range(3):
             col = QtWidgets.QVBoxLayout()
+            col.setSpacing(3)
             row.addLayout(col, 1)
+            header = QtWidgets.QHBoxLayout()
+            col.addLayout(header)
             label = ElidedLabel()
             label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             label.setObjectName("SourceName")
-            col.addWidget(label)
+            header.addWidget(label, 1)
+            value = QtWidgets.QLabel()
+            value.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            # Empty labels and numbers have different Qt size hints. Reserve
+            # the same row on all plots, including the first hover after a seek.
+            value.setFixedSize(value.fontMetrics().horizontalAdvance("-8.88888e-108")+6,
+                               value.fontMetrics().height()+3)
+            value.setAccessibleName("光标位置的振幅")
+            header.addWidget(value)
+            self.amplitudes.append(value)
             self.labels.append(label)
             plot = pg.PlotWidget(background=style.GL_BG)
             col.addWidget(plot, 1)
@@ -262,57 +307,99 @@ class DifferencePanel(QtWidgets.QWidget):
         center.addWidget(self.align, 0, QtCore.Qt.AlignHCenter)
         center.addStretch()
 
-        self.readout = QtWidgets.QLabel()
-        self.readout.setTextFormat(QtCore.Qt.PlainText)
-        self.readout.setStyleSheet(f"background:{style.CARD}; border-radius:5px; padding:9px 11px;")
-        layout.addWidget(self.readout)
-        self.alignment_note = QtWidgets.QLabel("按索引对齐，未核验物理原点、道序和振幅单位。")
-        self.alignment_note.setObjectName("Hint")
-        layout.addWidget(self.alignment_note)
-        bottom = QtWidgets.QHBoxLayout()
-        self.stats = QtWidgets.QLabel()
-        self.stats.setWordWrap(True)
-        self.stats.setToolTip("按当前视窗覆盖的原始采样格统计，忽略非有限值。")
+        # The analysis dialog places this row beside Export. Standalone panels
+        # retain it below the plots. Only an explicit expansion takes plot space.
+        self.footer = QtWidgets.QFrame()
+        self.footer.setObjectName("DifferenceFooter")
+        self.footer.setStyleSheet("QFrame#DifferenceFooter {background:transparent; border:0;}")
+        bottom = QtWidgets.QHBoxLayout(self.footer)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(12)
         self.summary = QtWidgets.QLabel()
-        self.summary.setToolTip(self.stats.toolTip())
+        self.summary.setToolTip("按当前视窗统计原始差值，忽略非有限值")
         self.detail = QtWidgets.QPushButton("统计详情")
+        self.detail.setObjectName("Toggle")
         self.detail.setCheckable(True)
         self.detail.setAutoDefault(False)
-        self.detail.toggled.connect(self.stats.setVisible)
-        self.detail.toggled.connect(self.summary.setHidden)
-        self.stats.hide()
-        bottom.addWidget(self.summary, 1)
-        bottom.addWidget(self.stats, 1)
         bottom.addWidget(self.detail)
+        bottom.addWidget(self.summary)
+        self.readout = ElidedLabel()
+        self.readout.setObjectName("Hint")
+        bottom.addWidget(self.readout, 1)
+        self.alignment_note = QtWidgets.QLabel("按索引对齐")
+        self.alignment_note.setObjectName("Hint")
+        self.alignment_note.setToolTip("未核验物理原点、道序和振幅单位")
+        bottom.addWidget(self.alignment_note)
+        self.details = QtWidgets.QFrame()
+        self.details.setObjectName("DifferenceDetails")
+        self.details.setStyleSheet(f"QFrame#DifferenceDetails {{background:{style.CARD};border-radius:5px;}}")
+        details = QtWidgets.QHBoxLayout(self.details)
+        details.setContentsMargins(10, 6, 10, 6)
+        self.stats = QtWidgets.QLabel()
+        self.stats.setWordWrap(True)
         self.scale = QtWidgets.QLabel()
         self.scale.setObjectName("Hint")
-        bottom.insertWidget(2, self.scale)
-        layout.addLayout(bottom)
-        self.pair.idToggled.connect(self._pair_toggled)
+        details.addWidget(self.stats, 1)
+        details.addWidget(self.scale)
+        layout.addWidget(self.details)
+        layout.addWidget(self.footer)
+        self.detail.toggled.connect(self._show_stats)
+        self._show_stats(False)
         self._select()
 
-    def sync(self):
+    def _show_stats(self, expanded):
+        self.details.setVisible(expanded)
+        self.stats.setVisible(expanded)
+        self.summary.setHidden(expanded)
+        self.detail.setText("收起详情" if expanded else "统计详情")
+
+    def clear_probe(self):
+        self.readout.setText("")
+        for value in self.amplitudes:
+            value.clear()
+
+    def sync(self, *, entering=False):
         if self._state != self._signature():
             self._select()
-        elif self.arrays is not None:
-            self._sync_colors()
+            return
+        if self.arrays is None:
+            if entering and self.navigation:
+                self.navigation.suspend()
+            return
+        if self.navigation:
+            ds = self.sources[self.indices[0]]
+            if self.navigation.position(ds, ds.mode) != self.position:
+                self._select()
+                return
+            if entering:
+                self.navigation.bind(ds, ds.mode)
+        self._sync_colors()
 
     def _signature(self):
         return tuple((id(d.vol), d.mode, d.pos[d.mode], d.vol.dt, d.vol.dx, d.vol.ds,
                       d.vol.meta.get("geometry_known"), d.display_name) for d in self.sources.values())
 
     def _swap(self):
-        self.reversed = not self.reversed
+        self.indices = self.indices[::-1]
+        self._select()
+
+    def _choose(self):
+        i, j = self.reference.currentData(), self.minuend.currentData()
+        if i == j:
+            self._swap()
+            return
+        self.indices = i, j
         self._select()
 
     def _pair_labels(self):
-        for k, (i, j) in enumerate(self.pairs):
-            if self.reversed:
-                i, j = j, i
-            btn = self.pair.button(k)
-            btn.setText(f"{j+1} − {i+1}")
-            btn.setToolTip(f"{self.sources[j].display_name} − {self.sources[i].display_name}")
-            btn.setAccessibleName(f"数据 {j+1} 减数据 {i+1}")
+        for box, current in zip((self.reference, self.minuend), self.indices):
+            with QtCore.QSignalBlocker(box):
+                for row, slot in enumerate(self.slots):
+                    ds = self.sources[slot]
+                    box.setItemText(row, f"{slot+1} · {ds.display_name}")
+                    box.setItemData(row, ds.hint, QtCore.Qt.ToolTipRole)
+                box.setCurrentIndex(box.findData(current))
+                box.setToolTip(self.sources[current].hint)
 
     def _focus_custom(self, index):
         if index == 4:
@@ -357,16 +444,11 @@ class DifferencePanel(QtWidgets.QWidget):
             self._manual = value
             self._choose_limit(4, dragging=True)
 
-    def _choose_limit(self, index, dragging=False):
+    def _choose_limit(self, index, dragging=False, rgba=None):
         if self.delta is None:
             return
         if index in (2, 3) and index not in self._limits:
-            valid = np.abs(self.delta[np.isfinite(self.delta)])
-            if valid.size:
-                p99, p95 = np.percentile(valid, (99, 95), overwrite_input=True)
-            else:
-                p99 = p95 = 0
-            self._limits.update({2: float(p99) or self._limits[1], 3: float(p95) or self._limits[1]})
+            self._limits.update(_delta_limits(self.delta, index))
         if index == 4:
             self._manual = self._manual or self.bar.value
             value = self._manual
@@ -388,12 +470,64 @@ class DifferencePanel(QtWidgets.QWidget):
                 self.repaint_timer.start()
         else:
             self.repaint_timer.stop()
-            self._paint_delta()
+            if rgba is None:
+                self._paint_delta()
+            else:
+                self.images[2].setImage(rgba, autoLevels=False)
 
     def _paint_delta(self):
         self.images[2].setImage(render.to_rgba(self.delta, self.cmap, self.bar.levels), autoLevels=False)
 
-    def _sync_colors(self):
+    def preview(self, position, live):
+        """Prepare one aligned frame including its actual color limits and ROI statistics."""
+        if self.arrays is None:
+            return
+        a, b = (self.sources[i] for i in self.indices)
+        x, y = (ds.vol.slice_view(ds.mode, position) for ds in (a, b))
+        settings = self.host._display_settings()
+        shared = self.host._clim
+        raw = any(settings.agc_window_for(ds.mode) is not None for ds in self.sources.values())
+        index, manual = self.preset.currentIndex(), self._manual
+        bounds = self.views[0].viewRange()
+
+        def work(check):
+            delta = subtract(x, y)
+            check()
+            limits = _delta_limits(delta, index)
+            base = shared_clim((x, y), "auto") if raw else None
+            levels = DisplayPipeline.scale_window(base, settings) if raw else shared
+            half = manual if index == 4 else limits.get(index)
+            delta_levels = (-half, half) if half else levels
+            images = []
+            for data, scale in ((x, levels), (y, levels), (delta, delta_levels)):
+                check()
+                images.append(render.to_rgba(data, settings.cmap, scale))
+            check()
+            return delta, limits, base, images, _stats_labels(delta, bounds)
+
+        def publish(frame):
+            if isinstance(frame, Exception):
+                self.readout.setText("暂无法预览")
+                return
+            self.timer.stop()
+            self.clear_probe()
+            self.position = position
+            self.delta, self._limits, self._raw_base, images, labels = frame
+            self.arrays = x, y, self.delta
+            self._colors = None
+            if (settings != self.host._display_settings() or shared != self.host._clim or
+                    (index, manual) != (self.preset.currentIndex(), self._manual)):
+                images = None
+            self._sync_colors(images)
+            if bounds == self.views[0].viewRange():
+                self.summary.setText(labels[0])
+                self.stats.setText(labels[1])
+            else:
+                self._update_stats()
+
+        live.submit(work, publish)
+
+    def _sync_colors(self, images=None):
         """共享主视图的精确上下限。AGC 的显示单位不能用于原始差值。"""
         settings = self.host._display_settings()
         mode = self.sources[self.indices[0]].mode
@@ -414,11 +548,11 @@ class DifferencePanel(QtWidgets.QWidget):
         self.preset.setItemText(0, "原图共享" if raw else "跟随主视图")
         text = f"±{hi:.5g}" if lo == -hi else f"{lo:.5g} … {hi:.5g}"
         label = "原始振幅 · 未用 AGC" if raw else "原图共享"
-        a = self.sources[self.indices[0]]
-        self.scale.setText(f"{SLICE_LABELS[mode]} {a.pos[mode]}    ·    {label} {text}")
-        for img, array in zip(self.images[:2], self.arrays[:2]):
-            img.setImage(render.to_rgba(array, self.cmap, levels), autoLevels=False)
-        self._choose_limit(self.preset.currentIndex())
+        self.scale.setText(f"{SLICE_LABELS[mode]} {self.position}    ·    {label} {text}")
+        for i, img in enumerate(self.images[:2]):
+            rgba = images[i] if images else render.to_rgba(self.arrays[i], self.cmap, levels)
+            img.setImage(rgba, autoLevels=False)
+        self._choose_limit(self.preset.currentIndex(), rgba=images[2] if images else None)
 
     def _read(self, view, point):
         if self.arrays is None or not view.sceneBoundingRect().contains(point):
@@ -427,15 +561,10 @@ class DifferencePanel(QtWidgets.QWidget):
         x, y = math.floor(p.x()), math.floor(p.y())
         if not (0 <= y < self.delta.shape[0] and 0 <= x < self.delta.shape[1]):
             return
-        a, b, delta = (z[y, x] for z in self.arrays)
-        i, j = self.indices
-        self.readout.setText(f"{self.axes[0]} {x}    {self.axes[1]} {y}        "
-                             f"数据 {i+1}    {a:.6g}        数据 {j+1}    {b:.6g}        "
-                             f"差值 ({j+1} − {i+1})    {delta:.6g}")
-
-    def _pair_toggled(self, index, checked):
-        if checked:
-            self._select()
+        self.readout.setText(f"{self.axes[0]}  {x}     {self.axes[1]}  {y}")
+        for item, data in zip(self.amplitudes, self.arrays):
+            value = data[y, x]
+            item.setText(f"{value:.6g}" if np.isfinite(value) else "—")
 
     def _align_pair(self):
         # The first displayed panel is the reference even after swapping.
@@ -460,20 +589,11 @@ class DifferencePanel(QtWidgets.QWidget):
         self.timer.stop()
         self.repaint_timer.stop()
         self._pair_labels()
+        self.clear_probe()
         self._state = self._signature()
         self.delta = None
         self.arrays = None
-        self.scale.clear()
-        self.readout.hide()
-        self.stats.clear()
-        self.summary.clear()
-        self.detail.hide()
-        for img in self.images:
-            img.clear()
-        i, j = self.pairs[self.pair.checkedId()]
-        if self.reversed:
-            i, j = j, i
-        self.indices = i, j
+        i, j = self.indices
         a, b = self.sources[i], self.sources[j]
         operation = f"数据 {j+1} − 数据 {i+1}"
         formula = f"{j+1} · {b.display_name}  −  {i+1} · {a.display_name}"
@@ -485,6 +605,16 @@ class DifferencePanel(QtWidgets.QWidget):
         self.align.setVisible(not reason and different_slice)
         self.alignment_note.setVisible(bool(a.path or b.path) and not reason and not different_slice)
         if reason or different_slice:
+            self.ready.emit(False)
+            self.scale.clear()
+            self.detail.setChecked(False)
+            self.stats.clear()
+            self.summary.clear()
+            self.detail.hide()
+            for img in self.images:
+                img.clear()
+            if self.navigation:
+                self.navigation.suspend()
             self.preset.setEnabled(False)
             self.limit.setEnabled(False)
             self.pages.setCurrentIndex(1)
@@ -496,21 +626,20 @@ class DifferencePanel(QtWidgets.QWidget):
                                 + message)
             return
 
-        self.arrays = arrays = difference(a, b)
+        self.position = self.navigation.bind(a, a.mode) if self.navigation else a.pos[a.mode]
+        self.arrays = arrays = difference(a, b, position=self.position)
         self.delta = arrays[2]
         rows, cols = self.delta.shape
         self._raw_base = self._colors = None
-        self._limits = {1: float(np.max(np.abs(self.delta[np.isfinite(self.delta)]), initial=0))}
+        self._limits = _delta_limits(self.delta, self.preset.currentIndex())
         self.preset.setEnabled(True)
         self.limit.setEnabled(True)
-        self.readout.setText("悬停查看同一位置的原始振幅与差值    ·    滚轮缩放，拖动平移，双击复位")
-        self.readout.show()
         xlabel, ylabel = {"shot": ("检波点", "时间"), "recv": ("炮点", "时间"),
                           "time": ("检波点", "炮点")}[a.mode]
         self.axes = (xlabel, "采样点" if ylabel == "时间" else ylabel)
         titles = (f"数据 {i+1}    {a.display_name}", f"数据 {j+1}    {b.display_name}",
                   f"差值    {operation}")
-        grid = (a.mode, a.pos[a.mode], a.vol.shape, a.vol.dt, a.vol.dx, a.vol.ds)
+        grid = (a.mode, a.vol.shape, a.vol.dt, a.vol.dx, a.vol.ds)
         self.pages.setCurrentIndex(0)
         self.fit_button.set_home(((0, cols), (0, rows)))
         self.detail.show()
@@ -522,8 +651,9 @@ class DifferencePanel(QtWidgets.QWidget):
                 plot.setLabel("bottom", xlabel + "索引", color=style.TEXT_DIM)
                 plot.setLabel("left", ylabel + "索引", color=style.TEXT_DIM)
                 vb.setLimits(xMin=0, xMax=cols, yMin=0, yMax=rows, minXRange=1, minYRange=1)
-            for label, slot in zip(self.labels, self.indices):
+            for label, value, slot in zip(self.labels, self.amplitudes, self.indices):
                 label.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
+                value.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
                 label.setToolTip(self.sources[slot].hint)
             self._sync_colors()
         finally:
@@ -533,6 +663,7 @@ class DifferencePanel(QtWidgets.QWidget):
             self.reset()
         self.timer.stop()
         self._update_stats()
+        self.ready.emit(True)
 
     def _sync_range(self, source, bounds, *_):
         if self._syncing or self.delta is None:

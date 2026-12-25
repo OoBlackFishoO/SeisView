@@ -17,7 +17,8 @@ LINE_STYLES = [("实线", "solid"), ("虚线", "dash"),
                ("点线", "dot"), ("点划线", "dashdot")]
 DEFAULT_LINE_STYLES = [("#111827", "solid"),
                        ("#D62828", "solid"),
-                       ("#1D4ED8", "dash")]
+                       ("#1D4ED8", "dash"),
+                       ("#15803D", "dashdot")]
 
 FONT_FAMILIES = ("Arial", "Times New Roman", "DejaVu Sans")
 

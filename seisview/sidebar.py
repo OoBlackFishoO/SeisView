@@ -8,7 +8,7 @@ import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, style
-from .dataset_service import MAX_DATASETS
+from .models import MAX_DATASETS
 from .layout_config import KEY_PAIR, PANEL_ORDER
 from .volume import SLICE_LABELS
 from .preferences import PreferencesDialog
@@ -46,6 +46,8 @@ class SidebarController:
 
     def _visible_groups(self):
         keys = self.host._rail_keys
+        if len(self.host.datasets) == 1 and "data" in keys:
+            keys = [k for k in keys if k != "compare"]
         if self.host.datasets and not self.host.compare_plan().modes:
             return [k for k in keys if k not in ("cut", "density")]
         return keys
@@ -55,6 +57,13 @@ class SidebarController:
         if not hasattr(self.host, "left_empty_hint"):
             return
         keys = self._visible_groups()
+        h = self.host
+        single = len(h.datasets) == 1 and "data" in keys
+        # Keep a single action and preserve the comparison card's expanded state.
+        layout = h.cards["data" if single else "compare"].body
+        if layout.indexOf(h.btn_add) < 0:
+            layout.insertWidget(1 if single else 2, h.btn_add)
+            h.btn_add.setVisible(len(h.datasets) < MAX_DATASETS)
         for key, card in self.host.cards.items():
             card.setVisible(key in keys)
         self.host.left_empty_hint.setText("当前数据仅有单道。" if self.host._rail_keys else
@@ -81,8 +90,7 @@ class SidebarController:
         h = self.host
         h._settings.sync()
         original = h._theme_key, h._compact
-        dlg = PreferencesDialog(h.GROUP_ORDER, h.GROUP_TITLES, h._rail_keys,
-                                follow_layout=h._follow_layout, parent=h)
+        dlg = PreferencesDialog(h.GROUP_ORDER, h.GROUP_TITLES, h._rail_keys, parent=h)
         try:
             if dlg.exec() != QtWidgets.QDialog.Accepted:
                 self.set_appearance(*original)
@@ -93,8 +101,10 @@ class SidebarController:
                 h._active_group = None
             h._sync_left_empty_hint()
             h._sync_rail()
-            resize = dlg.follow_layout() and not h._follow_layout
-            h._follow_layout = dlg.follow_layout()
+            previous_mode = h._size_mode
+            h._size_mode = dlg.window_mode.currentData()
+            if h._size_mode != previous_mode:
+                h._user_size = None
             if _PERSIST_UI:
                 h._settings.setValue("startup/animate", dlg.animate.isChecked())
                 h._settings.setValue("startup/always_new", dlg.repeat.currentData())
@@ -115,7 +125,9 @@ class SidebarController:
                 else:
                     h._save_ui_state()
                     h.status.setText("设置已保存。")
-            if resize:
+            if dlg.reset_size.isChecked():
+                h._restore_recommended_size()
+            elif previous_mode != h._size_mode and h._follow_layout:
                 h._relayout_content(animate=False)
         finally:
             dlg.deleteLater()
@@ -449,7 +461,7 @@ class SidebarController:
             wave += " · 归一化"
         put("wave", wave)
         cnt = len(self.host.datasets)
-        put("compare", f"{cnt}/{MAX_DATASETS}" + (
+        put("compare", "" if cnt < 2 else f"{cnt}/{MAX_DATASETS}" + (
             " · 已同步" if cnt > 1 and self.host.chk_sync.isChecked() else ""))
 
     def _load_ui_state(self) -> None:
@@ -490,7 +502,8 @@ class SidebarController:
         if self.host._theme_key == "deepblue" and not s.contains("ui/compact_controls"):
             self.host._theme_key = style.DEFAULT_THEME
         # 窗口大小是否跟随右侧排版自动调整（默认开）
-        self.host._follow_layout = bool(s.value("ui/follow_layout", True, type=bool))
+        fallback = "smart" if s.value("ui/follow_layout", True, type=bool) else "fixed"
+        self.host._size_mode = s.value("ui/window_mode", fallback, type=str)
         # 默认布局，旧配置曾用三视图预设的存在与否控制导入行为。
         self.host._reset_layout_defaults()
         raw = str(s.value("ui/default3", "", type=str))
@@ -540,7 +553,7 @@ class SidebarController:
             "1" if self.host.cards[k].is_expanded() else "0" for k in self.host.GROUP_ORDER))
         s.setValue("ui/rail_keys", ",".join(k for k in self.host.GROUP_ORDER
                                             if k in self.host._rail_keys))
-        s.setValue("ui/follow_layout", bool(self.host._follow_layout))
+        s.setValue("ui/window_mode", self.host._size_mode)
         s.setValue("ui/show_3d_on_open", self.host._show_3d_on_open)
         s.setValue("ui/default3", self.host._default3_key)
         s.setValue("ui/default3_order", ",".join(self.host._default3_order))
@@ -626,8 +639,6 @@ class SidebarController:
         self.host._sync_trace_legend(force=True)
         if self.host.view3d is not None:
             self.host.view3d.restyle()
-        for win in list(self.host._detached.values()):
-            win.restyle()
         # 切片图是按当时的底色烘进 RGBA 的，缓存作废重画一遍
         if self.host.datasets:
             self.host.tools.sync_source()
@@ -700,7 +711,7 @@ class SidebarController:
 
         # 侧边栏收起不是“空间不足”，不该让工作区去吸收它让出的宽度：
         # 总窗口等量反向变化，右侧各块维持原来的像素尺寸。
-        can_resize_window = not (self.host.isFullScreen() or self.host.isMaximized())
+        can_resize_window = self.host._follow_layout and not (self.host.isFullScreen() or self.host.isMaximized())
         if can_resize_window:
             avail = (self.host.screen() or QtGui.QGuiApplication.primaryScreen())
             max_w = (avail.availableGeometry().width() if avail is not None else 10 ** 6)

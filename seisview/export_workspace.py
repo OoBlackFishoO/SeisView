@@ -5,7 +5,7 @@ from PySide6 import QtCore, QtWidgets
 
 from . import style
 from .montage import LAYOUTS
-from .volume import shared_clim
+from .volume import shared_clim, face_shape, can_render_face
 
 
 def action(text):
@@ -201,8 +201,11 @@ class ShotSheet(QtWidgets.QWidget):
         self.shapes = QtWidgets.QButtonGroup(self)
         self.controls = QtWidgets.QWidget()
         self.fields = []
-        row = QtWidgets.QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
+        self.previous = [0]*4
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        row = QtWidgets.QHBoxLayout()
+        outer.addLayout(row)
         row.addWidget(QtWidgets.QLabel("排版"))
         for i, name in enumerate(("单图", "1 × 2", "1 × 3", "2 × 2")):
             btn = action(name)
@@ -210,6 +213,13 @@ class ShotSheet(QtWidgets.QWidget):
             self.shapes.addButton(btn, i)
             row.addWidget(btn, 1)
             btn.setChecked(i == 0)
+        self.match = QtWidgets.QPushButton("按当前对比排版")
+        self.match.setObjectName("Ghost")
+        self.match.setAutoDefault(False)
+        self.match.clicked.connect(lambda: self.inherit())
+        outer.addWidget(self.match)
+        self.screen_limits = None
+        self.single = None
         self.shapes.idToggled.connect(self._layout_changed)
         from .widgets import MarkedCheckBox
         self.share_axes = MarkedCheckBox("共享坐标轴")
@@ -220,31 +230,65 @@ class ShotSheet(QtWidgets.QWidget):
         self.delta.setToolTip("同炮、同网格相减，三图均不使用 AGC")
         self.delta.toggled.connect(lambda _: self.changed.emit())
         self.enhance = MarkedCheckBox("增强残差")
-        self.enhance.setToolTip("仅将 C 的色限改为残差的对称 P98")
+        self.enhance.setToolTip("全部残差共用一组对称 P98 色限")
         self.enhance.toggled.connect(lambda _: self.changed.emit())
 
-        grid = QtWidgets.QGridLayout(self.controls)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(7)
+        from .widgets import PlayheadTrack
+        stack = QtWidgets.QVBoxLayout(self.controls)
+        stack.setContentsMargins(0, 0, 0, 0)
+        top = QtWidgets.QHBoxLayout()
+        self.direction = combo_type()
+        for label, mode in (("共炮点", "shot"), ("共检波点", "recv"), ("时间切片", "time")):
+            self.direction.addItem(label, mode)
+        self.direction.currentIndexChanged.connect(self._direction)
+        top.addWidget(self.direction, 1)
+        self.linked = MarkedCheckBox("同步炮号")
+        self.linked.toggled.connect(self._link)
+        top.addWidget(self.linked)
+        stack.addLayout(top)
+        grid = self.grid = QtWidgets.QGridLayout()
+        grid.setSpacing(6)
+        stack.addLayout(grid)
+        self.nav = QtWidgets.QWidget()
+        line = QtWidgets.QHBoxLayout(self.nav)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.common = spin_type()
+        self.common.setAccessibleName("同步位置")
+        self.common.setKeyboardTracking(False)
+        line.addWidget(self.common)
+        self.track = PlayheadTrack()
+        for symbol, step in (("‹", -1), ("›", 1)):
+            btn = QtWidgets.QPushButton(symbol)
+            btn.setObjectName("Ghost")
+            btn.setAutoDefault(False)
+            btn.setFixedWidth(30)
+            btn.clicked.connect(lambda _, step=step: self.common.stepBy(step))
+            line.addWidget(btn)
+            if step < 0:
+                line.addWidget(self.track, 1)
+        self.track.seek.connect(self.common.setValue)
+        self.track.seekFinished.connect(self.common.setValue)
+        self.common.valueChanged.connect(lambda v: self.fields[0][2].setValue(v))
+        stack.addWidget(self.nav)
         diff = QtWidgets.QHBoxLayout()
         diff.addWidget(self.share_axes)
         diff.addWidget(self.delta)
         diff.addWidget(self.enhance)
         diff.addStretch()
-        grid.addLayout(diff, 4, 0)
+        stack.addLayout(diff)
         from .panel_links import Links
         self.links = Links(self)
         self.link_button = QtWidgets.QPushButton("联动与范围…")
         self.link_button.setObjectName("Ghost")
         self.link_button.setAutoDefault(False)
         self.link_button.clicked.connect(self.links.edit)
-        grid.addWidget(self.link_button, 5, 0)
+        stack.addWidget(self.link_button)
         for n, letter in enumerate("ABCD"):
             cell = QtWidgets.QWidget()
             line = QtWidgets.QHBoxLayout(cell)
             line.setContentsMargins(0, 0, 0, 0)
             line.setSpacing(5)
-            mark = QtWidgets.QLabel(letter)
+            mark = QtWidgets.QLabel(f"({letter.lower()})")
             mark.setObjectName("Value")
             line.addWidget(mark)
             source = combo_type()
@@ -254,6 +298,9 @@ class ShotSheet(QtWidgets.QWidget):
                 name = dialog._entries[k]["display_name"]
                 source.addItem(style.source_icon(k), f"{k+1}  {name}", k)
                 source.setItemData(source.count()-1, dialog._entries[k]["hint"], QtCore.Qt.ItemDataRole.ToolTipRole)
+            if len(self.eligible) > 1:
+                source.insertSeparator(source.count())
+                source.addItem("选择差值…", "choose")
             line.addWidget(source, 1)
             shot = spin_type()
             shot.setAccessibleName(f"{letter} 炮索引")
@@ -269,26 +316,230 @@ class ShotSheet(QtWidgets.QWidget):
             shot.valueChanged.connect(lambda _, n=n: self._shot_changed(n))
         self.controls.hide()
 
+    @property
+    def mode(self):
+        return self.direction.currentData()
+
+    @property
+    def symbol(self):
+        return {"shot": "S", "recv": "R", "time": "T"}[self.mode]
+
+    def set_operands(self, n, k, other=None):
+        combo = self.fields[n][1]
+        if other is None:
+            combo.setCurrentIndex(combo.findData(k))
+            return
+        value = f"{k}-{other}"
+        if combo.findData(value) < 0:
+            before = combo.findData("choose")
+            if before > len(self.eligible)+1:
+                with QtCore.QSignalBlocker(combo):
+                    combo.setCurrentIndex(combo.findData(k))
+                    combo.removeItem(before-1)
+            row = combo.findData("choose")
+            combo.insertItem(row, f"差值  {k+1} − {other+1}", value)
+            names = " − ".join(self.d._entries[i]["display_name"] for i in (k, other))
+            combo.setItemData(row, names, QtCore.Qt.ToolTipRole)
+        combo.setCurrentIndex(combo.findData(value))
+
+    def _choose_difference(self, n):
+        from .widgets import WheelSafeComboBox
+        from .quality import grid_mismatch
+        dlg = QtWidgets.QDialog(self.d)
+        dlg.setWindowTitle(f"子图 ({'abcd'[n]}) · 选择差值")
+        stack = QtWidgets.QVBoxLayout(dlg)
+        stack.setContentsMargins(18, 18, 18, 18)
+        stack.setSpacing(14)
+        row = QtWidgets.QHBoxLayout()
+        stack.addLayout(row)
+        first, second = self.operands(n)
+        ref = second if second is not None else next(i for i in self.eligible if i != first)
+        left, right = WheelSafeComboBox(), WheelSafeComboBox()
+        for box, label, current in ((left, "被减数", first), (right, "参考数据", ref)):
+            box.setAccessibleName(label)
+            box.setMinimumWidth(180)
+            box.setMaximumWidth(310)
+            for k in self.eligible:
+                entry = self.d._entries[k]
+                box.addItem(style.source_icon(k), f"{k+1} · {entry['display_name']}", k)
+                box.setItemData(box.count()-1, entry["hint"], QtCore.Qt.ToolTipRole)
+            box.setCurrentIndex(box.findData(current))
+            if box is right:
+                row.addWidget(QtWidgets.QLabel("  −  "))
+            row.addWidget(box)
+        hint = QtWidgets.QLabel()
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        stack.addWidget(hint)
+        buttons = QtWidgets.QDialogButtonBox()
+        buttons.addButton("取消", QtWidgets.QDialogButtonBox.RejectRole).clicked.connect(dlg.reject)
+        apply = buttons.addButton("应用", QtWidgets.QDialogButtonBox.AcceptRole)
+        apply.clicked.connect(dlg.accept)
+        stack.addWidget(buttons)
+
+        def validate():
+            i, j = left.currentData(), right.currentData()
+            reason = "请选择两份不同的数据。" if i == j else grid_mismatch(
+                self.d._entries[i]["vol"], self.d._entries[j]["vol"])
+            hint.setText(reason or "使用同一位置的原始振幅相减，整组关闭 AGC。")
+            apply.setEnabled(not reason)
+
+        for box in (left, right):
+            box.currentIndexChanged.connect(validate)
+        validate()
+        if dlg.exec():
+            self.set_operands(n, left.currentData(), right.currentData())
+        dlg.deleteLater()
+
+    def operands(self, n):
+        value = self.fields[n][1].currentData()
+        if isinstance(value, str):
+            return tuple(map(int, value.split("-")))
+        return value, None
+
+    def calculated(self):
+        return [n for n in range(len(self.cells())) if self.operands(n)[1] is not None]
+
+    def display_mode(self):
+        if self.active():
+            return self.mode
+        if self.single and self.d.content() == "slice_image" and not self.d._scope_all():
+            return self.single[1]
+        return self.d._workspace_mode
+
+    def _direction(self):
+        self.links.windows = [None]*4
+        self.single = None
+        self.screen_limits = None
+        for i in range(len(self.fields)):
+            if self.eligible:
+                self._source(i, initial=True)
+        self.changed.emit()
+
+    def _link(self, checked):
+        self.links.shots = checked
+        self.links.sync()
+        self.edited.emit()
+
+    def navigation(self, maximum, value):
+        self.linked.setText({"shot": "同步炮号", "recv": "同步道号", "time": "同步采样点"}[self.mode])
+        with QtCore.QSignalBlocker(self.linked):
+            self.linked.setChecked(self.links.shots)
+        self.nav.setVisible(self.links.shots)
+        with QtCore.QSignalBlocker(self.common):
+            self.common.setRange(0, maximum)
+            self.common.setSuffix(f" / {maximum}")
+            self.common.setValue(min(value, maximum))
+        self.track.set_range(maximum+1, self.common.value())
+        for _, _, spin in self.fields:
+            spin.setVisible(not self.links.shots)
+
     def _shot_changed(self, n):
         self.links.sync(n)
         self.edited.emit()
 
     def _source(self, n, initial=False):
         _, source, spin = self.fields[n]
-        entry = self.d._entries[source.currentData()]
-        vol = entry["vol"]
-        offset = n//len(self.eligible) if initial else 0
-        current = int(entry["pos"].get("shot", 0))
-        index = (current + offset) % vol.ns if initial else min(spin.value(), vol.ns-1)
-        source.setToolTip(entry["hint"])
-        spin.setToolTip(f"炮索引 0 – {vol.ns-1}")
+        if source.currentData() == "choose":
+            with QtCore.QSignalBlocker(source):
+                source.setCurrentIndex(self.previous[n])
+            self._choose_difference(n)
+            return
+        self.previous[n] = source.currentIndex()
+        k, _ = self.operands(n)
+        entry = self.d._entries[k]
+        count = entry["vol"].slice_index_range(self.mode)
+        current = int(entry["pos"].get(self.mode, 0))
+        index = (current + n//len(self.eligible)) % count if initial else spin.value()
+        source.setToolTip(source.currentData(QtCore.Qt.ToolTipRole))
+        spin.setPrefix(self.symbol + "  ")
+        spin.setAccessibleName(f"{'ABCD'[n]} {self.direction.currentText()}索引")
+        spin.setToolTip(f"索引 0 – {count-1}")
         with QtCore.QSignalBlocker(spin):
-            spin.setRange(0, vol.ns-1)
+            spin.setRange(0, count-1)
             spin.setValue(index)
-            spin.setEnabled(vol.ns > 1)
+            spin.setEnabled(count > 1)
         if not initial:
             self.links.sync()
+            self.enhance.setVisible(self.residual() or bool(self.calculated()))
             self.edited.emit()
+
+    @staticmethod
+    def view_window(view, vol, mode):
+        if not view._shape[0]:
+            return None
+        rows, cols = face_shape(vol, mode)
+        def span(bounds, start, end, count):
+            scale = count / (end-start)
+            a, b = sorted((x-start)*scale for x in bounds)
+            lo = max(0, min(count-2, math.floor(a+1e-6)))
+            return lo, max(lo+1, min(count-1, math.ceil(b-1e-6)-1))
+        x, y = view.viewRange()
+        a, b, c, d = view._extent
+        box = (*span(x, a, b, cols), *span(y, c, d, rows))
+        return None if box == (0, cols-1, 0, rows-1) else box
+
+    def inherit(self, *, slots=None, position=None, mode=None, difference=False):
+        d = self.d
+        host = d.parentWidget()
+        slots = tuple(host.render_slots() if slots is None else slots)
+        mode = mode or host.mode
+        slots = [k for k in slots if k in self.eligible and can_render_face(d._entries[k]["vol"], mode)]
+        if not slots:
+            return
+        self.links.shots = self.links.ranges = False
+        self.links.clim = True
+        self.links.windows, self.links.limits = [None]*4, [None]*4
+        self.single = None
+        self.delta.setChecked(False)
+        self.enhance.setChecked(False)
+        self.direction.setCurrentIndex(self.direction.findData(mode))
+        self.shapes.button(2 if difference else len(slots)-1).setChecked(True)
+        self.delta.setChecked(difference)
+        d.combo_cmap.setCurrentIndex(0)
+        d.levels._reset()
+        levels = []
+        for i, k in enumerate(slots):
+            _, combo, spin = self.fields[i]
+            entry = d._entries[k]
+            combo.setCurrentIndex(combo.findData(k))
+            spin.setValue(entry["pos"][mode] if position is None else position)
+            if mode == host.datasets[k].mode and k < len(host.panels):
+                self.links.windows[i] = self.view_window(host.panels[k].view, entry["vol"], mode)
+            levels.append(tuple(map(float, host._panel_image(k)[1])))
+        if difference:
+            self.links.windows[1] = self.links.windows[0]
+            levels = levels[:1]
+        self.screen_limits = levels[0] if len(set(levels)) == 1 else None
+        if self.screen_limits is None:
+            self.links.clim = False
+            self.links.limits[:len(slots)] = levels
+        if len(slots) == 1:
+            self.single = (slots[0], mode, self.fields[0][2].value(), self.links.windows[0])
+            d.combo_scope.setCurrentIndex(d.combo_scope.findData("active"))
+        else:
+            self.links.shots = len({s for _, s in self.cells()}) == 1
+        self.changed.emit()
+
+    def swap_cells(self, a, b):
+        if a == b or not self.active() or not 0 <= min(a, b) <= max(a, b) < len(self.cells()):
+            return
+        from dataclasses import replace
+        canvas = self.d.studio.canvas
+        marks = [replace(m, panel={a:b, b:a}.get(m.panel, m.panel)) for m in canvas.marks]
+        values = [(self.operands(i), spin.value()) for i, (_, _, spin) in enumerate(self.fields)]
+        for i, j in ((a, b), (b, a)):
+            _, box, spin = self.fields[i]
+            with QtCore.QSignalBlocker(box), QtCore.QSignalBlocker(spin):
+                self.set_operands(i, *values[j][0])
+                self._source(i, initial=True)
+                spin.setValue(values[j][1])
+        for items in (self.links.windows, self.links.limits):
+            items[a], items[b] = items[b], items[a]
+        canvas.sync()
+        canvas.selected = None
+        canvas.commit(marks)
+        self.edited.emit()
 
     def _layout_changed(self, index, checked):
         if checked:
@@ -306,24 +557,42 @@ class ShotSheet(QtWidgets.QWidget):
                 and self.shape() == (1, 3) and self.delta.isChecked())
 
     def enhanced(self):
-        return self.residual() and self.enhance.isChecked()
+        return (self.active() and not self.links.different_limits() and
+                (self.residual() or bool(self.calculated())) and self.enhance.isChecked())
 
     def cells(self):
         rows, cols = self.shape()
         count = 2 if self.residual() else rows * cols
-        return [(src.currentData(), spin.value()) for _, src, spin in self.fields[:count]]
+        return [(self.operands(i)[0], spin.value()) for i, (_, _, spin) in enumerate(self.fields[:count])]
 
     def sync(self):
         self.setVisible(bool(self.eligible) and self.d.content() in ("slice_image", "wiggle_image"))
+        host = self.d.parentWidget()
+        self.match.setVisible(self.d.content() == "slice_image" and hasattr(host, "render_slots")
+                              and bool(host.render_slots()))
         self.controls.setVisible(self.active())
         rows, cols = self.shape()
         if self.residual():
             self.links.windows[1] = self.links.windows[0]
         self.links.sync()
-        self.enhance.setVisible(self.residual())
+        self.enhance.setVisible(self.residual() or bool(self.calculated()))
         self.delta.setVisible(len(self.eligible) >= 2 and self.d.content() == "slice_image" and (rows, cols) == (1, 3))
         for i, (cell, _, _) in enumerate(self.fields):
-            cell.setVisible(i < (2 if self.residual() else rows * cols))
+            combo = self.fields[i][1]
+            if len(self.eligible) >= 2:
+                allow = self.d.content() == "slice_image" and not self.residual()
+                combo.model().item(combo.findData("choose")).setEnabled(allow)
+            square = rows == 2
+            self.grid.addWidget(cell, 2*(i//2) if square else i, i%2 if square else 0, 1, 1 if square else 2)
+            line = cell.layout()
+            spin = self.fields[i][2]
+            if square and line.count() == 3:
+                line.removeWidget(spin)
+                self.grid.addWidget(spin, 2*(i//2)+1, i%2)
+            elif not square and line.count() == 2:
+                self.grid.removeWidget(spin)
+                line.addWidget(spin)
+            cell.setVisible(i < len(self.cells()))
 
 
 class DataReceipt(QtWidgets.QFrame):

@@ -8,7 +8,7 @@
 
 多数据对比
 ----------
-可同时载入最多三份**形状相同**的数据：中间并排出现两块（或三块）剖面面板，
+最多载入四份兼容数据，前三幅剖面并排，四幅剖面用 2 × 2 排列，
 设置面板里的「多数据对比」卡片负责切换当前数据、决定是否同步剖面参数与目标道；
 单道波形面板把各数据源的同一条道用不同颜色叠在一起比较。
 
@@ -33,22 +33,9 @@
 
 入口是工作区**右上角那枚悬浮胶囊**（不占布局高度）：① 单道 ② 剖面 ③ 三维三个图标是
 **纯开关**（亮=在显示、暗=已收起，点一下只做这一件事，含义与当前状态无关）；「⇄」
-在既定方向里翻转先后。默认位置在「窗口设置 → 默认布局」中保存，复位按钮收回浮窗并恢复默认位置。
-快捷键 1/2/3 独看、Tab 循环。也可以直接把面板
-标题行拖到工作区的四条边（右/下 → B，左/上 → A；拖的那块排到可换序的第一位）。
-
-每块的自然尺寸按数据规模估（剖面按切片面的横纵采样数之比、单道是一根扁条、三维取
-剖面宽的 42%）；**总窗口尺寸也跟着排版走**：切组合时按当前排版把各块的自然尺寸沿轴
-相加，窗口一起变大或变小（见 :meth:`MainWindow._fit_window_to_layout`），不会只剩一块
-还被硬撑变形。换摆法时窗口尺寸是**滑过去**的（见 :meth:`_animate_layout_change`），
-不是瞬间跳。两条保险：窗口设置里可以关掉跟随排版；某个组合手动调过的尺寸会被记住。
-
-拖动
-----
-三块面板的标题行左侧都有一个 6 点抓手，按住拖动，结果完全由松手的位置决定：
-落在另一块剖面面板内 → 交换剖面顺序；**贴到工作区的左/右/上/下边** → 按那条边对应的
-分屏方式重新摆一遍（见上）；拖到主窗口之外 → 拉出为**无边框极简窗口**；其它 → 取消。
-浮窗再拖回工作区松手即收回。
+在既定方向里翻转先后。默认位置在「窗口设置 → 默认布局」中保存，复位按钮恢复默认位置。
+快捷键 1/2/3 独看、Tab 循环。拖动面板标题预览布局，组内拖动调整数据顺序。
+松手仅提交有效落点，Esc 取消。拖动调整布局不会改变主窗口尺寸。
 
 拖入文件
 --------
@@ -81,17 +68,18 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from . import APP_NAME, __version__
 from .about import show_about
 from . import icons, loaders, session, style, view2d
-from .workbench import Workbench, welcome, open_button, display_state, apply_display
+from .section_grid import SectionGrid
+from .workbench import SourceTitle, Workbench, welcome, open_button, display_state, apply_display
 from . import instances, tasks
 from .app_state import DisplaySettings, WorkspaceState
-from .dataset_service import MAX_DATASETS, DatasetService, restore_sources
+from .dataset_service import DatasetService, restore_sources
 from .docking import DockingController
 from .display_pipeline import DisplayPipeline
 from .layout_config import CAPSULE_KEY
 from .layout_engine import LayoutEngine
 from .figure_options import DEFAULT_LINE_STYLES
 from .loaders import LoadError
-from .models import Dataset, refresh_names
+from .models import MAX_DATASETS, Dataset, refresh_names
 from .settings_cards import SettingsCards
 from .sidebar import SidebarController
 from .view2d import SlicePanel
@@ -99,7 +87,7 @@ from .view_trace import TraceView
 from .volume import (SLICE_LABELS, SeisVolume, can_render_face, compare_plan,
                      compare_refusal, compare_summary, display_face, face_shape, volume_rank)
 from .workspace import Workspace, pane_header
-from .widgets import (FloatingPanel, FoldCard, ImportIntentDialog,
+from .widgets import (FoldCard, ImportIntentDialog,
                       PanelCapsule, ValueLabel, WheelSafeSpinBox, make_panel, pair_layout)
 
 AXIS_TITLES = {"shot": "炮点 S", "recv": "检波器 R", "time": "时间 T"}
@@ -186,10 +174,10 @@ class MainWindow(QtWidgets.QMainWindow):
         #   _default3_order 三块构图里"可换序那两块"的先后（空 = 内置 three_free_pair）
         #   _pair_defaults  两块构图每组合各自的先后，键 "SR"/"TR"/"ST"（缺 = 内置 PAIR_LAYOUT）
         self._show_3d_on_open = False
+        self._defer_volume = False
         self._default3_key = ""
         self._default3_order: tuple = ()
         self._pair_defaults: dict[str, tuple] = {}
-        self._follow_layout = True         # 窗口大小跟着排版自动调整（窗口设置里可关）
         self._suppress_window_resize = False   # 换摆法时先别动窗口，交给 _animate_layout_change
         self._window_target: tuple[int, int] | None = None    # 最近一次算出的目标窗口尺寸
         self._layout_anim: QtCore.QPropertyAnimation | None = None
@@ -221,13 +209,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._scheme_hook = None            # "跟随系统"时挂上的 colorSchemeChanged 连接
         self._group_anim: QtCore.QVariantAnimation | None = None
         self._group_anim_busy = False       # 批量收放中（外部驱动，单卡动画让位）
-        self._detached: dict[object, FloatingPanel] = {}
         self.panel_holders: list[QtWidgets.QWidget] = []
-        # 拖动中让出原来的槽位，落位提示不改变实际布局。
-        self._drag_vis: set[str] = set()
-        self._preview_state: tuple | None = None
-        self._zone_frozen: tuple | None = None
-
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
         # 刷新键的"绕一圈"动画（见 LayoutEngine._animate_reset_button）
@@ -393,12 +375,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.workspace_state.pair_defaults = value
 
     @property
+    def _size_mode(self):
+        return self.workspace_state.size_mode
+
+    @_size_mode.setter
+    def _size_mode(self, mode):
+        self.workspace_state.size_mode = mode if mode in ("smart", "auto", "fixed") else "smart"
+
+    @property
     def _follow_layout(self):
-        return self.workspace_state.follow_layout
+        return self._size_mode != "fixed"
 
     @_follow_layout.setter
     def _follow_layout(self, value):
-        self.workspace_state.follow_layout = value
+        self._size_mode = "smart" if value else "fixed"
+
+    def _restore_recommended_size(self):
+        self._user_size = None
+        if self.isMaximized() or self.isFullScreen():
+            return
+        previous = self._size_mode
+        try:
+            self._size_mode = "auto"
+            if self.datasets:
+                self._relayout_content(animate=False)
+            else:
+                self._resize_keeping_anchor(*self._default_window_size())
+            self._ensure_on_screen()
+        finally:
+            self._size_mode = previous
 
     @property
     def _window_target(self):
@@ -432,23 +437,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _is_1d(self, value):
         self.workspace_state.is_1d = value
 
-    @property
-    def _detached(self):
-        return self.workspace_state.detached
-
-    @_detached.setter
-    def _detached(self, value):
-        self.workspace_state.detached = value
-
-    @property
-    def _drag_vis(self):
-        return self.workspace_state.drag_vis
-
-    @_drag_vis.setter
-    def _drag_vis(self, value):
-        self.workspace_state.drag_vis = value
-
-
     def _place_window(self) -> None:
         """按目标屏幕的可用区域定初始尺寸与位置。
 
@@ -481,7 +469,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._place_done:
             # 标题栏和边框的尺寸只有 show 之后才拿得到，所以此时再精确校正一次
             self._place_done = True
+            if self.windowHandle():
+                self.windowHandle().screenChanged.connect(self._screen_changed)
             QtCore.QTimer.singleShot(0, self._first_layout)
+
+    def _screen_changed(self, screen):
+        if screen and self.isVisible() and not (self.isMaximized() or self.isFullScreen()):
+            bounds = screen.availableGeometry()
+            frame = self.frameGeometry()
+            if frame.width() > bounds.width() or frame.height() > bounds.height():
+                self._ensure_on_screen()
 
     def _first_layout(self) -> None:
         """窗口真正显示之后再来一遍：此时 splitter 的尺寸才是真实像素，
@@ -688,7 +685,7 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.version_label, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         row.addSpacing(10)
 
-        self.file_label = QtWidgets.QLabel("")
+        self.file_label = SourceTitle("")
         self.file_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                                       QtWidgets.QSizePolicy.Policy.Preferred)
         self.file_label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
@@ -903,9 +900,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # -------------------------------------------------------------- 剖面区
     def _build_slice(self) -> None:
-        """剖面容器：并排若干块（单数据 1 块，对比时 2~3 块）+ 空状态引导。
+        """剖面容器：一行剖面或四图网格+ 空状态引导。
 
-        剖面区在布局树里是一个整体：**组标题行**承担“整块移动 / 拉出 / 换分屏”，
+        剖面区在布局树里是一个整体：**组标题行**承担“整块移动 / 换分屏”，
         对比时组内的每幅剖面只保留“交换数据顺序”的专用抓手。这样三个界面的
         六点抓手都在各自区域的左上角，语义也一致。
         """
@@ -923,17 +920,21 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.slice_header)
         self.slice_frame = wrap
 
-        self.slice_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        self.slice_split.setChildrenCollapsible(False)
-        self.slice_split.setHandleWidth(3)
-        lay.addWidget(self.slice_split, 1)
+        self.section_grid = SectionGrid(self)
+        self.back_to_grid = QtWidgets.QPushButton("返回四图")
+        self.back_to_grid.setObjectName("Link")
+        self.back_to_grid.setStyleSheet("padding: 0 6px;")
+        self.back_to_grid.clicked.connect(self.section_grid.restore)
+        self.back_to_grid.hide()
+        self.slice_head.insertWidget(2, self.back_to_grid)
+        self.slice_split = self.section_grid.rows[0]
+        lay.addWidget(self.section_grid, 1)
         self.slice_wrap = wrap
         hl.addWidget(wrap)
 
     # -------------------------------------------------------------- 单道波形
     def _build_trace(self) -> None:
-        """单道波形容器。外面套一层：面板被拉出去时容器留下占位（尺寸压到 0），
-        这样它在 splitter 里的槽位与顺序都不会因为少了个子控件而错位。"""
+        """容器负责分栏尺寸，内部面板负责显示波形。"""
         holder = QtWidgets.QWidget()
         th = QtWidgets.QVBoxLayout(holder)
         th.setContentsMargins(0, 0, 0, 0)
@@ -965,13 +966,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.trace_values.clicked.connect(lambda: self.tools.show_values(trace=True))
         self.trace_head.addWidget(self.trace_values)
         self.trace_head.addStretch(0)
-        self.trace_head.addSpacing(24)     # 给浮窗右上角那颗"收回"按钮留出位置
         lay2.addWidget(self.trace_header)
         self.trace_view = TraceView()
         lay2.addWidget(self.trace_view, 1)
         th.addWidget(wrap2)
         self.trace_frame = wrap2
-        self._trace_holder_layout = th     # 收回浮窗时把面板放回这里（不是它自己的布局！）
         self.trace_holder = holder
 
     # ------------------------------------------------ 内容面板显隐 + 布局预设
@@ -1086,11 +1085,6 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.focus_action.isChecked():
                 self.focus_action.setChecked(False)
                 return
-            # Esc 优先级：先收浮窗，再退全屏 / 最大化（避免全屏时误退）
-            if self._detached:
-                widget = list(self._detached)[-1]
-                self._close_detached(widget)
-                return
             if self.isFullScreen() or self.isMaximized():
                 normal = self.normalGeometry()
                 self._auto_resize_depth += 1
@@ -1125,37 +1119,11 @@ class MainWindow(QtWidgets.QMainWindow):
         super().keyPressEvent(ev)
 
     # ============================================================== 拖动统一手势
-    # 一个手势、三种结果，全部由"松手的位置"决定，不再需要任何小按钮：
-    #   · 落在另一块剖面面板内 → **交换剖面顺序**（顺序决定叠加波形/单道波形的配色）
-    #   · 落在主窗口之外       → **拉出为极简独立窗口**，落点就是新窗口的位置
-    #   · 其它                 → 取消，面板回到原位
-    # 已经在独立窗口里的面板再拖，就是搬动那个窗口；拖回主窗口松手即收回。
-    # 唯一提示是标题行最左边的 6 点抓手。
     _DRAG_SLOP = 6                       # 小于这个位移算点击，不启动拖动
-
-    # 浮窗最小尺寸：只是"退化尺寸"的兜底（正常情况一律等大搬出去，不做任何缩放）
-    MIN_FLOAT = (160, 120)
-
-    # ---------------------------------------------------------------- 开始 / 移动
-
-    # ---------------------------------------------------------------- 松手
-
-    # ---------------------------------------------------------------- 拉出
-
-
-
-    # ---------------------------------------------------------------- 换序
-
-
-
-    # 拖动时贴着某块剖面面板左右边缘各留一条"感应带"：进感应带 = 插到这个位置，
-    # 进面板主体 = 交换。两种意图各有各的提示，所以窗内**不需要**"离原位多远算
-    # 拉出"这种距离阈值 —— 窗内只会插入/交换，只有拖到窗口外才是拉出。
-    DROP_ZONE = 26
 
     # ---------------------------------------------------------------- 右侧
     def _build_right(self) -> None:
-        """三维容器（同单道波形套一层，拉出后容器留在 splitter 里占位）。
+        """三维面板和视角操作。
 
         原来底部占了四行：一行"定位到面"的说明 + 三个方向按钮 + 「复位视角」+
         四行状态说明。其中三个方向按钮是**纯冗余** —— 在三维体上点某一面、或在左栏
@@ -1177,14 +1145,12 @@ class MainWindow(QtWidgets.QMainWindow):
         v.setSpacing(6)
 
         self.right_header, self.right_head, self.right_title = pane_header("数据体")
-        self.right_head.addSpacing(24)     # 给浮窗右上角那颗"收回"按钮留出位置
         v.addWidget(self.right_header)
         self.right_frame = wrap
-        self._right_holder_layout = hh
 
         card, lay = make_panel()
         self.right_body = card
-        self._right_body_layout = lay       # 收回独立窗口时按这个下标插回去
+        self._right_body_layout = lay
         # **延迟创建三维视图**：打开软件时只建二维界面，省掉 pyqtgraph.opengl
         # 那一秒多的 import。等这块面板真的要显示、或载入三维数据时再建。
         self.view3d = None
@@ -1320,15 +1286,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.focus_action.setChecked(False)
         return self.layout_engine._sync_layout_for_count(*args, **kwargs)
 
-    def _reclaim(self, *args, **kwargs):
-        return self.layout_engine._reclaim(*args, **kwargs)
-
     def reset_panel_layout(self, *args, **kwargs):
         self.focus_action.setChecked(False)
         return self.layout_engine.reset_panel_layout(*args, **kwargs)
-
-    def _reclaim_stray_panels(self, *args, **kwargs):
-        return self.layout_engine._reclaim_stray_panels(*args, **kwargs)
 
     def _sync_panel_chips(self, *args, **kwargs):
         return self.layout_engine._sync_panel_chips(*args, **kwargs)
@@ -1453,15 +1413,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _freeze_content_width(self, *args, **kwargs):
         return self.layout_engine._freeze_content_width(*args, **kwargs)
 
-    # ============================================================ 拖动/浮窗（转发）
-    def _is_detached(self, *args, **kwargs):
-        return self.docking._is_detached(*args, **kwargs)
-
+    # ============================================================ 标题栏拖动
     def _watch_drag(self, *args, **kwargs):
         return self.docking._watch_drag(*args, **kwargs)
-
-    def _toggle_float_maximized(self, *args, **kwargs):
-        return self.docking._toggle_float_maximized(*args, **kwargs)
 
     def _drag_kind(self, *args, **kwargs):
         return self.docking._drag_kind(*args, **kwargs)
@@ -1473,92 +1427,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _move_drag(self, *args, **kwargs):
         return self.docking._move_drag(*args, **kwargs)
 
-    def _update_drop_hint(self, *args, **kwargs):
-        return self.docking._update_drop_hint(*args, **kwargs)
-
-    def _drag_is_reorder(self, *args, **kwargs):
-        return self.docking._drag_is_reorder(*args, **kwargs)
-
-    def _enter_drag_layout(self, *args, **kwargs):
-        return self.docking._enter_drag_layout(*args, **kwargs)
-
-    def _clear_drag_layout(self, *args, **kwargs):
-        return self.docking._clear_drag_layout(*args, **kwargs)
-
-    def _apply_drag_preview(self, *args, **kwargs):
-        return self.docking._apply_drag_preview(*args, **kwargs)
-
-    def _preview_rect_for_drag(self, *args, **kwargs):
-        return self.docking._preview_rect_for_drag(*args, **kwargs)
-
-    def _drop_intent_at(self, *args, **kwargs):
-        return self.docking._drop_intent_at(*args, **kwargs)
-
-    def _visible_excluding(self, *args, **kwargs):
-        return self.docking._visible_excluding(*args, **kwargs)
-
-    def _region_above(self, *args, **kwargs):
-        return self.docking._region_above(*args, **kwargs)
-
-    def _zone_spec(self, *args, **kwargs):
-        return self.docking._zone_spec(*args, **kwargs)
-
-    def _zone_side_at(self, *args, **kwargs):
-        return self.docking._zone_side_at(*args, **kwargs)
-
-    def _layout_anim_running(self, *args, **kwargs):
-        return self.docking._layout_anim_running(*args, **kwargs)
-
-    def _drop_target(self, *args, **kwargs):
-        return self.docking._drop_target(*args, **kwargs)
-
-    def _open_drag_layer(self, *args, **kwargs):
-        return self.docking._open_drag_layer(*args, **kwargs)
-
-    def _panel_snapshot(self, *args, **kwargs):
-        return self.docking._panel_snapshot(*args, **kwargs)
-
     def _finish_drag(self, *args, **kwargs):
         return self.docking._finish_drag(*args, **kwargs)
 
-    def _apply_intent(self, *args, **kwargs):
-        return self.docking._apply_intent(*args, **kwargs)
-
-    def _discard_drag_layer(self, *args, **kwargs):
-        return self.docking._discard_drag_layer(*args, **kwargs)
-
-    def _inside_main_window(self, *args, **kwargs):
-        return self.docking._inside_main_window(*args, **kwargs)
-
-    def _tear_off(self, *args, **kwargs):
-        return self.docking._tear_off(*args, **kwargs)
-
-    def _close_detached(self, *args, **kwargs):
-        return self.docking._close_detached(*args, **kwargs)
-
-    def _restore_detached(self, *args, **kwargs):
-        return self.docking._restore_detached(*args, **kwargs)
-
     def _swap_panel_order(self, *args, **kwargs):
         return self.docking._swap_panel_order(*args, **kwargs)
-
-    def _move_panel_near(self, *args, **kwargs):
-        return self.docking._move_panel_near(*args, **kwargs)
-
-    def _after_order_change(self, *args, **kwargs):
-        return self.docking._after_order_change(*args, **kwargs)
-
-    def _panel_at(self, *args, **kwargs):
-        return self.docking._panel_at(*args, **kwargs)
-
-    def _drop_zone_at(self, *args, **kwargs):
-        return self.docking._drop_zone_at(*args, **kwargs)
-
-    def _highlight_panel(self, *args, **kwargs):
-        return self.docking._highlight_panel(*args, **kwargs)
-
-    def _sync_holder_widths(self, *args, **kwargs):
-        return self.docking._sync_holder_widths(*args, **kwargs)
 
     def eventFilter(self, obj, ev) -> bool:            # noqa: N802 （Qt 接口名）
         return self.docking.event_filter(obj, ev)
@@ -1939,13 +1812,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # 分组与侧栏开合属于工作区偏好，清空数据时保留。
         # ---- 统一收尾
+        self.section_grid.reset_sources()
         self._rebuild_slice_panels()      # 清掉剖面面板，换回"拖文件进来"的引导
         self._sync_panel_chips()
         self._sync_gated_controls()
         self._sync_compare_controls()
         self._after_group_change(reset_scroll=True)
         # 回到刚打开的窗口尺寸；全屏/最大化时保持窗口状态不变
-        if not (self.isFullScreen() or self.isMaximized()):
+        if self._follow_layout and not (self.isFullScreen() or self.isMaximized()):
             w, h = self._default_window_size()
             self._resize_keeping_anchor(w, h)
             self._ensure_on_screen()
@@ -2024,7 +1898,7 @@ class MainWindow(QtWidgets.QMainWindow):
             normalize_traces=self.chk_norm.isChecked(),
         )
 
-    def _refresh_all(self, sync_controls: bool = True) -> None:
+    def _refresh_all(self, sync_controls: bool = True, *, reordered=False) -> None:
         if not self.datasets:
             return
         sources = tuple((id(ds), ds.path, ds.key, ds.vol.name) for ds in self.datasets)
@@ -2034,7 +1908,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # 色标缓存与数据份数对齐（载入 / 追加 / 移除之后都从这里归一）
         self.pipeline.ensure_clim_count(len(self.datasets))
         # 每轮刷新重算一次切片，供叠加/统计复用
-        self.pipeline.invalidate_slices()
+        if not reordered:
+            self.pipeline.invalidate_slices()
         self._sync_panel_slots()              # 先定"哪几块该出现"，再只画看得见的
         self._draw_sections()
         self._refresh_trace()
@@ -2099,18 +1974,10 @@ class MainWindow(QtWidgets.QMainWindow):
         QSplitter 会跳过隐藏的子控件（尺寸按 0 处理），所以隐藏后剩下的那块
         自然铺满，不必手动腾位置。
         """
-        slots = set(self.render_slots())
-        changed = False
-        for k, holder in enumerate(self.panel_holders):
-            want = k in slots
-            if want == holder.isHidden():          # 显隐状态与期望不符
-                holder.setVisible(want)
-                changed = True
-        if changed:
-            self.layout_engine._equalize_slice_panels()
+        self.section_grid.sync(self.render_slots())
 
     def _refresh_panel(self, k: int) -> None:
-        """画第 k 份数据的剖面；对比时三块共用同一套色标窗口。"""
+        """画第 k 份数据的剖面；对比时各块共用同一套色标窗口。"""
         ds = self.datasets[k]
         settings = self._display_settings()
         img, clim = self.pipeline.panel_image(k, self.datasets, settings)
@@ -2129,7 +1996,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # 放行尾等于永远看不见。
         fixed = (len(self.datasets) > 1
                  and ds.vol.slice_index_range(ds.mode) <= 1)
-        title_text = f"{k+1} · {ds.display_name}{'（固定）' if fixed else ''}　{suffix}"
+        title_text = f"{k+1} · {ds.display_name}"
+        if fixed:
+            title_text += "（固定）"
+        elif not (self.chk_sync.isChecked() and ds.mode == self.mode
+                  and ds.pos[ds.mode] == self._shown_pos(self.mode)):
+            title_text += "　" + suffix
         self.panels[k].view.set_slice(
             img, ds.vol.extent_of(ds.mode), settings.cmap, clim,
             xlabel, ylabel,
@@ -2203,9 +2075,7 @@ class MainWindow(QtWidgets.QMainWindow):
         x 值喂给了横线、又用错了轴）。
 
         时间切片上**不画**：它是 (炮号, 道号) 索引平面而不是剖面，标"第几道"
-        没有物理意义。单道面板看不见时也不画，免得指向一个看不见的面板 ——
-        "看不见"既包括在主窗口里被收起，也包括波形区已被拉到独立窗口（那时它
-        仍然看得见，提示线就该留着）。
+        没有物理意义。四图模式下保留定位线，其他模式单道面板看不见时不画。
         """
         if k >= len(self.panels):
             return
@@ -2216,7 +2086,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ds = self.datasets[k]
         vol, mode = ds.vol, ds.mode
         trace_visible = self._effective_shown()["trace"]
-        if mode == "time" or not trace_visible:
+        if mode == "time" or not (trace_visible or self.section_grid.quad):
             panel.view.set_reference(None)
             return
         if mode == "shot":          # 共炮点面：横轴是检波器
@@ -2289,6 +2159,7 @@ class MainWindow(QtWidgets.QMainWindow):
             item = lay.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         if len(self.datasets) <= 1:
             self.trace_legend.setVisible(False)
@@ -2304,8 +2175,12 @@ class MainWindow(QtWidgets.QMainWindow):
             ds = self.datasets[k]
             name = QtWidgets.QLabel()
             name.setTextFormat(QtCore.Qt.PlainText)
-            name.setToolTip(ds.hint)
-            name.setText(f"{k+1} · " + name.fontMetrics().elidedText(ds.display_name, QtCore.Qt.ElideMiddle, 82))
+            if len(self.datasets) == MAX_DATASETS:
+                name.setToolTip(ds.display_name)
+                name.setText(str(k + 1))
+            else:
+                name.setToolTip(ds.hint)
+                name.setText(f"{k+1} · " + name.fontMetrics().elidedText(ds.display_name, QtCore.Qt.ElideMiddle, 82))
             name.setStyleSheet(f"color: {style_pair[0]}; font-size: 11px;")
             lay.addWidget(name)
         self.trace_legend.setVisible(True)
@@ -2361,8 +2236,10 @@ class MainWindow(QtWidgets.QMainWindow):
         count = self._navigation_count()
         self.slice_slider.title.setText(AXIS_TITLES[mode])
         current = min(self._shown_pos(mode), count - 1)
-        self.slice_slider.editor.setFixedWidth(max(85, 45 + 16 * len(str(count))))
-        self.slice_slider.configure(count - 1, current, f"　/{count - 1}")
+        self.slice_slider.configure(count - 1, current, f" / {count - 1}")
+        editor = self.slice_slider.editor
+        # Include the real suffix, font and spin arrows, also at fractional DPI.
+        editor.setFixedWidth(max(85, editor.sizeHint().width() + 8))
         self.playhead.set_range(count, current)
         _x, _y, suffix = vol.axis_labels_of(mode, current)
         self.slice_title.setText(f"剖面　{suffix}")
@@ -2408,6 +2285,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_sync.setEnabled(n > 1)
         self.btn_add.setEnabled(n < MAX_DATASETS)
         self.chk_sync.setVisible(n > 1)
+        self.btn_add.setText("＋ 添加对比数据" if n == 1 else "＋ 添加数据")
         self.btn_add.setVisible(n < MAX_DATASETS)
         if not n:
             self.compare_info.setText("未载入数据。")
@@ -2478,6 +2356,21 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.datasets or not (0 <= index < len(self.datasets)):
             return
         self.tools.flush_seek()
+        if self.section_grid.detail is not None and self.section_grid.detail != index:
+            self.section_grid.show_detail(index)
+            # All four images remain current during detail view. Switching the
+            # active source alone need not read, process and redraw four slices.
+            cached = self.pipeline.panel_cache.get((index, False))
+            if (cached is not None and self.mode == self.datasets[index].mode
+                    and not self._content_shown["right"]):
+                self.active = int(index)
+                self.pipeline.set_stats(cached[0])
+                self._sync_controls()
+                self._refresh_trace()
+                self._update_status()
+                self._update_group_summaries()
+                self._update_face_info()
+                return
         self.active = int(index)
         self.mode_ctl.set_value(self.mode)
         if self._content_shown.get("right"):
@@ -2511,6 +2404,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tools.flush_seek()
         if not self.datasets or key not in self.pos:
             return
+        changed = self.mode != key
         self.mode = key
         if self.chk_sync.isChecked():
             for ds in self.datasets:
@@ -2521,6 +2415,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._ensure_view3d()
         if self.view3d is not None and self._content_shown.get("right"):
             self.view3d.focus_face(key)
+        if changed and self._size_mode == "auto":
+            self._relayout_content(animate=False)
 
     def _navigation_count(self) -> int:
         if not self.chk_sync.isChecked():
@@ -2774,6 +2670,8 @@ class MainWindow(QtWidgets.QMainWindow):
         t = ds.pos["time"] if mode == "time" else row
         raw = vol.data[s, r, t] if 0 <= s < vol.ns and 0 <= r < vol.nr and 0 <= t < vol.nt else np.nan
         amp = f"{raw:+.6g}" if np.isfinite(raw) else "缺失 / 无效"
+        if np.isfinite(raw) and 0 < abs(raw) < .01:
+            amp = f"{raw:+.5e}"
         self.panels[k].set_hover(f"{left}\n{right}\n原值  {amp}")
 
     def _focus_face(self, key: str) -> None:
@@ -2866,10 +2764,12 @@ class MainWindow(QtWidgets.QMainWindow):
             choices.append(Selection.unpack(infos, spec))
         self._import_paths(paths, choices=choices)
 
-    def _import_paths(self, paths: list[str], pick: bool = True, choices=None) -> bool | None:
+    def _import_paths(self, paths: list[str], pick: bool = True, choices=None, *, replace_current=False) -> bool | None:
         """多选时集中核对变量和轴序，单文件沿用原有导入流程。"""
         if not paths:
             return
+        if replace_current and (len(paths) != 1 or not self.datasets or self._import_busy):
+            return False
         if any(Path(p).suffix.lower() == ".svfig" for p in paths):
             if len(paths) > 1:
                 self._error("请单独打开绘图工程", "一次只能打开一个 .svfig 工程。")
@@ -2906,13 +2806,23 @@ class MainWindow(QtWidgets.QMainWindow):
                     return
                 selections = dialog.selections()
                 dialog.deleteLater()
+            self._defer_volume = bool(not self.datasets and len(paths) == MAX_DATASETS
+                                      and self._show_3d_on_open)
             for i, (path, choice) in enumerate(zip(paths, selections)):
                 remaining = list(zip(paths[i+1:], selections[i+1:]))
-                if not self._import_one(path, first=(i == 0), pick=pick, choice=choice, remaining=remaining):
+                if not self._import_one(path, first=(i == 0), pick=pick, choice=choice,
+                                        remaining=remaining, replace_current=replace_current):
                     return False
             return True
         finally:
             self._import_busy = False
+            self._finish_volume_defer()
+
+    def _finish_volume_defer(self):
+        deferred, self._defer_volume = self._defer_volume, False
+        if (deferred and self.datasets and not self.section_grid.quad
+                and "right" in self._available_panels() and not self._content_shown["right"]):
+            self._toggle_content("right")
 
     def _choose_variable(self, path: str, infos: list, ask: bool = True):
         """这次要载入哪个变量。
@@ -2939,7 +2849,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.dataset_service.pick_variable(path, infos)
 
     def _import_one(self, path: str, first: bool = False,
-                    pick: bool = True, choice=None, remaining=()) -> bool:
+                    pick: bool = True, choice=None, remaining=(), replace_current=False) -> bool:
         """导入单个文件：读变量清单 → 选变量 → 轴序 → （有数据时）问对比还是替换 → 装配。
 
         **变量在载入前就选好**：以前是"先载第一个、再在左栏换"，换一次要重读整个文件、
@@ -2999,7 +2909,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.dataset_service._restore_source(snap)
                 self._error("轴序不正确", str(exc))
                 return False
-            intent = self._ask_import_intent(proxy, path, first=first)
+            intent = "replace" if replace_current else self._ask_import_intent(proxy, path, first=first)
             if intent not in ("compare", "replace"):
                 self.dataset_service._restore_source(snap)
                 if intent == "new":
@@ -3278,6 +3188,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
             finally:
                 self.centralWidget().setEnabled(True)
+            self._defer_volume = bool(len(ready) == MAX_DATASETS and self._show_3d_on_open)
             for i, entry, infos, vol in ready:
                 if self.datasets and not compare_plan(
                         [d.vol for d in self.datasets] + [vol]).ok:
@@ -3297,6 +3208,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 if i == saved.active:
                     restored_active = restored
                 restored += 1
+            self._finish_volume_defer()
             if not restored:
                 # 一份都没恢复（文件被移动、或当初没勾"记住轴序"）：得说一句，
                 # 否则用户看到的是"软件起来了但空的"，会以为坏了。
@@ -3322,6 +3234,7 @@ class MainWindow(QtWidgets.QMainWindow):
                       len(saved.entries), "、".join(ds.vol.name for ds in self.datasets))
             return True
         finally:
+            self._defer_volume = False
             self._restoring = False
 
     @staticmethod
@@ -3379,8 +3292,5 @@ class MainWindow(QtWidgets.QMainWindow):
         self._drop_analysis()
         self._remember_session(closing=True)
         self._save_ui_state()          # 记住左栏状态，下次启动照着还原
-        # 先把拉出去的面板收回主窗口：否则它们归独立窗口（主窗口的子对象）所有，
-        # 关窗时被连带销毁，面板的父子关系会处于半清理状态。
-        for widget in list(self._detached):
-            self._close_detached(widget, silent=True)
+        self.docking.cancel(immediate=True)
         super().closeEvent(ev)

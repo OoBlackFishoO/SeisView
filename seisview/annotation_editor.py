@@ -28,6 +28,7 @@ class ProofCanvas(QtWidgets.QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.panels = {}
+        self.swap_from = self.swap_to = None
         self.context = None
         self.history = {}
         self.defaults = {k: Mark(k) for k in ("arrow", "zoom")}
@@ -115,11 +116,13 @@ class ProofCanvas(QtWidgets.QWidget):
         key = None
         if d.content() == "slice_image":
             if d.sheet.active():
-                key = (d.sheet.shape(), tuple(d.sheet.cells()), d.sheet.residual(),
+                key = (d.sheet.shape(), d.sheet.mode, tuple(d.sheet.cells()), d.sheet.residual(),
+                       tuple(d.sheet.operands(i) for i in range(len(d.sheet.cells()))),
                        tuple(d.sheet.links.windows[:len(d.sheet.cells())]))
             else:
                 k = self.studio.source_index if d.dataset_scope() == "all" else None
-                key = self.source_key(k if k is not None else d._active)
+                source = d.sheet.single[0] if d.sheet.single else d._active
+                key = self.source_key(k if k is not None else source)
         viewport_key = (d.content(), d.sheet.shape() if d.sheet.active() else (1, 1))
         if self.viewport_key != viewport_key:
             self.viewport_key = viewport_key
@@ -169,6 +172,7 @@ class ProofCanvas(QtWidgets.QWidget):
         self.tool_changed()
 
     def tool_changed(self):
+        self.swap_from = self.swap_to = None
         self.selected = self.drag = self.panning = None
         self.setCursor(Qt.CrossCursor if self.tool else Qt.ArrowCursor)
         self.update_controls()
@@ -353,6 +357,8 @@ class ProofCanvas(QtWidgets.QWidget):
             if self.selected is not None:
                 m = self.marks[self.selected]
                 self.drag = (m, handle, pos, self.area(m.panel), m)
+            elif self.studio.dialog.sheet.active() and (self.factor <= 1 or event.modifiers() & Qt.ShiftModifier):
+                self.swap_from = self._panel_at(pos)
             elif self.factor > 1:
                 self.panning = (pos, self.pan)
                 self.setCursor(Qt.ClosedHandCursor)
@@ -395,8 +401,16 @@ class ProofCanvas(QtWidgets.QWidget):
         limit = min(12., .95/(bx-ax), .95/(by-ay))
         return replace(m, zoom=clamp(round(scale, 1), 1.1, limit)).fit(aspect)
 
+    def _panel_at(self, pos):
+        count = len(self.studio.dialog.sheet.cells())
+        return next((n for n in self.panels if n < count and self.area(n).contains(pos)), None)
+
     def mouseMoveEvent(self, event):
-        if self.panning:
+        if self.swap_from is not None:
+            self.swap_to = self._panel_at(event.position())
+            self.setCursor(Qt.ClosedHandCursor)
+            self.update()
+        elif self.panning:
             start, origin = self.panning
             self.pan = origin + (event.position()-start)
             self.update()
@@ -420,6 +434,14 @@ class ProofCanvas(QtWidgets.QWidget):
                            Qt.SizeAllCursor if isinstance(handle, str) else Qt.CrossCursor)
 
     def mouseReleaseEvent(self, event):
+        if self.swap_from is not None:
+            a, b = self.swap_from, self._panel_at(event.position())
+            self.swap_from = self.swap_to = None
+            self.unsetCursor()
+            if b is not None:
+                self.studio.dialog.sheet.swap_cells(a, b)
+            self.update()
+            return
         if self.panning:
             start, origin = self.panning
             self.pan = origin + (event.position()-start)
@@ -485,6 +507,9 @@ class ProofCanvas(QtWidgets.QWidget):
             p.fillRect(box, Qt.white)
             p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             p.drawImage(box, self.image)
+            if self.swap_to in self.panels and self.swap_to != self.swap_from:
+                p.setPen(QtGui.QPen(QtGui.QColor("#159bd8"), 3))
+                p.drawRect(self.area(self.swap_to))
             marks = list(self.marks)
             selected = self.selected
             if self.drag:

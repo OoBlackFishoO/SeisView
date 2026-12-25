@@ -139,20 +139,22 @@ class WorkspaceChecks(unittest.TestCase):
         np.testing.assert_equal(dlg.delta, 2)
         dlg.views[2].setRange(xRange=(5, 21), yRange=(20, 80), padding=0)
         for index, expected in ((1, 7), (2, 5)):
-            dlg.pair.button(index).click()
+            dlg.minuend.setCurrentIndex(2)
+            dlg.reference.setCurrentIndex(index-1)
             np.testing.assert_equal(dlg.delta, expected)
             self.assertIn(f"RMS {expected}", dlg.stats.text())
             self.assertIn("960 / 960", dlg.stats.text())
             for view in dlg.views:
                 np.testing.assert_allclose(view.viewRange(), [[5, 21], [20, 80]])
         self.win.datasets[1].vol.dt *= 2
-        dlg.pair.button(0).click()
+        dlg.reference.setCurrentIndex(0)
+        dlg.minuend.setCurrentIndex(1)
         self.assertIsNone(dlg.delta)
         self.assertFalse(dlg.stats.text())
         self.assertIn("dt", dlg.reason.text())
         self.assertTrue(dlg.align.isHidden())
         self.win.datasets[0].path = "test.npy"
-        dlg.pair.button(1).click()
+        dlg.minuend.setCurrentIndex(2)
         self.assertTrue(dlg.align.isHidden())
         self.assertTrue(dlg.alignment_note.isVisible())
         np.testing.assert_equal(dlg.delta, 7)
@@ -223,7 +225,7 @@ class WorkspaceChecks(unittest.TestCase):
         self.assertEqual(w.render_slots(), (0, 2))
         dlg = DifferencePanel(w, w.render_slots())
         self.addCleanup(dlg.close)
-        self.assertTrue(dlg.pair.button(0).isHidden())
+        self.assertTrue(dlg.reference.isHidden())
         self.assertIn("数据 3 − 数据 1", dlg.labels[2].full_text())
         np.testing.assert_equal(dlg.delta, 2)
 

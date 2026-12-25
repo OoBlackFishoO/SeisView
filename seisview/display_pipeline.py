@@ -47,6 +47,19 @@ class DisplayPipeline:
         self.shared_base_cache = None
         self.face_clim_cache.clear()
 
+    def reorder(self, slots, order) -> None:
+        """Move the cached section with its dataset, including full-resolution AGC."""
+        limits = list(self.base_clims)
+        mapping = dict(zip(order, slots))
+        for src, dst in mapping.items():
+            self.base_clims[dst] = limits[src]
+        for cache in (self.raw_cache, self.panel_cache):
+            entries = {(mapping.get(k, k), full): v for (k, full), v in cache.items()}
+            cache.clear()
+            cache.update(entries)
+        self.face_clim_cache.clear()
+        self.shared_base_cache = None
+
     def invalidate_color(self) -> None:
         """只改对比度/色标：切片数组与基准色标保留，只重做上色相关缓存。"""
         self.panel_cache.clear()
@@ -68,7 +81,9 @@ class DisplayPipeline:
         parts = []
         for mode in ("shot", "recv", "time"):
             sl = vol.take_slice(mode, vol.slice_index_range(mode) // 2)
-            parts.append(np.asarray(sl, dtype=np.float32).ravel()[::5])
+            a = np.asarray(sl)
+            sample = a.reshape(-1)[::5] if a.flags.c_contiguous else a.flat[::5]
+            parts.append(np.asarray(sample, dtype=np.float32))
         return np.concatenate(parts) if parts else np.zeros(1, np.float32)
 
     def recompute_base_clim(self, k: int, vol: SeisVolume,

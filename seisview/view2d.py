@@ -131,11 +131,10 @@ class _HoverLabel(QtWidgets.QLabel):
     整块胶囊忽宽忽窄。
     """
 
-    PREFERRED_WIDTH = 190        # 仅作上限参考，实际宽度按内容与面板宽度取小
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self._full = "—"
+        self.setIndent(0)
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft
                           | QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.setText("—")
@@ -146,7 +145,10 @@ class _HoverLabel(QtWidgets.QLabel):
         fm = self.fontMetrics()
         lines = self._full.splitlines() or [""]
         width = max((fm.horizontalAdvance(ln) for ln in lines), default=0)
-        return QtCore.QSize(width + 18, fm.height() * len(lines) + 10)
+        # QSS padding and border are outside the drawable contents rectangle.
+        margins = self.contentsMargins()
+        return QtCore.QSize(width + margins.left() + margins.right() + 6,
+                            fm.lineSpacing() * len(lines) + margins.top() + margins.bottom() + 4)
 
     def minimumSizeHint(self) -> QtCore.QSize:          # noqa: N802
         fm = self.fontMetrics()
@@ -163,7 +165,7 @@ class _HoverLabel(QtWidgets.QLabel):
 
     def _apply_elide(self) -> None:
         # 逐行省略：elidedText 只处理单行，直接喂多行文本会得到一坨错位的东西
-        width = max(0, self.width() - 2)
+        width = max(0, self.contentsRect().width() - 2)
         if width < 20:
             # 还没被定位过（刚建出来、还没悬停过）：原样显示。
             # 否则"0 宽度 → 省略成 ⋯ → 更窄"会自我强化，占位符都显示不出来。
@@ -172,7 +174,7 @@ class _HoverLabel(QtWidgets.QLabel):
             return
         fm = self.fontMetrics()
         shown = "\n".join(
-            fm.elidedText(line, QtCore.Qt.TextElideMode.ElideRight, width)
+            fm.elidedText(line, QtCore.Qt.TextElideMode.ElideMiddle, width)
             for line in self._full.splitlines())
         if shown != self.text():
             self.setText(shown)
@@ -653,8 +655,7 @@ class SlicePanel(QtWidgets.QFrame):
     "哪份数据 + 当前切片"，读数要放"光标处的索引与物理量"，两者的长度互不相干，
     挤在一行里时读数会被长文件名压成 0 宽。
 
-    标题行 ``header`` 是一个独立控件：主窗口在它上面挂**拖动**监听（拉出为独立窗口 /
-    拖到另一块上交换顺序），所以这里不实现任何鼠标逻辑，只负责长这个样子。
+    标题行负责组内数据换序，绘图区仍然使用平移和缩放手势。
     """
 
     picked = QtCore.Signal(int, int)            # (列号, 行号)
@@ -704,6 +705,7 @@ class SlicePanel(QtWidgets.QFrame):
         # 坐标读数**浮在图像右下角**，不进标题行：对比模式下标题要显示数据名与
         # 切片位置，两者挤在一条 200px 的标题行里时读数会被压成 0 宽（一个字都
         # 显示不出来）。沉到图上以后，它与标题互不争抢，还更靠近视线落点。
+        self._hud_left = False
         self.hover = _HoverLabel(self.view)
         self.hover.setObjectName("HoverHud")
         self.hover.setFont(style.mono_font(9))
@@ -748,11 +750,12 @@ class SlicePanel(QtWidgets.QFrame):
         "现在没有坐标"这件事，看不见就是最准确的表达。文本仍置为"—"，
         供需要读取当前状态的地方（含测试）使用。
         """
+        self._hud_left = False
         self.hover.set_full_text("—")
         self.hover.hide()
 
     def _place_hud(self) -> None:
-        """把读数贴在**图像**右下角；面板太窄时先收宽度，绝不越界。"""
+        """优先贴右下角，靠近光标时避让，保留少量回差以免闪动。"""
         if self.view.width() <= 0 or self.view.height() <= 0:
             return
         area = self.view.image_rect()
@@ -761,22 +764,32 @@ class SlicePanel(QtWidgets.QFrame):
         hint = self.hover.sizeHint()
         avail = max(1, area.width() - 2 * self.HUD_MARGIN)
         width = max(1, min(max(hint.width(), self.HUD_MIN_W), avail))
-        height = hint.height()
-        self.hover.resize(width, height)
-        self.hover.move(area.right() - width - self.HUD_MARGIN + 1,
-                        area.bottom() - height - self.HUD_MARGIN + 1)
+        height = min(hint.height(), max(1, area.height() - 2*self.HUD_MARGIN))
+        right = QtCore.QRect(area.right() - width - self.HUD_MARGIN + 1,
+                             area.bottom() - height - self.HUD_MARGIN + 1, width, height)
+        target = QtCore.QRect(right)
+        pointer = self.view._pointer
+        if pointer is not None:
+            point = pointer.toPoint()
+            gap = 22 if self._hud_left else 9
+            self._hud_left = right.adjusted(-gap, -gap, gap, gap).contains(point)
+            if self._hud_left:
+                target.moveLeft(area.left() + self.HUD_MARGIN)
+                if target.adjusted(-6, -6, 6, 6).contains(point):
+                    target.moveTop(area.top() + self.HUD_MARGIN)
+        self.hover.setGeometry(target)
 
     def eventFilter(self, obj, ev) -> bool:                # noqa: N802 （Qt 接口名）
-        """面板尺寸变化时把读数重新贴边（浮层不参与布局，只能自己跟）。"""
-        if obj is self.view and ev.type() == QtCore.QEvent.Type.Resize:
-            self._place_hud()
+        """调整面板时旧坐标已失效，等下次移动鼠标再按新视口取值。"""
+        if obj is self.view and ev.type() == QtCore.QEvent.Type.Resize and not self.hover.isHidden():
+            self.reset_hover()
         return super().eventFilter(obj, ev)
 
     def set_reorder_affordance(self, on: bool) -> None:
         """对比模式才显示“换序”抓手；单数据时这里不该出现第二个六点。
 
         抓手换成 ``⇄`` 图标（而不是六点），明确它只负责交换数据顺序，
-        整块移动/拉出统一由上方「剖面」组标题的六点承担。
+        整块移动统一由上方「剖面」组标题的六点承担。
         """
         if getattr(self, "_reorder_on", None) == bool(on):
             return

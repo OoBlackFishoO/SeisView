@@ -289,7 +289,9 @@ def shared_clim(arrays, mode: str = "auto", value: float = 1.0,
         if a.size == 0:
             continue
         step = max(1, a.size // 50_000)
-        parts.append(a.ravel()[::step])
+        # Transposed sections are common. Avoid retaining a full contiguous
+        # copy of each section just to take a small sample in C order.
+        parts.append(a.reshape(-1)[::step] if a.flags.c_contiguous else a.flat[::step])
     if not parts:
         return (-1.0, 1.0)
     return compute_clim(np.concatenate(parts), mode, value, sigma)

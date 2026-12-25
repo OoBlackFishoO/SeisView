@@ -38,7 +38,7 @@ def preview(key):
 
 
 class PreferencesDialog(QtWidgets.QDialog):
-    def __init__(self, group_order, group_titles, selected, follow_layout=True, parent=None):
+    def __init__(self, group_order, group_titles, selected, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
         root = QtWidgets.QVBoxLayout(self)
@@ -114,9 +114,6 @@ class PreferencesDialog(QtWidgets.QDialog):
         reset.clicked.connect(self.show_all)
         layout.addWidget(reset, 0, QtCore.Qt.AlignLeft)
         layout.addStretch()
-        self.chk_follow = MarkedCheckBox("窗口大小跟随排版自动调整")
-        self.chk_follow.setChecked(follow_layout)
-        layout.addWidget(self.chk_follow)
         self.defaults = SplitDefaultsDialog(parent.layout_default_groups(), self,
                                             show_3d=parent._show_3d_on_open)
         self.initial_layout = self.defaults.choices()
@@ -138,7 +135,26 @@ class PreferencesDialog(QtWidgets.QDialog):
             actions.addWidget(widget)
         repeat_row = QtWidgets.QFormLayout()
         repeat_row.addRow("重复启动时", self.repeat)
+        self.window_mode = WheelSafeComboBox()
+        for label, mode in (("智能适应", "smart"), ("保持当前尺寸", "fixed"), ("始终适应数据", "auto")):
+            self.window_mode.addItem(label, mode)
+        self.window_mode.setCurrentIndex(self.window_mode.findData(parent._size_mode))
+        repeat_row.addRow("主窗口尺寸", self.window_mode)
         actions.addLayout(repeat_row)
+        self.reset_size = MarkedCheckBox("保存时恢复推荐尺寸")
+        actions.addWidget(self.reset_size)
+        explanation = QtWidgets.QLabel()
+        explanation.setObjectName("Hint")
+        explanation.setWordWrap(True)
+        def describe_mode():
+            explanation.setText({
+                "smart": "根据数据和排版调整，手动调整后优先保持你的尺寸。",
+                "fixed": "更换数据或切换布局时，只调整窗口内部的排版。",
+                "auto": "更换数据、剖面方向或排版时，重新计算推荐尺寸。",
+            }[self.window_mode.currentData()])
+        self.window_mode.currentIndexChanged.connect(describe_mode)
+        describe_mode()
+        actions.addWidget(explanation)
         hint = QtWidgets.QLabel("按 Ctrl+N 新建空白窗口，再从「最近」恢复独立工作区。")
         hint.setWordWrap(True)
         hint.setObjectName("Hint")
@@ -210,9 +226,6 @@ class PreferencesDialog(QtWidgets.QDialog):
 
     def selected_keys(self):
         return [k for k, cb in self._checks.items() if cb.isChecked()]
-
-    def follow_layout(self):
-        return self.chk_follow.isChecked()
 
     def accept(self):
         url = self.url.text().strip()

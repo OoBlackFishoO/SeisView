@@ -8,6 +8,9 @@ from pathlib import PureWindowsPath
 from .volume import SLICE_LABELS, SeisVolume
 
 
+MAX_DATASETS = 4
+
+
 def source_hint(path, key):
     if not path:
         return ""

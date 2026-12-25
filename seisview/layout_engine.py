@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from math import log2
+
 from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid as _qt_valid
 
@@ -19,6 +21,26 @@ from .widgets import (LAYOUT_TITLE, THREE_KEYS,
                       pair_layout, three_free_pair)
 
 
+# Logical pixels occupied by the header, axes and margins of a section panel.
+_SECTION_PAD_W, _SECTION_PAD_H = 76, 110
+
+
+def recommended_section_size(rows, cols, count):
+    """Logical pixels per section. Time samples and traces have different units."""
+    count = min(4, max(1, count))
+    # Diminishing returns keep dense or unusually narrow surveys usable.
+    detail = min(1., max(-1., log2(max(rows, 1)/600)/3))
+    shape = min(1., max(-1., log2(max(cols, 1)/max(rows, 1))/4))
+    if count == 1:
+        # Target the plot inside the header, axes and padding. A sample and a
+        # receiver are different units, so bound the aspect ratio at both ends.
+        ratio = max(1., min(1.97, 1.14 + .72*shape))
+        plot_height = round(413 + 75*detail - 56*max(0., shape))
+        return max(478, round(plot_height*ratio)+_SECTION_PAD_W), plot_height+_SECTION_PAD_H
+    width, height = ((550, 500), (445, 515), (550, 305))[count-2]
+    return round(width*(1 + .14*shape + .09*detail)), round(height*(1 - .08*shape + .16*detail))
+
+
 class LayoutEngine:
     """把一个宿主窗口的三块内容面板按预设装进 splitter 树。"""
 
@@ -30,15 +52,8 @@ class LayoutEngine:
         return [k for k in PANEL_ORDER if self.host._content_shown.get(k)]
 
     def _layout_vis(self) -> list:
-        """决定**当前构图**的那份可见集合：几何上真的看得见的那几块。
+        return self._shown_list()
 
-        与 :meth:`_shown_list`（开关状态）不是一个东西 —— 被拉到独立窗口的那块，槽位
-        已经让出来了，构图就该按**剩下的块**重新定。否则把它拖出去后，剩下两块会继续
-        沿用三块构图那棵树和那套尺寸：实测拖出剖面后，两块落在 B 的 0.72/0.28 上，
-        比例与缩略图对不上，看着就不像设计好的那三种两栏构图。
-        """
-        eff = self.host._effective_shown()
-        return [k for k in PANEL_ORDER if eff[k]]
 
     def _layout_key(self) -> str:
         """当前这套排版是"七个具体摆法"里的哪一个（用于面板亮框）。
@@ -124,8 +139,6 @@ class LayoutEngine:
         这个顺序同时是"缩略图里谁在左、谁在底"的依据，所以必须跟
         :meth:`_build_work_tree` 真正 addWidget 的顺序一致 —— 尤其是两块摆法，
         方向由这一对固定决定，先后则由「⇄」翻转，不能再按 1→2→3 的固定次序排。
-        顺序按 :meth:`_layout_vis` 算：**被拖出去的那块排到最后（占 0 槽位）**，
-        这样剩下两块才是那三种设计好的两栏构图。
         """
         vis = self.host._layout_vis()
         hidden = [k for k in PANEL_ORDER if k not in vis]
@@ -160,7 +173,7 @@ class LayoutEngine:
         leaves = {"slice": self.host.slice_holder, "trace": self.host.trace_holder,
                   "right": self.host.right_holder}
         self.host._sync_pair_order()
-        visit = self.host._layout_vis()          # 构图按"实际可见"算（被拖出的那块让位）
+        visit = self.host._layout_vis()
         old_root = getattr(self.host, "work_tree", None)
         for w in leaves.values():
             w.setParent(None)              # 先摘出来，免得跟着旧树一起被删
@@ -229,6 +242,47 @@ class LayoutEngine:
         # 先画了一帧，看到的就是"工作区空着"再突然长出三块。这里当场显示，首帧即终态。
         root.show()
 
+    def apply_drop(self, plan) -> None:
+        """Commit once within the existing window even in auto mode."""
+        h = self.host
+        if GROUP_OF[plan.preset] == 3:
+            h._layout_preset = plan.preset
+        h._align_pair_order(plan.first)
+        h._window_target = None
+        # Move existing splitter children in place. Keeping the GL view in
+        # the same native window avoids a context rebuild during the drop.
+        root, slots = h.work_tree, h._slots()
+        leaves = {k: getattr(h, h._LEAF_OF[k]) for k in slots}
+        h._tree.update(slots=slots, preset=plan.preset)
+        if GROUP_OF[plan.preset] == 2:
+            root.insertWidget(0, leaves[plan.first])
+            horizontal = root.orientation() == QtCore.Qt.Horizontal
+            root.setSizes([(plan.rects[k].width() if horizontal else plan.rects[k].height())
+                           if k in plan.rects else 0 for k in slots])
+        else:
+            inner = h._tree["inner"]
+            h._tree["free"] = slots[:2]
+            h._relax_content_min()
+            horizontal = plan.preset in ("A", "AL")
+            root.setOrientation(QtCore.Qt.Horizontal if horizontal else QtCore.Qt.Vertical)
+            inner.setOrientation(QtCore.Qt.Vertical if horizontal else QtCore.Qt.Horizontal)
+            leading = plan.preset in ("BT", "AL")
+            pinned = leaves[slots[2]]
+            if root.indexOf(pinned) != int(not leading):
+                root.insertWidget(0 if leading else root.count(), pinned)
+            for i, key in enumerate(slots[:2]):
+                if inner.indexOf(leaves[key]) != i:
+                    inner.insertWidget(i, leaves[key])
+            a, b, c = (plan.rects[k] for k in slots)
+            inner.setSizes([a.height(), b.height()] if horizontal else [a.width(), b.width()])
+            sizes = [a.width(), c.width()] if horizontal else [a.height(), c.height()]
+            root.setSizes(sizes[::-1] if leading else sizes)
+            h._hold_content_min()
+        h._sync_panel_chips()
+        h._sync_header_pads()
+        h._update_references()
+        h._save_ui_state()
+
     def _apply_layout(self, key: str, first: str | None = None) -> None:
         """切到某个具体摆法；块数不够/多出来时**顺带对齐块数**（直接跳转，不置灰）。
 
@@ -248,9 +302,6 @@ class LayoutEngine:
                 "当前数据下没有 " + "、".join(PANEL_LABELS[k] for k in PANEL_ORDER
                                            if k in missing) + " 面板。")
             return
-        # 这套构图要用的面板如果有在独立窗口里的，先收回来 —— 否则凑不齐块数，
-        # "选了 A 却只排成两块"就是这么来的。
-        self.host._reclaim(PANEL_ORDER if want >= 3 else KEY_PAIR[key])
         if want == 3:
             for k in PANEL_ORDER:
                 self.host._content_shown[k] = True
@@ -282,11 +333,6 @@ class LayoutEngine:
         变化只是把位置腾出来/收回去，不会让"单道跑到通栏以外"。
 
         变成三块时回到默认构图，临时调整可拖动面板标题。
-        ``force_default=False`` 用于"拖出 / 收回一块"的路径：那只是几何让位，
-        不该顺手把用户当前选的构图改掉。
-
-        可见集合按 :meth:`_layout_vis` 算（被拖出去的那块不算），这样拖出之后剩下两块
-        一定落在设计好的那三种两栏构图上。
         """
         vis = self.host._layout_vis()
         if "right" in vis:
@@ -314,32 +360,10 @@ class LayoutEngine:
         else:
             self.host._relayout_content(animate=True)
 
-    def _reclaim(self, kinds) -> None:
-        """把指定这几种面板从独立窗口**收回主窗口**。
-
-        换摆法 / 独看 / 重新打开某一块之前必须先收回来：那块还在独立窗口里，主窗口就
-        腾不出它的位置 —— 否则点了一张摆法缩略图会"没反应"（明明选了三块构图，实际
-        只凑得出两块）。
-        """
-        want = set(kinds)
-        for widget in list(self.host._detached):
-            if self.host._drag_kind(widget) in want:
-                self.host._close_detached(widget, silent=True)
-
     def reset_panel_layout(self) -> None:
-        """**复位布局 / 找回所有面板**：一键把工作区恢复成"刚导入数据"的样子。
-
-        这是"面板被拉到独立窗口后找不回来"时的兜底出口。它不看当前浮窗状态是否
-        正确，而是**强制**做三件事：把所有面板收回主窗口（含状态错乱时的捞回）、
-        恢复默认可见性（二维收起三维 / 三维三块全开）、回到**默认构图**
-        （``_default3_key``，没配过就是内置的 B）。
-        清空数据再导入不一定能救 —— 浮窗状态是独立于数据的一份状态，只有这里会重置它。
-        """
-        self._animate_reset_button()          # 先给自己一个"按到了"的反馈
-        for widget in list(self.host._detached):
-            self.host._close_detached(widget, silent=True)
-        self.host._reclaim_stray_panels()
-        self.host._clear_drag_layout(relayout=False)   # 万一是拖动中途调用：先撤掉瞬时状态
+        """恢复当前数据类型的默认面板和顺序。"""
+        self._animate_reset_button()
+        self.host.docking.cancel(immediate=True)
         avail = self._available_panels()
         one_d = avail == {"trace"}
         two_d = bool(self.host.datasets) and max(
@@ -348,6 +372,8 @@ class LayoutEngine:
                                     "right": "right" in avail and not two_d}
         if one_d:
             self.host._content_shown = {"slice": False, "trace": True, "right": False}
+        if self.host.section_grid.quad:
+            self.host._content_shown.update(right=False, trace=not self.host.section_grid.compact())
         self.host._layout_preset = self.host._default3_key or "B"
         self.host._pair_order = list(self.host._free_pair())   # 三块用该构图的默认；二维只有两块时按那一对
         self.host._three_auto_closed = False
@@ -365,6 +391,9 @@ class LayoutEngine:
         后者不含分隔条、也可能是面板刚重建时的旧值，算出来的等分值会偏小，
         交给 Qt 归一化后仍是"差不多"而不是"一样宽"。
         """
+        if self.host.section_grid.quad:
+            self.host.section_grid.equalize()
+            return
         sp = getattr(self.host, "slice_split", None)
         count = sp.count() if sp is not None else 0
         if count < 2:
@@ -388,19 +417,6 @@ class LayoutEngine:
             for i in visible:
                 target[i] = 1
         self._apply_sizes(sp, target, animate=False)
-
-    def _reclaim_stray_panels(self) -> None:
-        """把"标记为浮窗里、但已经不在任何浮窗记录里"的面板强行搬回主窗口。
-
-        浮窗状态与真实父节点可能错乱（窗口被系统关掉、记录被提前 pop 掉）。
-        这时只看 ``_detached`` 是找不到它们的 —— 所以按面板上的 ``floating`` 属性扫一遍，
-        作为最后一道安全网。
-        """
-        strays = [w for w in (self.host.slice_wrap, self.host.trace_frame, self.host.right_frame)
-                  if w.property("floating")]
-        for widget in strays:
-            self.host._detached.pop(widget, None)
-            self.host._restore_detached(widget)
 
     def _available_panels(self) -> set[str]:
         """当前数据允许显示的面板：以**最高维**那份为准。
@@ -434,9 +450,8 @@ class LayoutEngine:
                 style.ACCENT, on and allowed)))
             btn.setToolTip(self.host._capsule_tip(key, on, allowed))
         # 圆点表示"剖面区里有几块" —— 低维对比数据不占剖面区，不该算进去
-        n = sum(1 for h in self.host.panel_holders if not h.isHidden())
-        group_floating = self.host._is_detached(self.host.slice_wrap)
-        self.host.capsule.set_slice_dots(n, [group_floating] * n)
+        n = len(self.host.render_slots())
+        self.host.capsule.set_slice_dots(n)
         f1, f2 = (self.host._pair_order + ["", ""])[:2]
         can_swap = bool(f2) and f1 in avail and f2 in avail
         dim = style.TEXT_DIM
@@ -467,7 +482,7 @@ class LayoutEngine:
     def _animate_reset_button(self) -> None:
         """刷新键"绕一圈"：把回转弧从 70° 转到 430°。
 
-        这个键一次会做很多事（收浮窗 → 重建布局树 → 动画改窗口尺寸），原先按钮本身
+        这个键一次会做很多事（重建布局树 → 动画改窗口尺寸），原先按钮本身
         一动不动，用户不确定"到底点到了没有"，反馈只落在最底下那行状态文字上。
         让图标自己扫一圈，动作与结果就对上了。
 
@@ -550,9 +565,6 @@ class LayoutEngine:
             self.host.status.setText(f"已收起「{name}」。")
         else:
             self.host._content_shown[key] = True
-            # 点"已收起的块"= 要它显示出来：还在独立窗口里的先收回主窗口，
-            # 不然这一下看起来毫无反应（块确实开着，只是还在桌面上飘着）。
-            self.host._reclaim([key])
             self.host.status.setText(f"已显示「{name}」。")
         if key == "right":
             # 用户自己动了三维面板，就别再让"二维数据自动收起"覆盖他的选择
@@ -584,9 +596,6 @@ class LayoutEngine:
             self.host.status.setText(
                 f"「{PANEL_LABELS[key]}」在当前数据下不可用。")
             return
-        # 其余两块要被收起 —— 还在独立窗口里的先收回主窗口，否则那些窗口会继续显示着
-        # "已收起"的面板（开关状态与实际显示对不上）。
-        self.host._reclaim(PANEL_ORDER)
         self.host._content_shown = {k: (k == key) for k in PANEL_ORDER}
         self.host._three_auto_closed = False
         if key == "right":
@@ -690,47 +699,40 @@ class LayoutEngine:
         self.host._update_references()
 
     def _panel_metrics(self) -> dict[str, dict]:
-        """三块面板的"自然尺寸"与下限（像素），按当前数据的切片面估算。
-
-        剖面的自然高度沿用 :meth:`_fit_window_to_layout` 里那套口径（每道约 1.15px，夹在
-        [300, 880]），宽度按该面的横纵采样数之比还原 —— 于是 72 × 700 这种差得很远
-        的两个方向也能得到比例正确的画布。单道波形是一根"扁条"，高度按采样点数走
-        （夹在 [150, 260]）；三维取剖面宽度的 42%（夹在 [300, 560]）。
-        """
-        vol = self.host.vol
-        aspect, rows, nt = 1.3, 400.0, 600.0
-        if vol is not None:
-            mode = self.host.mode or self.host._default_mode(vol)
-            if mode == "shot":
-                cols, rows = vol.nr, vol.nt
-            elif mode == "recv":
-                cols, rows = vol.ns, vol.nt
-            else:
-                cols, rows = vol.nr, vol.ns
-            aspect = min(5.0, max(0.2, cols / max(1, rows)))
-            nt = float(vol.nt)
-        s_nat_h = min(880.0, max(300.0, rows * 1.15))
-        s_nat_w = min(1200.0, max(400.0, s_nat_h * aspect))
-        # 细长竖面：宽度被 400 下限抬起后，再把高度夹到"宽 / 显示比例下限"，
-        # 免得剖面变成 400 × 805 这种竖长条（见 SLICE_MIN_DISPLAY_ASPECT 的说明）。
-        s_nat_h = min(s_nat_h, s_nat_w / self.host.SLICE_MIN_DISPLAY_ASPECT)
-        # 上面两项是**单幅剖面**的尺寸。对比模式下剖面组里并排 N 幅，整组的自然
-        # 宽度必须是 N × 单幅，否则每幅只能拿到 1/N 宽度、画面被拉成竖条 ——
-        # “优先保证剖面比例”的规则必须落在每一幅上，而不是整组上。
-        n_slice = max(1, len(self.host.panels))
+        """Estimate the space each visible panel needs, independent of active tab."""
+        slots = self.host.render_slots()
+        sizes = []
+        for slot in slots:
+            ds = self.host.datasets[slot]
+            vol = ds.vol
+            mode = ds.mode or self.host._default_mode(vol)
+            cols = vol.ns if mode == "recv" else vol.nr
+            rows = vol.ns if mode == "time" else vol.nt
+            sizes.append(recommended_section_size(rows, cols, len(slots)))
+        s_nat_w = max((w for w, _ in sizes), default=750)
+        s_nat_h = max((h for _, h in sizes), default=460)
+        nt = max((ds.vol.nt for ds in self.host.datasets), default=600)
+        quad = self.host.section_grid.quad
+        n_slice = 2 if quad else max(1, len(slots))
+        if quad:
+            s_nat_h = s_nat_h * 2 + self.host.section_grid.handleWidth()
         gutter = (self.host.slice_split.handleWidth() * (n_slice - 1)
                   if getattr(self.host, "slice_split", None) is not None else 0)
         group_nat_w = s_nat_w * n_slice + gutter
         group_min_w = (320.0 if n_slice == 1
                        else max(320.0, 220.0 * n_slice))
-        t_nat_h = min(260.0, max(150.0, nt * 0.30))
-        r_nat_w = min(560.0, max(300.0, 0.42 * s_nat_w))
+        t_nat_h = min(205., max(150., nt * .3)) if slots else 400.
+        single = len(slots) == 1
+        if single:
+            t_nat_h = min(170., max(150., s_nat_h*.30))
+        volume_min = min(286., max(260., round(s_nat_h*.5))) if single else 300.
+        r_nat_w = min(560.0, max(volume_min, 0.42 * s_nat_w))
         return {
-            "slice": {"min_w": group_min_w, "min_h": 180.0, "nat_w": group_nat_w,
+            "slice": {"min_w": group_min_w, "min_h": 360.0 if quad else 180.0, "nat_w": group_nat_w,
                       "nat_h": s_nat_h, "prio": PANEL_PRIORITY["slice"]},
-            "trace": {"min_w": 200.0, "min_h": 150.0, "nat_w": 520.0,
+            "trace": {"min_w": 200.0, "min_h": 150.0, "nat_w": 520. if slots else 760.,
                       "nat_h": t_nat_h, "prio": PANEL_PRIORITY["trace"]},
-            "right": {"min_w": 300.0, "min_h": 260.0, "nat_w": r_nat_w,
+            "right": {"min_w": volume_min, "min_h": 260.0, "nat_w": r_nat_w,
                       "nat_h": min(700.0, max(320.0, s_nat_h)),
                       "prio": PANEL_PRIORITY["right"]},
         }
@@ -795,13 +797,13 @@ class LayoutEngine:
             out[j] = max(0, out[j] + diff)
         return out
 
-    def _compute_targets(self, shown: dict, work_w: int, work_h: int):
+    def _compute_targets(self, shown: dict, work_w: int, work_h: int, *, tree=None):
         """算出每个分割器的目标尺寸；返回 ``[(splitter, total, items), ...]``（先内后外）。
 
         被钉住的那块（B 的单道在底栏、A 的三维在右列）位置由树结构定，这里只负责
         给出"可换序那两块"的尺寸；顺序与树里的子控件顺序一致。
         """
-        tree = self.host._tree
+        tree = self.host._tree if tree is None else tree
         m = self.host._panel_metrics()
         W = max(200, int(work_w))
         H = max(150, int(work_h))
@@ -975,10 +977,13 @@ class LayoutEngine:
         与旧版最大的区别是**它也会变小** —— 关掉一块时窗口就收回去，而不是留下空白
         把剩下的块拉变形。
 
-        两条保险：窗口设置里可以关掉这个行为（关掉后退回"只放大"）；用户手动 resize
-        过的尺寸成为**锚点**（``_user_size``），换构图只在空间不足时扩容、不主动缩小 ——
-        于是"调好的大小"不会因为切一趟别的视图就丢掉。
+        智能适应优先保留手调尺寸，固定尺寸只重排内部面板。
         """
+        if (not self.host._follow_layout or self.host.isFullScreen() or self.host.isMaximized()
+                or self.host._is_dragging_active()):
+            self.host._window_target = None
+            return max(60, self.host.work_host.width()), max(60, self.host.work_host.height())
+        anchor = self.host._user_size if self.host._size_mode == "smart" else None
         if self.host._tree is None or self.host.work_tree is None or not self.host.datasets:
             # 还没有数据时不自作聪明改窗口尺寸：这时三块的"自然尺寸"全是默认值，
             # 算出来只会把开场窗口改小，没有意义。
@@ -1007,49 +1012,47 @@ class LayoutEngine:
         tools = self.host.tools
         if tools.isVisible() and tools.height() <= self.host.workspace.height():
             work_width = max(want_w, self.host.MIN_SIZE[0] - left_w - cw)
-            if self.host._user_size is not None:
-                work_width = self.host._user_size[0] - left_w - cw
+            if anchor:
+                work_width = anchor[0] - left_w - cw
             ch += tools.height_at_width(work_width) - tools.height()
         # 当前构图**真正放不下**时的最小窗口（只用于用户尺寸锚的扩容判断）
         min_w = left_w + self.host._min_along(self.host.work_tree, True, shown, m) + cw
         min_h = self.host._min_along(self.host.work_tree, False, shown, m) + ch
 
-        if self.host._user_size is not None:
-            # 用户手动调过尺寸：它成为锚点，换构图**不主动缩小**；只有这个构图
-            # 连最小尺寸都放不下时才扩容。
-            win_w = max(float(self.host._user_size[0]), min_w)
-            win_h = max(float(self.host._user_size[1]), min_h)
-            if not self.host._follow_layout:
-                win_w = max(win_w, float(self.host.width()))
-                win_h = max(win_h, float(self.host.height()))
+        if anchor:
+            win_w = max(anchor[0], min_w)
+            win_h = max(anchor[1], min_h)
         else:
             win_w = left_w + want_w + cw
             win_h = want_h + ch
-            if not self.host._follow_layout:
-                # 关掉"跟随排版"就退回旧行为：只要不小于现在，绝不缩回去
-                win_w = max(win_w, float(self.host.width()))
-                win_h = max(win_h, float(self.host.height()))
 
         screen = self.host.screen() or QtGui.QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
-            win_w = min(win_w, avail.width() * 0.96)
-            win_h = min(win_h, avail.height() * 0.94)
+            frame = self.host.frameGeometry()
+            win_w = min(win_w, avail.width() - max(0, frame.width()-self.host.width()) if anchor else avail.width()*.96)
+            win_h = min(win_h, avail.height() - max(0, frame.height()-self.host.height()) if anchor else avail.height()*.94)
         win_w = max(win_w, float(self.host.MIN_SIZE[0]))
         win_h = max(win_h, float(self.host.MIN_SIZE[1]))
 
-        # 全屏 / 最大化下**只重排 splitter，绝不 setGeometry**：否则会退出全屏
-        if self.host.isFullScreen() or self.host.isMaximized():
-            self.host._window_target = None
-            return (max(60, int(self.host.work_host.width())),
-                    max(60, int(self.host.work_host.height())))
+        # For a single automatically sized section, a short screen can take
+        # height away from the plot after the trace has reached its minimum.
+        # Compensate in width, leaving manual sizes and splitter order intact.
+        if (not anchor and shown.get("slice") and len(self.host.render_slots()) == 1
+                and want_h + ch > win_h):
+            fit = {k: dict(v) for k, v in mw.items()}
+            fit["trace"]["nat_h"] = fit["trace"]["min_h"]
+            height = self.host._natural_along(self.host.work_tree, False, shown, fit)
+            lost = max(0., height + ch - win_h)
+            plot_w = fit["slice"]["nat_w"] - _SECTION_PAD_W
+            plot_h = fit["slice"]["nat_h"] - _SECTION_PAD_H
+            fit["slice"]["nat_w"] = max(450., fit["slice"]["nat_w"] - lost * plot_w / plot_h)
+            fitted = self.host._natural_along(self.host.work_tree, True, shown, fit)
+            win_w = min(win_w, max(self.host.MIN_SIZE[0], min_w, left_w + fitted + cw))
 
         self.host._window_target = (int(win_w), int(win_h))
 
         # 从拿起到松手都保持窗口大小，避免落位区域跟着鼠标移动。
-        if self.host._is_dragging_active():
-            return (max(60, int(self.host.work_host.width())),
-                    max(60, int(self.host.work_host.height())))
         if not self.host._suppress_window_resize and self.host.isVisible() \
                 and self.host.work_tree.width() > 1 \
                 and self.host._size_changed_enough(win_w, win_h):
@@ -1227,13 +1230,12 @@ class LayoutEngine:
         面板通过 ``slot`` 记住自己对应第几份数据 —— 移除中间某份数据时下标会整体
         前移，回调必须按当期下标取，而不是创建时捕获的那个。
 
-        每块面板外面再套一个**容器**：面板被拉到独立窗口时，容器留在 splitter 里
-        占住位置（压成 0 宽），这样剩下几块的下标与顺序都不会乱。
         """
+        self.host.section_grid.restore()
         while len(self.host.panels) > len(self.host.datasets):
             panel = self.host.panels.pop()
             holder = self.host.panel_holders.pop()
-            self.host._close_detached(panel, silent=True)     # 先收回，免得连窗口一起删掉
+            self.host._drag_watch.pop(panel.header, None)
             panel.setParent(None)
             holder.setParent(None)
             panel.deleteLater()
@@ -1257,27 +1259,18 @@ class LayoutEngine:
             # 双击复位：第一次 release 可能已经误取道，这里把那次变化撤回去
             panel.view.doubleClicked.connect(
                 lambda p=panel: self.host._on_view_double_click(p.slot))
-            # 拖动统一挂到主窗口这一处实现（拉出为独立窗口 / 拖到另一块上换序）
             self.host._watch_drag(panel.header, panel)
             # 这里**故意不给**剖面面板挂 tooltip：鼠标一停在地震画面上就会冒出一块
             # 半透明提示挡住波形，是纯粹的干扰。操作提示改挂在剖面区域的标题行上
             # （"剖面"那行），要看的时候才看。
             hl.addWidget(panel)
-            self.host.slice_split.addWidget(holder)
             self.host.panels.append(panel)
             self.host.panel_holders.append(holder)
         for k, panel in enumerate(self.host.panels):
             panel.slot = k
-            self.host.slice_split.setStretchFactor(k, 1)
         self.host._sync_empty_hint()
+        self.host._sync_panel_slots()
         if self.host.panels:
-            # 显式给一次等分尺寸：不依赖之后某个时机才发生的布局遍历，
-            # 免得"先空一帧再出现"看着像闪一下。
-            #
-            # **必须按实际像素算**，不能给 ``[1] * n`` 这种比例值：QSplitter 拿到
-            # 一个远小于可用宽度的总量时，是"保留原有偏差、只把增量平均分摊"，
-            # 于是面板刚插进来时按 sizeHint 排出来的那点偏差会被一直留着 ——
-            # 三块里第三块总是窄一截，刷新键之外没有任何时机再去纠正它。
             self._equalize_slice_panels()
 
     def _sync_empty_hint(self) -> None:
@@ -1348,17 +1341,7 @@ class LayoutEngine:
                             QtWidgets.QSizePolicy.Policy.Minimum)
 
     def _effective_shown(self) -> dict[str, bool]:
-        """当前工作区里**实际**还剩哪些面板要看。
-
-        ``_content_shown`` 是"开关"（面板被拖到独立窗口里仍然算开着），这里再看一层
-        几何：被拖走的那块，它的槽位要让出来给别的面板。
-
-        拖动中的面板暂时让位，落位提示不改变面板显隐。
-        """
-        targets = {"slice": self.host.slice_wrap, "trace": self.host.trace_frame,
-                   "right": self.host.right_frame}
-        return {key: self.host._content_shown[key] and key not in self.host._drag_vis
-                and not self.host._is_detached(widget) for key, widget in targets.items()}
+        return dict(self.host._content_shown)
 
     def _freeze_content_width(self, width: int | None) -> None:
         """侧边栏动画期间把内容区宽度钉住：宽度不变 → 内部不重排，只做裁剪。

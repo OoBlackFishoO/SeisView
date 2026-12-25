@@ -39,6 +39,10 @@
       [
         "#1D4ED8",
         "dash"
+      ],
+      [
+        "#15803D",
+        "dashdot"
       ]
     ],
     "loop": true,
