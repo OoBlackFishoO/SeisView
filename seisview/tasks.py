@@ -90,7 +90,7 @@ def run_offthread(work: Callable[[Context], Any], *, parent=None,
     prog = progress
     if prog is None:
         prog = QtWidgets.QProgressDialog(label, "取消", 0, 100, parent)
-        prog.setWindowTitle("载入数据")
+        prog.setWindowTitle(label.rstrip("…。").removeprefix("正在") or "SeisView")
         prog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(minimum_ms)
         prog.setAutoClose(False)
@@ -104,7 +104,7 @@ def run_offthread(work: Callable[[Context], Any], *, parent=None,
     cancelling = False
     try:
         while not done.is_set():
-            done.wait(0.03)
+            done.wait(0.016)
             _drain(events, prog)
             if not cancelling and prog.wasCanceled():
                 cancelling = True

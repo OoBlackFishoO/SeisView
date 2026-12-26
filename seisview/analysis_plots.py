@@ -12,11 +12,10 @@ Qt = QtCore.Qt
 
 class Plot(pg.PlotWidget):
     def __init__(self):
-        super().__init__(background=style.GL_BG)
+        super().__init__(background=style.GL_BG, enableMenu=False)
         self.hideButtons()
         self.fit_button = view2d.FitButton(self, self.reset)
         self.getPlotItem().layout.setContentsMargins(4, 11, 9, 5)
-        self.setMenuEnabled(False)
         self.vb = self.getViewBox()
         self.vb.setMouseMode(pg.ViewBox.PanMode)
         self.vb.disableAutoRange()
@@ -277,13 +276,7 @@ class SpectrumPlot(Plot):
         self.samples = []
         self.legend = self.addLegend(offset=(-10, 10), labelTextColor=style.TEXT)
         self.image = pg.ImageItem(axisOrder="row-major")
-        self.bar = pg.ColorBarItem(values=(-60, 0), width=12, label="dB",
-                                   colorMap=pg.ColorMap(np.linspace(0, 1, 256), render.lut("viridis")),
-                                   interactive=False)
-        self.bar.axis.setTextPen(style.TEXT_DIM)
-        self.bar.axis.setPen(style.LINE_HI)
-        self.bar.setImageItem(self.image, insert_in=self.getPlotItem())
-        self.bar.hide()
+        self._bar = None
         self.cursors = []
         for angle in (90, 0):
             line = pg.InfiniteLine(angle=angle, pen=pg.mkPen((255, 255, 255, 190), width=1))
@@ -292,6 +285,19 @@ class SpectrumPlot(Plot):
             self.cursors.append(line)
         self._grid = self._curve_style = None
         self._curves = []
+
+    @property
+    def bar(self):
+        # An amplitude plot never needs a second PlotItem for a dB scale.
+        if self._bar is None:
+            self._bar = pg.ColorBarItem(
+                values=(-60, 0), width=12, label="dB", interactive=False,
+                colorMap=pg.ColorMap(np.linspace(0, 1, 256), render.lut("viridis")))
+            self._bar.axis.setTextPen(style.TEXT_DIM)
+            self._bar.axis.setPen(style.LINE_HI)
+            self._bar.setImageItem(self.image, insert_in=self.getPlotItem())
+            self._bar.hide()
+        return self._bar
 
     def curves(self, lines, unit, names, active):
         self._hide_cursor()
@@ -306,7 +312,8 @@ class SpectrumPlot(Plot):
             self.clear()
             self.samples = []
             self.image.clear()
-            self.bar.hide()
+            if self._bar is not None:
+                self._bar.hide()
             self.legend.show()
             self.setTitle(None)
             self.showGrid(x=True, y=True, alpha=.16)

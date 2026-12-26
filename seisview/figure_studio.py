@@ -75,8 +75,8 @@ class FigureStudio(QtCore.QObject):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
         header = QtWidgets.QHBoxLayout()
-        title = QtWidgets.QLabel("预览")
-        title.setObjectName("SourceName")
+        title = self.preview_title = QtWidgets.QLabel("预览")
+        title.setObjectName("SectionTitle")
         header.addWidget(title)
         self.source = combo_type()
         self.source.setAccessibleName("预览数据源")
@@ -90,7 +90,8 @@ class FigureStudio(QtCore.QObject):
         header.addWidget(self.canvas.tools)
         self.fit = QtWidgets.QPushButton("适应")
         self.fit.setAutoDefault(False)
-        self.fit.setFixedWidth(65)
+        self.fit.setFixedWidth(64)
+        self.fit.setObjectName("Ghost")
         self.fit.setToolTip("恢复整图  ·  Ctrl+0")
         self.fit.clicked.connect(self.canvas.reset_view)
         header.addWidget(self.fit)
@@ -108,18 +109,25 @@ class FigureStudio(QtCore.QObject):
         layout.addLayout(header)
         layout.addWidget(self.canvas, 1)
         self.size = QtWidgets.QLabel()
-        self.size.setObjectName("SourceName")
+        self.size.setObjectName("Hint")
         self.size.setWordWrap(True)
-        info = QtWidgets.QHBoxLayout()
+        metrics = QtWidgets.QFrame()
+        metrics.setObjectName("ToolStrip")
+        info = QtWidgets.QHBoxLayout(metrics)
+        info.setContentsMargins(10, 7, 10, 7)
         info.addWidget(self.size, 1)
         dialog.scale_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        dialog.scale_label.setObjectName("ResultValue")
         info.addWidget(dialog.scale_label, 1)
         from .figure_project import add_button
-        add_button(dialog, info)
-        layout.addLayout(info)
+        self.save_project = add_button(dialog, dialog.content_ctl.layout())
+        layout.addWidget(metrics)
         self.note = QtWidgets.QLabel()
         self.note.setWordWrap(True)
         self.note.setObjectName("Hint")
+        # A fixed slot keeps the canvas and handles still when a mark is selected.
+        self.note.setMinimumHeight(self.canvas.inspector.height())
+        self.note.setTextFormat(QtCore.Qt.PlainText)
         layout.addWidget(self.note)
         layout.addWidget(self.canvas.inspector)
 
@@ -301,10 +309,17 @@ class FigureStudio(QtCore.QObject):
         if not d.is_image():
             self.expand.setChecked(False)
         self.presets.setVisible(d.is_image())
+        self.save_project.setVisible(d.is_image())
+        self.heading.setText("绘图模板" if d.content() == "slice_image" else "输出规格")
         self.styles.sync()
         self.panel.setVisible(d.is_image() and self.render is not None)
         batch = d.content() == "slice_image" and d.dataset_scope() == "all"
-        self.source.setVisible(batch and len(self.slots) > 1)
+        batch = batch and len(self.slots) > 1
+        self.source.setVisible(batch)
+        if batch:
+            self.preview_title.setText(f"预览 {self.source.currentIndex()+1}/{len(self.slots)}")
+        else:
+            self.preview_title.setText("拼图预览" if d.sheet.active() else "预览")
         k = self.source_index
         if k is not None:
             self.source.setToolTip(self.dialog._entries[k]["hint"])
@@ -332,19 +347,22 @@ class FigureStudio(QtCore.QObject):
         if d.sheet.active():
             note = self._sheet_note(opt)
         elif d.content() == "slice_image" and d.dataset_scope() == "all":
-            note = "切换数据可分别标注"
+            note = "每份数据单独出图，切换预览可分别标注"
         else:
-            note = ""
+            note = "滚轮缩放  ·  放大后拖动平移  ·  Ctrl+0 适应窗口"
         if opt.transparent:
             note = "透明区域以白色预览。 " + note
         self.note.setText(note)
-        self.note.setVisible(bool(note))
+        self.note.setToolTip("")
+        self.note.setVisible(self.canvas.inspector.isHidden())
         # A different sheet needs new slices. Coalesce those changes longer than
         # text, palette or typography edits on an already rendered sheet.
         cells = tuple(d.sheet.cells()) if d.sheet.active() else ()
-        source = (d.content(), d.dataset_scope(), self.source_index, d.sheet.shape(), cells)
+        source = (d.content(), d.dataset_scope(), self.source_index, d.sheet.shape(),
+                  cells, self.canvas.context)
         self.timer.start(75 if self._preview_source == source else 150)
         self._requested_source = source
+        self.canvas.set_pending(self._preview_source != source)
 
     def _sheet_note(self, opt):
         d = self.dialog
@@ -384,6 +402,19 @@ class FigureStudio(QtCore.QObject):
         self.busy = True
         generation = self.generation
         try:
+            if d.content() == "slice_image":
+                try:
+                    d.levels.manual_limits()
+                except ValueError as exc:
+                    # Intermediate input such as "1e-" must not destroy the proof.
+                    self.canvas.set_pending(False)
+                    if self._preview_source != self._requested_source:
+                        self.canvas.display(message=str(exc))
+                    self.note.setText("预览暂停  ·  " + str(exc))
+                    self.note.setStyleSheet(f"color:{style.ERR};")
+                    return
+            if self.note.styleSheet():
+                self.note.setStyleSheet("")
             self.styles.update_icons()
             image = self.render(d, quick=True)
             if self.generation == generation:

@@ -17,7 +17,7 @@ def source_roles(ds):
     raise ValueError("未记录轴序，请重新打开原文件。")
 
 
-def read_checked(path, key, roles, shape, scales, ctx, *, wait=False):
+def read_checked(path, key, roles, shape, scales, ctx, *, wait=False, clim=("auto", 1.)):
     """Never replace a working volume if the source changes during the read."""
     stamp = loaders.source_version(path)
     if not stamp:
@@ -40,7 +40,7 @@ def read_checked(path, key, roles, shape, scales, ctx, *, wait=False):
     if (entry.shape or (1,)) != expected or (entry.roles and tuple(roles) != tuple(entry.roles)):
         raise ValueError("维度或轴序已变化，请重新打开文件")
     extra = loaders.load_meta(path, key)
-    vol = read_samples(path, key, roles, scales, extra, ctx, ctx.report)
+    vol = read_samples(path, key, roles, scales, extra, ctx, ctx.report, clim)
     ctx.check()
     if tuple(vol.shape) != tuple(shape) or loaders.source_version(path) != stamp:
         raise ValueError("读取期间文件已变化，请稍后重试")
@@ -127,8 +127,9 @@ class FileRefresh(QtCore.QObject):
         try:
             v = ds.vol
             args = ds.path, ds.key, source_roles(ds), v.shape, (v.dt, v.dx, v.ds)
-            vol, infos = tasks.run_offthread(lambda ctx: read_checked(*args, ctx, wait=True),
-                                            parent=h, label="正在重新载入数据…")
+            clim = h.clim_combo.currentData(), h.spin_manual.value()
+            vol, infos = h.dataset_service.run_load(
+                ds.path, lambda ctx: read_checked(*args, ctx, wait=True, clim=clim), "正在重新载入数据…")
             if index >= len(h.datasets) or h.datasets[index] is not ds:
                 return False
             ds.vol = vol

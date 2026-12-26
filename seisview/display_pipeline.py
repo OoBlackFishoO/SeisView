@@ -86,12 +86,25 @@ class DisplayPipeline:
             parts.append(np.asarray(sample, dtype=np.float32))
         return np.concatenate(parts) if parts else np.zeros(1, np.float32)
 
+    @classmethod
+    def prepare_clim(cls, vol, mode, halfwidth, check):
+        if mode != "manual":
+            sample = cls.base_sample(vol)
+            check()
+            vol.initial_clim = (mode, compute_clim(sample, mode, halfwidth))
+
     def recompute_base_clim(self, k: int, vol: SeisVolume,
                             settings: DisplaySettings) -> None:
         while len(self.base_clims) <= k:
             self.base_clims.append((-1.0, 1.0))
-        self.base_clims[k] = compute_clim(
-            self.base_sample(vol), settings.clim_mode, settings.manual_halfwidth)
+        if settings.clim_mode == "manual":
+            half = abs(settings.manual_halfwidth)
+            self.base_clims[k] = (-half, half)
+        elif vol.initial_clim and vol.initial_clim[0] == settings.clim_mode:
+            self.base_clims[k] = vol.initial_clim[1]
+        else:
+            self.base_clims[k] = compute_clim(
+                self.base_sample(vol), settings.clim_mode, settings.manual_halfwidth)
 
     def recommended_manual_halfwidth(self, datasets) -> float | None:
         if not datasets:

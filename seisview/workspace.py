@@ -8,8 +8,57 @@ from . import icons, style
 from .widgets import SectionLabel
 
 
+class WorkspaceStatus(QtWidgets.QLabel):
+    """Keep brief results readable while playback updates the coordinates."""
+
+    def __init__(self):
+        super().__init__("就绪")
+        self.setTextFormat(QtCore.Qt.PlainText)
+        self._context = ("就绪", "")
+        self._expiry = QtCore.QTimer(self, singleShot=True)
+        self._expiry.timeout.connect(self._restore)
+
+    def setText(self, text):
+        self._expiry.stop()
+        super().setText(text)
+        self.setToolTip("")
+
+    def set_context(self, text, tip=""):
+        self._context = (text, tip)
+        if not self._expiry.isActive():
+            self._restore()
+
+    def _restore(self):
+        text, tip = self._context
+        super().setText(text)
+        self.setToolTip(tip)
+
+    def notify(self, message, duration=3500):
+        self.setText(message)
+        self.setToolTip(message)
+        self._expiry.start(duration)
+
+    def paintEvent(self, event):
+        if self._expiry.isActive():
+            rect = self.contentsRect()
+            shown = self.fontMetrics().elidedText(self.text(), QtCore.Qt.ElideMiddle, rect.width())
+            with QtGui.QPainter(self) as painter:
+                painter.setPen(QtGui.QColor(style.ACCENT))
+                painter.drawText(rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, shown)
+            return
+        super().paintEvent(event)
+
+
 class ResizePreview(QtWidgets.QWidget):
-    """Reuse the 2D plot area while the sidebar resizes a fixed-width window."""
+    """A temporary preview for sidebar motion, never retained during playback."""
+
+    @classmethod
+    def attach(cls, host, animation):
+        area = host.work_host
+        # Live GL surfaces must keep their own compositor and framebuffer.
+        if (area.isVisible() and area.layout().isEnabled() and animation.duration()
+                and not host._timer.isActive() and not host._content_shown.get("right")):
+            cls(area, animation)
 
     def __init__(self, area, animation):
         super().__init__(area)

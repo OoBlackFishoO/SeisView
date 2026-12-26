@@ -173,10 +173,10 @@ class DifferencePanel(QtWidgets.QFrame):
         layout.setSpacing(8)
         self.controls = QtWidgets.QFrame()
         self.controls.setObjectName("DifferenceControls")
-        self.controls.setStyleSheet("QFrame#DifferenceControls {background:transparent; border:0;}")
+        self.controls.setStyleSheet(f"QFrame#DifferenceControls {{background:{style.PANEL}; border-radius:6px;}}")
         top = QtWidgets.QHBoxLayout(self.controls)
-        top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(7)
+        top.setContentsMargins(8, 5, 8, 5)
+        top.setSpacing(6)
         layout.addWidget(self.controls)
         self.minuend, self.reference = WheelSafeComboBox(), WheelSafeComboBox()
         for box, label in ((self.minuend, "被减数"), (self.reference, "参考数据")):
@@ -185,13 +185,14 @@ class DifferencePanel(QtWidgets.QFrame):
             box.setMinimumContentsLength(8)
             for i in self.slots:
                 box.addItem(style.source_icon(i), "", i)
-            box.setVisible(len(self.slots) > 2)
             top.addWidget(box, 1)
+            # 先加入布局。尚无父控件时 setVisible(True) 会短暂创建桌面窗口。
+            box.setVisible(len(self.slots) > 2)
             if box is self.minuend:
                 minus = QtWidgets.QLabel("−")
                 minus.setObjectName("Title")
-                minus.setVisible(len(self.slots) > 2)
                 top.addWidget(minus)
+                minus.setVisible(len(self.slots) > 2)
         self.minuend.currentIndexChanged.connect(self._choose)
         self.reference.currentIndexChanged.connect(self._choose)
         self.swap = QtWidgets.QPushButton()
@@ -206,11 +207,18 @@ class DifferencePanel(QtWidgets.QFrame):
         self.heading.setTextFormat(QtCore.Qt.PlainText)
         self.heading.setObjectName("SourceName")
         self.heading.setAlignment(QtCore.Qt.AlignCenter)
-        self.heading.setVisible(len(self.slots) == 2)
         top.addWidget(self.heading, 1)
+        self.heading.setVisible(len(self.slots) == 2)
         top.addWidget(self.swap)
-        top.addSpacing(12)
-        top.addWidget(QtWidgets.QLabel("差值色限"))
+        top.addSpacing(4)
+        divider = QtWidgets.QFrame()
+        divider.setFixedSize(1, 20)
+        divider.setStyleSheet(f"background:{style.LINE_HI}")
+        top.addWidget(divider)
+        top.addSpacing(4)
+        field_name = QtWidgets.QLabel("差值色限")
+        field_name.setObjectName("Hint")
+        top.addWidget(field_name)
         self.preset = WheelSafeComboBox()
         self.preset.setAccessibleName("差值色限模式")
         self.preset.addItems(["跟随主视图", "差值自适应", "P99", "P95", "自定义"])
@@ -226,7 +234,7 @@ class DifferencePanel(QtWidgets.QFrame):
         self.limit.setAccessibleName("差值色限")
         self.limit.setToolTip("输入正数设置对称色限，清空复位")
         self.limit.setClearButtonEnabled(True)
-        self.limit.setFixedWidth(130)
+        self.limit.setFixedWidth(max(128, self.limit.fontMetrics().horizontalAdvance("−8.888888e−08")+36))
         self.limit.editingFinished.connect(self._apply_limit)
         self.limit.textChanged.connect(self._limit_changed)
         top.addWidget(self.limit)
@@ -262,10 +270,9 @@ class DifferencePanel(QtWidgets.QFrame):
             header.addWidget(value)
             self.amplitudes.append(value)
             self.labels.append(label)
-            plot = pg.PlotWidget(background=style.GL_BG)
+            plot = pg.PlotWidget(background=style.GL_BG, enableMenu=False)
             col.addWidget(plot, 1)
             self.plots.append(plot)
-            plot.setMenuEnabled(False)
             plot.hideButtons()
             plot.getPlotItem().layout.setContentsMargins(2, 8, 4, 2)
             plot.scene().sigMouseClicked.connect(self._click)
@@ -316,6 +323,7 @@ class DifferencePanel(QtWidgets.QFrame):
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.setSpacing(12)
         self.summary = QtWidgets.QLabel()
+        self.summary.setObjectName("ResultValue")
         self.summary.setToolTip("按当前视窗统计原始差值，忽略非有限值")
         self.detail = QtWidgets.QPushButton("统计详情")
         self.detail.setObjectName("Toggle")
@@ -410,12 +418,10 @@ class DifferencePanel(QtWidgets.QFrame):
         if text:
             self.sign.setText("±")
         else:
-            # 允许先删空再输入，焦点离开时补回当前数值。
-            editing = self.limit.hasFocus()
-            self._choose_limit(0)
-            if editing:
-                with QtCore.QSignalBlocker(self.limit):
-                    self.limit.clear()
+            # An empty field while typing is not a request to repaint the plot.
+            # editingFinished commits a reset if it is still empty on exit.
+            if not self.limit.hasFocus():
+                self._choose_limit(0)
 
     def _apply_limit(self):
         text = self.limit.text().strip()
@@ -598,6 +604,8 @@ class DifferencePanel(QtWidgets.QFrame):
         operation = f"数据 {j+1} − 数据 {i+1}"
         formula = f"{j+1} · {b.display_name}  −  {i+1} · {a.display_name}"
         self.heading.setText(formula)
+        self.labels[2].setToolTip(formula)
+        self.swap.setToolTip("交换相减顺序\n" + formula)
         reason = grid_mismatch(a.vol, b.vol)
         if not reason and math.prod(face_shape(a.vol, a.mode)) > 8_000_000:
             reason = "差值图限 800 万点以内，请先裁剪输入数据。"
@@ -637,7 +645,7 @@ class DifferencePanel(QtWidgets.QFrame):
         xlabel, ylabel = {"shot": ("检波点", "时间"), "recv": ("炮点", "时间"),
                           "time": ("检波点", "炮点")}[a.mode]
         self.axes = (xlabel, "采样点" if ylabel == "时间" else ylabel)
-        titles = (f"数据 {i+1}    {a.display_name}", f"数据 {j+1}    {b.display_name}",
+        titles = (f"{i+1} · {a.display_name}", f"{j+1} · {b.display_name}",
                   f"差值    {operation}")
         grid = (a.mode, a.vol.shape, a.vol.dt, a.vol.dx, a.vol.ds)
         self.pages.setCurrentIndex(0)

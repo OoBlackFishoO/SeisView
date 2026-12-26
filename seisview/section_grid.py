@@ -13,6 +13,7 @@ class SectionGrid(QtWidgets.QSplitter):
         self.quad = False
         self.detail = None
         self._saved_sizes = None
+        self._before_compare = None
         self._before_grid = None
         self.setChildrenCollapsible(False)
         self.setHandleWidth(3)
@@ -58,8 +59,13 @@ class SectionGrid(QtWidgets.QSplitter):
                 for i in range(row.count()):
                     row.setStretchFactor(i, 1)
             self.host.layout_engine._equalize_slice_panels()
-        if quad != (self._before_grid is not None):
-            self._adapt_panes()
+        many = len(slots) >= 3
+        if many != self.many or quad != (self._before_grid is not None):
+            self._adapt_panes(many)
+
+    @property
+    def many(self):
+        return self._before_compare is not None
 
     def compact(self):
         h = self.host
@@ -69,48 +75,60 @@ class SectionGrid(QtWidgets.QSplitter):
         chrome = max(h.CHROME_H, h.height() - h.work_host.height())
         return height - chrome < 2*245 + 150 + 2*self.handleWidth()
 
-    def _adapt_panes(self):
+    def _adapt_panes(self, many):
+        """Apply defaults only when crossing a threshold, never on ordinary refresh."""
         h = self.host
-        if self.quad:
-            shown, preset, order = self._current_layout()
-            if h._defer_volume:
-                shown["right"] = True
-            self._before_grid = shown, preset, order
-            self.apply_defaults()
+        if not many:
+            self._restore_layout(self._before_compare)
+            self._before_compare = self._before_grid = None
         else:
-            available = h._available_panels()
-            shown, h._layout_preset, h._pair_order = self._before_grid
-            for key, on in shown.items():
-                h._content_shown[key] = on and key in available
-            if not any(h._content_shown.values()):
-                h._content_shown["slice" if "slice" in available else "trace"] = True
-            self._before_grid = None
+            if not self.many:
+                self._before_compare = self._current_layout()
+                h._content_shown.update(slice=True, right=False)
+            if self.quad:
+                self._before_grid = self._current_layout()
+                self.apply_defaults()
+            elif self._before_grid is not None:
+                self._restore_layout(self._before_grid)
+                self._before_grid = None
         h._sync_layout_for_count(force_default=self.quad)
 
+    def _restore_layout(self, layout):
+        h = self.host
+        available = h._available_panels()
+        shown, h._layout_preset, h._pair_order = layout
+        for key, on in shown.items():
+            h._content_shown[key] = on and key in available
+        if not any(h._content_shown.values()):
+            h._content_shown["slice" if "slice" in available else "trace"] = True
+
     def preferred_layout(self):
-        """Persist the normal layout, not the temporary four-section overrides."""
-        return self._before_grid or self._current_layout()
+        """Keep the small-comparison preference when saving three or four sections."""
+        return self._before_compare or self._current_layout()
 
     def _current_layout(self):
         h = self.host
         return dict(h._content_shown), h._layout_preset, list(h._pair_order)
 
     def apply_saved_layout(self):
-        if self.quad:
-            self._before_grid = self._current_layout()
-            self.apply_defaults()
+        if self.many:
+            self._before_compare = self._current_layout()
+            self.host._content_shown.update(slice=True, right=False)
+            if self.quad:
+                self._before_grid = self._current_layout()
+                self.apply_defaults()
             self.host._sync_pair_order()
 
     def apply_defaults(self):
         h = self.host
         h._content_shown.update(slice=True, right=False)
-        if self.compact():
+        if self.quad and self.compact():
             h._content_shown["trace"] = False
 
     def reset_sources(self):
         """Forget temporary visibility when replacing or clearing the whole set."""
         self.restore()
-        self._before_grid = None
+        self._before_compare = self._before_grid = None
 
     def equalize(self):
         self.restore()

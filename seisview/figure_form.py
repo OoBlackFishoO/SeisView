@@ -64,6 +64,8 @@ def section(d, layout, name):
             QtCore.QTimer.singleShot(0, d, scroll_into_view)
 
     def scroll_into_view():
+        if not body.isVisible() or not button.isChecked():
+            return
         top = button.mapTo(d.body, QtCore.QPoint()).y()
         end = body.mapTo(d.body, body.rect().bottomLeft()).y()
         scroll = d.scroll.verticalScrollBar()

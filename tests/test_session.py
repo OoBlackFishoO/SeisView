@@ -77,6 +77,24 @@ class SessionDataTest(unittest.TestCase):
         items = session.push_recent(items, session.Entry(path="a.npz", key="k9"))
         self.assertEqual(len(items), 3)
 
+    def test_legacy_recent_merges_windows_paths_before_limit(self):
+        import ntpath
+        newer = r"E:\Data\output\mme.npy"
+        older = "e:/data/output/mme.npy"
+        raw = [{"path": newer, "key": "A", "pos": {"shot": 0}},
+               {"path": older, "key": "A", "pos": {"shot": 300}},
+               {"path": older, "key": "a"}]
+        raw.extend({"path": f"{i}.npy"} for i in range(session.MAX_RECENT))
+        with patch.object(session.os, "path", ntpath):
+            items = session.parse_recent(json.dumps(raw))
+            self.assertEqual(items[0].path, newer)
+            self.assertEqual(items[0].pos["shot"], 0)
+            self.assertEqual(items[1].key, "a")
+            self.assertEqual(items[-1].path, f"{session.MAX_RECENT-3}.npy")
+            pushed = session.push_recent(items, session.Entry(older, key="A"))
+            self.assertEqual([e.key for e in pushed[:3]], ["A", "a", ""])
+            self.assertEqual(len(json.loads(session.dump_recent([items[0], *pushed]))), len(items))
+
     def test_push_recent_truncates(self) -> None:
         items = []
         for i in range(session.MAX_RECENT + 5):
@@ -247,6 +265,20 @@ class SessionRoundtripTest(unittest.TestCase):
             win.close()
             win.deleteLater()
             QtWidgets.QApplication.processEvents()
+
+    def test_recent_menu_collapses_old_alias_paths_and_forgets_by_identity(self):
+        win = self._window()
+        self.addCleanup(win.close)
+        file = self._make_file()
+        self._load_into(win, file)
+        old = file.parent.as_posix() + "/./" + file.name
+        raw = [dict(path=str(file), key="seismic"), dict(path=old, key="seismic"),
+               dict(path=old, key="other")]
+        win._settings.setValue("session/recent", json.dumps(raw))
+        win._fill_recent_menu()
+        self.assertEqual([row.number for row in win.recent_menu.rows], ["1 · ", ""])
+        win._forget_recent(session.Entry(old, "seismic"))
+        self.assertEqual([e.key for e in win._recent_entries()], ["other"])
 
     def test_recent_relocate_preserves_other_rows_and_variable(self):
         win = self._window()

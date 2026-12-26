@@ -32,7 +32,7 @@ Click the version badge or select [设置 → 关于 SeisView](assets/about.png)
 
 - In Settings → Appearance, select 减少动态效果 to skip transitions for the sidebar, settings groups, layouts and 3D camera. The startup animation has its own setting.
 - The [analysis window](assets/workspace-single-analysis.png) shows difference analysis when at least two sources can display sections in the current direction. If their grids differ, the page explains why subtraction is unavailable. A single trace hides the f-k spectrum.
-- Minimized analysis windows defer display updates until restored.
+- Switching analysis pages keeps the window size. Minimize to the 分析 button and press F6 to resume with the same selection, measurements and zoom.
 
 - The startup sweep keeps moving independently as the workspace loads. Skip restoration to start with an empty window.
 - Hover over or drag the green reference line to see shot and receiver numbers. The label flips near the right edge.
@@ -277,12 +277,15 @@ dist\SeisView\SeisView.exe
 
 ## Changelog
 
-### v0.8.1 compared with v0.7.8
+### v0.8.11 compared with v0.7.8
 
-- Compare four sections in a 2 × 2 grid and browse slices independently in the analysis window.
+- Compare four sections in a 2 × 2 grid. Drag titles to reorder panels and double-click to inspect a section.
+- Scrub through slices with live previews. Follow the main window or browse independently and send the selected slice back.
+- Switch analysis pages without resizing the window. Minimize to the toolbar and press F6 to resume.
 - Inspect aligned amplitudes in each plot header and expand the difference statistics on demand.
 - Export spectral curves and regional tables as CSV, save matrices with JSON metadata, or export annotated measurements and three-panel comparisons.
 - Match the workspace layout, swap panels with their annotations and compare multiple residuals on one scale.
+- Choose how the main window adapts to data. Loading, restoring and clearing data now involve fewer layout changes. Equivalent Windows paths share one recent entry per variable.
 
 ### v0.7.8 compared with v0.6.10
 

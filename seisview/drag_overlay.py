@@ -3,6 +3,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, QPointF, QRectF
 
 from . import style
+from .drop_plan import DropPlan
 
 
 def tint(color, alpha):
@@ -30,6 +31,8 @@ class DragOverlay(QtWidgets.QWidget):
         self.frame = area.grab()
         self.dpr = self.frame.devicePixelRatio()
         self.plan = None
+        # Visual only. Returning to the original panel must not rebuild the layout.
+        self.home = DropPlan(rects, "放回原位") if isinstance(source, str) else None
         self.aim = self.prev = self.goal = QRectF()
         self.pointer = QPointF()
         self.picked = self.strength = self.progress = 0.
@@ -43,7 +46,7 @@ class DragOverlay(QtWidgets.QWidget):
         self.card = self._thumbnail()
         self.show()
         self.raise_()
-        self._play(self.pickup, 100)
+        self._play(self.pickup, style.MOTION["fast"])
 
     def _animation(self, callback):
         animation = QtCore.QVariantAnimation(self)
@@ -113,6 +116,8 @@ class DragOverlay(QtWidgets.QWidget):
         old = self._card_rect()
         self.pointer = QPointF(point)
         self.update(old.united(self._card_rect()).adjusted(-12, -12, 12, 16).toAlignedRect())
+        if plan is None and self.origin.contains(self.pointer):
+            plan = self.home
         if self.plan is plan:
             return
         self.motion.stop()
@@ -129,7 +134,7 @@ class DragOverlay(QtWidgets.QWidget):
         self.start_strength = self.strength
         self.goal = QRectF(plan.rects[self.source]) if plan else self.aim
         self.prev = self.aim if self.strength > .01 else self.goal
-        self._play(self.motion, 120 if self.strength else 80)
+        self._play(self.motion, style.MOTION["target" if self.strength else "hint"])
         self.update()
 
     def _retarget(self, value):
@@ -147,7 +152,7 @@ class DragOverlay(QtWidgets.QWidget):
         if style.reduce_motion:
             self.discard()
         else:
-            self._play(self.finish, 180 if destinations else 120)
+            self._play(self.finish, style.MOTION["base" if destinations else "target"])
 
     def _settle(self, value):
         self.progress = value
@@ -180,10 +185,19 @@ class DragOverlay(QtWidgets.QWidget):
                 p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT), 4, Qt.SolidLine, Qt.RoundCap))
                 p.drawLine(QPointF(x, rect.top()+5), QPointF(x, rect.bottom()-5))
             # Keep the verb legible on both white seismic plots and dark traces.
-            pill = QRectF(0, 0, 64, 28)
+            width = max(64, p.fontMetrics().horizontalAdvance(self.plan.action) + 24)
+            pill = QRectF(0, 0, width, 28)
             pill.moveCenter(rect.center())
-            if self._card_rect().intersects(pill):
-                pill.moveTop(rect.top()+12)
+            # A short waveform strip has little vertical clearance. Prefer a
+            # free side when the thumbnail overlaps both the centre and top.
+            card = self._card_rect().adjusted(-6, -6, 6, 6)
+            if card.intersects(pill):
+                for center in (QPointF(rect.center().x(), rect.top()+24),
+                               QPointF(rect.left()+width/2+12, rect.center().y()),
+                               QPointF(rect.right()-width/2-12, rect.center().y())):
+                    pill.moveCenter(center)
+                    if not card.intersects(pill):
+                        break
             p.setPen(Qt.NoPen)
             p.setBrush(QtGui.QColor(style.ACCENT))
             p.drawRoundedRect(pill, 14, 14)

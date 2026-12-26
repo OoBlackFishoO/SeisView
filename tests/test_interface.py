@@ -342,12 +342,142 @@ class InterfaceTest(unittest.TestCase):
         w.btn_sample.click()
         self.assertTrue(w.left_wrap.isVisible())
 
+    def test_rapid_header_clicks_and_interrupted_group_animation(self):
+        w = self.w
+        card = w.cards["data"]
+        transitions = []
+        card.toggled.connect(transitions.append)
+        for target in (card.header, card.title, card.arrow):
+            transitions.clear()
+            QtTest.QTest.mouseClick(target, QtCore.Qt.LeftButton)
+            QtTest.QTest.qWait(25)
+            QtTest.QTest.mouseDClick(target, QtCore.Qt.LeftButton)
+            QtTest.QTest.mouseRelease(target, QtCore.Qt.LeftButton)
+            self.assertEqual(transitions, [False, True])
+        w._set_all_groups(False)
+        QtTest.QTest.qWait(35)
+        w._set_all_groups(True, keys=["density"])
+        QtTest.QTest.qWait(270)
+        self.assertEqual(card.anim_height, 0)
+        self.assertEqual(card._body.height(), 0)
+        self.assertGreater(w.cards["density"].anim_height, 100000)
+        w._set_all_groups(True)
+        card.toggle()
+        card.toggle()
+        QtTest.QTest.qWait(270)
+        self.assertIsNone(card._batch)
+        self.assertGreater(card.anim_height, 100000)
+        self.assertGreater(card._body.height(), 0)
+
+    def test_cut_buttons_fit_below_the_frame_border(self):
+        w = self.w
+        for compact in (False, True):
+            w.sidebar.set_appearance("graphite", compact)
+            w._set_all_groups(False, animate=False)
+            w._set_all_groups(True, animate=False)
+            QtTest.QTest.qWait(70)
+            card = w.cards["cut"]
+            row = w.mode_ctl
+            rect = QtCore.QRect(row.mapTo(card._body, QtCore.QPoint()), row.size())
+            self.assertTrue(card._body.rect().contains(rect), (rect, card._body.rect()))
+        w.sidebar.set_appearance("graphite", False)
+
+    def test_detail_controls_stay_anchored_on_reversal(self):
+        w = self.w
+        painted = []
+
+        class Monitor(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QtCore.QEvent.Paint:
+                    painted.append((obj.mapTo(card, QtCore.QPoint()).y(), obj.height()))
+                return False
+
+        monitor = Monitor()
+        for key, button, field in (("data", w.btn_scales, w.spin_dt),
+                                   ("density", w.btn_render, w.clim_combo)):
+            card = w.cards[key]
+            painted.clear()
+            anchor = (button.mapTo(card, QtCore.QPoint()).y(), button.height())
+            button.installEventFilter(monitor)
+            for delay in (230, 25, 40, 230):
+                button.click()
+                QtTest.QTest.qWait(delay)
+            button.removeEventFilter(monitor)
+            self.assertEqual(set(painted), {anchor})
+            self.assertFalse(button.isChecked())
+            self.assertFalse(field.isVisible())
+
+    def test_enter_does_not_replace_an_open_source(self):
+        from seisview.widgets import ImportIntentDialog
+        for allowed, full, expected in [(True, False, "compare"), (False, False, "new"),
+                                        (True, True, "new")]:
+            dialog = ImportIntentDialog("other.npy", "8×16", "base",
+                                        allow_compare=allowed, compare_blocked=full)
+            dialog.show()
+            self.app.processEvents()
+            QtTest.QTest.keyClick(dialog, QtCore.Qt.Key_Return)
+            self.assertEqual(dialog.choice, expected)
+            dialog.deleteLater()
+
+    def test_notice_restores_latest_position_without_stale_tooltip(self):
+        status = self.w.status
+        status.notify("导出完成", 60)
+        status.set_context("S 10", "dt 1 ms")
+        self.assertEqual(status.text(), "导出完成")
+        QtTest.QTest.qWait(100)
+        self.assertEqual((status.text(), status.toolTip()), ("S 10", "dt 1 ms"))
+        status.notify("已载入", 40)
+        status.setText("正在处理")
+        QtTest.QTest.qWait(80)
+        self.assertEqual((status.text(), status.toolTip()), ("正在处理", ""))
+
+    def test_seek_release_wins_over_scheduled_drag(self):
+        w = self.w
+        track = w.playhead
+        QtTest.QTest.mousePress(track, QtCore.Qt.LeftButton, pos=QtCore.QPoint(3, 10))
+        QtTest.QTest.mouseRelease(track, QtCore.Qt.LeftButton,
+                                  pos=QtCore.QPoint(track.width() - 1, 10))
+        self.assertEqual(w.pos[w.mode], w._navigation_count() - 1)
+        self.assertFalse(w.tools.seek_timer.isActive())
+        self.assertIsNone(w.tools.pending)
+
+    def test_3d_refresh_only_sends_changed_planes(self):
+        from unittest.mock import Mock
+        w = self.w
+        view = Mock(_vol=w.vol, face_keys={})
+        with patch.object(w, "view3d", view), patch.dict(w._content_shown, right=True):
+            w._refresh_faces()
+            self.assertEqual(set(view.update_faces.call_args.args[3]), {"shot", "recv", "time"})
+            w._refresh_faces()
+            self.assertEqual(view.update_faces.call_count, 1)
+            w.pos["recv"] += 1
+            w._refresh_faces()
+            self.assertEqual(set(view.update_faces.call_args.args[3]), {"recv"})
+            w.cmap_combo.set_cmap("gray")
+            w._refresh_faces()
+            self.assertEqual(set(view.update_faces.call_args.args[3]), {"shot", "recv", "time"})
+
+    def test_matching_file_names_in_batch(self):
+        sources = []
+        for folder in ("baseline", "trial"):
+            path = self.folder / folder / "out" / "same.npy"
+            path.parent.mkdir(parents=True)
+            np.save(path, np.ones((4, 6, 20), dtype="f4"))
+            sources.append((str(path), loaders.list_variables(path)))
+        dialog = BatchImport(self.w, sources)
+        self.assertEqual([r.label.accessibleName() for r in dialog.rows],
+                         ["baseline / same.npy", "trial / same.npy"])
+        self.assertNotEqual(dialog.rows[0].label.text(), dialog.rows[1].label.text())
+        dialog.close()
+
     def test_narrow_transport_wraps_and_recovers(self):
         w = self.w
         # Exercise both directions even on platforms with very wide fallback fonts.
         w.tools.setFixedWidth(404)
         QtTest.QTest.qWait(60)
         self.assertTrue(w.tools.wrapped)
+        self.assertTrue(w.tools.gradient.isVisible())
+        self.assertLess(w.tools.legend.geometry().bottom(), w.tools.navigation.y())
         self.assertGreater(w.slice_slider.mapTo(w.tools, QtCore.QPoint()).y(), w.btn_play.y())
         self.assertLess(w.speed_combo.geometry().right(), w.chk_loop.x())
         self.assertTrue(w.slice_slider.rect().contains(w.slice_slider.editor.geometry()))

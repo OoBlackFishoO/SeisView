@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6 import QtWidgets
 
 from .volume import SLICE_LABELS
-from .widgets import (ColormapCombo, DisclosureButton, FoldCard, MarkedCheckBox,
+from .widgets import (ColormapCombo, DisclosureButton, DisclosurePanel, FoldCard, MarkedCheckBox,
                       SegmentedControl, SliderRow, VariableTable,
                       WheelSafeComboBox, WheelSafeDoubleSpinBox,
                       WheelSafeSpinBox)
@@ -63,15 +63,16 @@ class SettingsCards:
         self.host.btn_scales = DisclosureButton("物理标尺")
         self.host.btn_scales.setToolTip("设置当前数据的采样间隔、检波器间距和炮点间距")
         actions.addWidget(self.host.btn_scales, 1)
-        lay.addLayout(actions)
+        section = QtWidgets.QVBoxLayout()
+        section.setSpacing(0)
+        section.addLayout(actions)
+        lay.addLayout(section)
         scales = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(scales)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(5)
-        scales.hide()
-        self.host.btn_scales.toggled.connect(scales.setVisible)
-        lay.addWidget(scales)
+        section.addWidget(DisclosurePanel(self.host.btn_scales, scales))
         self.host.spin_dt = self.host._spin(0.000001, 1.0, 0.001, 6, " s")
         self.host.spin_dx = self.host._spin(0.01, 10000.0, 12.5, 3, " m")
         self.host.spin_ds = self.host._spin(0.01, 10000.0, 25.0, 3, " m")
@@ -174,7 +175,13 @@ class SettingsCards:
         actions.addStretch(1)
         self.host.btn_render = DisclosureButton("色限与抽稀")
         actions.addWidget(self.host.btn_render)
-        lay.addLayout(actions)
+        section = QtWidgets.QVBoxLayout()
+        section.setSpacing(0)
+        controls = QtWidgets.QVBoxLayout()
+        controls.setSpacing(lay.spacing())
+        controls.addLayout(actions)
+        section.addLayout(controls)
+        lay.addLayout(section)
 
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -188,12 +195,10 @@ class SettingsCards:
         self.host.combo_agc.currentIndexChanged.connect(self.host._refresh_density)
         row.addWidget(lab3)
         row.addWidget(self.host.combo_agc, 1)
-        lay.addLayout(row)
+        controls.addLayout(row)
 
         advanced = QtWidgets.QWidget()
-        advanced.hide()
-        self.host.btn_render.toggled.connect(advanced.setVisible)
-        lay.addWidget(advanced)
+        section.addWidget(DisclosurePanel(self.host.btn_render, advanced))
         details = QtWidgets.QVBoxLayout(advanced)
         details.setContentsMargins(0, 0, 0, 0)
         r2 = QtWidgets.QHBoxLayout()

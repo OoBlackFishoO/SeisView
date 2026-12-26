@@ -45,6 +45,23 @@ def run(win, folder, splash=None):
         img.save(str(folder / f"{name}-gl.png"))
         return img
 
+    def exercise_returns():
+        before = win.docking._rects(False)
+        header, area = win.trace_header, win.work_host
+        start = header.mapToGlobal(header.rect().center())
+        win._begin_drag(header, win.trace_frame, start)
+        win._move_drag(area.mapToGlobal(area.rect().center()))
+        win._move_drag(start)
+        settle(190)
+        overlay = win.docking.overlay
+        assert win._drag["intent"] is None and overlay.plan.action == "放回原位"
+        assert overlay.aim == overlay.origin
+        win.grab().save(str(folder / f"trace-return-{len(before)}.png"))
+        win._finish_drag(start)
+        settle(240)
+        assert win.docking.overlay is None and before == win.docking._rects(False)
+        log("waveform return preview, panels", len(before))
+
     def exercise(three):
         header = win.slice_header
         pos = header.mapToGlobal(header.rect().center())
@@ -92,6 +109,32 @@ def run(win, folder, splash=None):
         assert win.btn_sample.isVisible() and win.btn_compare_sample.isVisible()
         assert win.welcome_settings.isVisible() and not win.body_split.isVisible()
         capture("welcome")
+        # Keep one read pending long enough to inspect the real native compositor.
+        from .loading import LoadCard
+        from .tasks import Cancelled
+        import time
+        card = LoadCard(win, ["original.npy", "mme_output.npy", "reference.npy"])
+        card.index = 1
+        frames = []
+
+        def snapshot_read():
+            frames.append(card.signal.grab().toImage())
+            if len(frames) == 1:
+                capture("loading")
+                card.grab().save(str(folder / "load-card.png"))
+
+        QtCore.QTimer.singleShot(370, card, snapshot_read)
+        QtCore.QTimer.singleShot(540, card, snapshot_read)
+        QtCore.QTimer.singleShot(650, card, card.stop.click)
+        try:
+            card.run(lambda ctx: time.sleep(.95), "正在读取数据…")
+            raise AssertionError("cancel was ignored")
+        except Cancelled:
+            assert card.cancelled and len(frames) == 2 and frames[0] != frames[1]
+            log("animated batch load and cancellation passed")
+        finally:
+            card.finish()
+        settle(200)
         from .session import Entry
         win.recent_shortcuts.refresh([Entry(f"D:/SeisView/{case}/mme_output.npy", "mme_output")
                                       for case in ("模型 A/原始记录", "模型 B/处理结果")])
@@ -155,7 +198,10 @@ def run(win, folder, splash=None):
         log("reference hover and edge alignment passed")
         from .analysis_dialog import TIME_FREQ, FK, REGION, MEASURE
         assert win.btn_analysis.isVisible()
-        settle(550)
+        # Idle preparation yields between groups and can pause during interaction.
+        deadline = perf_counter() + 4
+        while win._analysis is None and perf_counter() < deadline:
+            settle(35)
         assert win._analysis and not win._analysis.isVisible()
         start = perf_counter()
         win.btn_analysis.click()
@@ -164,12 +210,20 @@ def run(win, folder, splash=None):
         log("analysis first paint ms", round((perf_counter()-start)*1000))
         settle()
         assert len(inspector.spectrum.sample_data[0]) == 2
-        inspector.showMinimized()
+        if sys.platform == "win32":
+            # Send the actual title-bar minimize command to this test window.
+            import ctypes
+            ctypes.windll.user32.SendMessageW(ctypes.c_void_p(int(inspector.winId())), 0x0112, 0xf020, 0)
+        else:
+            inspector.showMinimized()
         settle()
-        assert inspector.isMinimized() and win.isEnabled() and not inspector.isModal()
+        assert inspector.parked and inspector.isHidden() and win.isEnabled() and not inspector.isModal()
+        assert win.btn_analysis.property("parked")
+        capture("analysis-parked")
         win.btn_analysis.click()
         settle()
-        assert win._analysis is inspector and not inspector.isMinimized()
+        assert win._analysis is inspector and inspector.isVisible() and not inspector.isMinimized()
+        assert not inspector.parked and not win.btn_analysis.property("parked")
         log("analysis minimize and restore passed")
         nav = inspector.navigation
         original = inspector.index.value()
@@ -193,8 +247,10 @@ def run(win, folder, splash=None):
         assert track.position() == inspector._drawn == 7 and win.pos["shot"] == original
         assert inspector.action.isEnabled() and not nav.following and nav.workspace.isVisible()
         inspector.grab().save(str(folder / "analysis-navigation.png"))
+        analysis_geometry = inspector.geometry()
         inspector.diff_tab.click()
         settle(240)
+        assert inspector.geometry() == analysis_geometry
         assert inspector.difference.position == 7 and nav.isVisible()
         nav._seek(4)
         settle(200)
@@ -213,6 +269,7 @@ def run(win, folder, splash=None):
         assert not nav.workspace.isVisible() and inspector.difference.position == original
         inspector.pages.button(0).click()
         settle(200)
+        assert inspector.geometry() == analysis_geometry
         assert inspector.index.value() == original
         log("analysis local seek, shared difference position and follow passed")
 
@@ -339,7 +396,13 @@ def run(win, folder, splash=None):
         win.tools.set_alias(1, "双倍振幅")
         assert "双倍振幅" in win.tools.source_buttons[1].text()
         win.btn_clear.click()
+        if win._window_anim_running():
+            assert win.slice_empty.isVisible() and win.body_split.isHidden()
+            assert win.welcome_content.graphicsEffect().opacity() < 1.
+            settle(65)
+            capture("home-transition")
         settle()
+        assert win.welcome_content.graphicsEffect() is None
         assert win._cleared and "最近文件" in win.status.text()
         capture("undo-clear")
         win._fill_recent_menu()
@@ -352,6 +415,7 @@ def run(win, folder, splash=None):
         from .sample import build_sample_volume
         win._append_dataset(build_sample_volume(), "", "C")
         settle(500)
+        assert win.section_grid.many and not win._content_shown["right"]
         win.btn_analysis.click()
         triple = win._analysis
         triple.kinds.button(FK).click()
@@ -369,8 +433,28 @@ def run(win, folder, splash=None):
         assert all("dB" in field.text() for _, field in triple.readout.fields if field.isVisible())
         triple.grab().save(str(folder / "fk-three.png"))
         assert triple.diff_tab.isEnabled()
-        triple.diff_tab.click()
+        class FloatingControls(QtCore.QObject):
+            def eventFilter(self, obj, event):
+                if (event.type() == QtCore.QEvent.Show
+                        and isinstance(obj, (QtWidgets.QComboBox, QtWidgets.QLabel)) and obj.isWindow()):
+                    floating.append(type(obj).__name__)
+                return False
+
+        floating = []
+        watcher = FloatingControls()
+        geometry = triple.geometry()
+        app.installEventFilter(watcher)
+        try:
+            triple.diff_tab.click()
+            settle(150)
+            assert triple.geometry() == geometry
+            triple.close()
+            win.open_analysis()
+        finally:
+            app.removeEventFilter(watcher)
         settle()
+        assert not floating and triple.size() == geometry.size(), (floating, geometry, triple.geometry())
+        log("analysis page size and reopen without floating controls passed", triple.size())
         diff = triple.difference
         assert diff.isVisible() and diff.reference.count() == 3
         np.testing.assert_allclose(diff.delta, diff.arrays[0])
@@ -489,6 +573,7 @@ def run(win, folder, splash=None):
         paper = ExportDialog([dict(label=ds.key, vol=ds.vol, pos=ds.pos, display_name=ds.display_name)
                               for ds in win.datasets], win.active, folder, "sheet",
                              line_styles=win.line_styles, mode=win.mode, parent=win)
+        paper.output_paths = lambda: win.export_service.output_paths(paper)
         paper.studio.bind(win.export_service.preview_figure, win.render_slots())
         paper.content_ctl.set_value("slice_image")
         paper._on_content()
@@ -502,6 +587,27 @@ def run(win, folder, splash=None):
         settle(400)
         assert not paper.studio.canvas.image.isNull() and paper.sheet.enhanced()
         paper.grab().save(str(folder / "four-residuals.png"))
+        assert "拼图" in paper.studio.preview_title.text()
+        paper.content_ctl.set_value("slices")
+        paper._on_content()
+        paper.combo_scope.setCurrentIndex(paper.combo_scope.findData("all"))
+        settle(250)
+        assert paper.receipt.isVisible() and not paper.studio.save_project.isVisible()
+        assert len([row for row, _ in paper.receipt.rows if row.isVisible()]) == 4
+        assert "_d1" in paper.slice_preview.text()
+        paper.grab().save(str(folder / "conversion.png"))
+        confirmations = []
+
+        def inspect_confirmation():
+            for box in paper.findChildren(QtWidgets.QMessageBox):
+                if box.isVisible():
+                    confirmations.append(box.text())
+                    box.grab().save(str(folder / "conversion-confirm.png"))
+                    box.reject()
+
+        QtCore.QTimer.singleShot(150, paper, inspect_confirmation)
+        assert not paper._confirm() and confirmations, confirmations
+        log("four-source conversion review passed")
         paper.close()
         paper.deleteLater()
         log("four spectra, SVG, CSV, workspace composition and grouped residuals passed")
@@ -520,6 +626,7 @@ def run(win, folder, splash=None):
         win.panels[3].remove_source.click()
         settle()
         assert not grid.quad and grid.rows[0].count() == 3
+        assert not win._content_shown["right"]
         log("four synchronized sections, detail, 3D override and return passed")
         win.panels[1].remove_source.click()
         settle()
@@ -565,6 +672,13 @@ def run(win, folder, splash=None):
             assert control.width() >= min(control.minimumSizeHint().width(), control.maximumWidth()), control
         assert win.slice_slider.rect().contains(win.slice_slider.editor.geometry())
         log("transport rows", 1 + int(win.tools.wrapped), "track", win.playhead.width())
+        win.cards["cut"].set_expanded(True, animate=False)
+        settle(150)
+        row = win.mode_ctl
+        clip = win.cards["cut"]._body
+        full = QtCore.QRect(row.mapTo(clip, QtCore.QPoint()), row.size())
+        assert clip.rect().contains(full), (full, clip.rect())
+        log("slice buttons and container heights", row.height(), clip.height())
         capture("initial")
         anchor = win.btn_left_dock.mapToGlobal(QtCore.QPoint())
         original_width = win.width()
@@ -603,6 +717,7 @@ def run(win, folder, splash=None):
         settle()
         assert win.pos["shot"] == 5 and win.pos["recv"] == 7
         log("focus restored", before, "S", win.pos["shot"], "R", win.pos["recv"])
+        exercise_returns()
         exercise(False)
         win._toggle_content("right")
         settle(750)
@@ -649,6 +764,23 @@ def run(win, folder, splash=None):
         assert len(widths) == 1 and not interrupted
         capture("settings")
         assert rotated != verify_gl("changed")
+        anchored = set()
+
+        class ScaleMonitor(QtCore.QObject):
+            def eventFilter(self, obj, ev):
+                if ev.type() == QtCore.QEvent.Paint:
+                    anchored.add((obj.mapTo(win.cards["data"], QtCore.QPoint()).y(), obj.height()))
+                return False
+
+        monitor = ScaleMonitor()
+        win.btn_scales.installEventFilter(monitor)
+        for delay in (240, 35, 30, 240):
+            win.btn_scales.click()
+            settle(delay)
+        win.btn_scales.removeEventFilter(monitor)
+        assert len(anchored) == 1 and win.spin_dt.isVisible(), anchored
+        log("scale button y/height during rapid toggles", anchored)
+        exercise_returns()
         exercise(True)
         verify_gl("docked")
         # Switch the pinned axis too. This moves the GL pane between splitters.

@@ -5,6 +5,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import style
 from .models import source_hint
+from .session import recent_id
 
 Qt = QtCore.Qt
 
@@ -75,8 +76,9 @@ class RecentRow(QtWidgets.QPushButton):
     def bind(self, entry, entries):
         self.entry, self.entries = entry, entries
         self.missing = bool(self.menu and not entry.exists())
+        identity = recent_id(entry.path, entry.key)
         loaded = next((i for i, ds in enumerate(self.host.datasets)
-                       if ds.path and Path(ds.path) == Path(entry.path) and ds.key == entry.key), None)
+                       if ds.path and recent_id(ds.path, ds.key) == identity), None)
         color = style.TEXT_MUTE if self.missing else style.TEXT
         self.number = ""
         if loaded is not None and not self.missing:

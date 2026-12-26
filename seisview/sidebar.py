@@ -124,7 +124,7 @@ class SidebarController:
                     h.apply_layout_defaults(dlg.defaults.choices())
                 else:
                     h._save_ui_state()
-                    h.status.setText("设置已保存。")
+                    h.status.notify("设置已保存。")
             if dlg.reset_size.isChecked():
                 h._restore_recommended_size()
             elif previous_mode != h._size_mode and h._follow_layout:
@@ -274,7 +274,7 @@ class SidebarController:
                 FoldCard.ANIM_MS + 20 if grew and not style.reduce_motion else 0,
                 lambda c=card, t=token: self._jump_to_card(c, t))
         QtCore.QTimer.singleShot(700, self.host._clear_active_group)
-        self.host.status.setText(f"已跳到「{self.host.GROUP_TITLES[key]}」设置。")
+        self.host.status.notify(f"已跳到「{self.host.GROUP_TITLES[key]}」设置。")
 
     def _jump_to_card(self, card: QtWidgets.QWidget, token: int) -> None:
         """把目标卡片滚进视野；多拍执行以吃掉落后的布局刷新。"""
@@ -336,47 +336,49 @@ class SidebarController:
                         animate: bool = True) -> None:
         """把 ``keys`` 里的分组收放到 ``on``（默认 = 已加入侧边栏的那些组）。
 
-        这些卡片共用**一个进度**：每帧只算一次插值、只触发一次布局，比多张卡片各推
-        一次顺得多。动画期间还把垂直滚动条钉成"常显"，免得它中途出现/消失把整列
-        宽度一起改掉（那会让内容逐帧重排）。
+        批量动画共用进度。单独点击的分组立即接管自己的高度，其他分组继续完成。
         """
-        keys = [k for k in self.host.GROUP_ORDER
-                if (keys is None or k in keys)]
+        keys = [k for k in self.host.GROUP_ORDER if keys is None or k in keys]
         if not keys:
             self.host._after_group_change()
             return
+        self._anchor_revision += 1
+        previous = self.host._group_anim
+        if previous is not None:
+            previous.stop()
+            self.host._group_anim = None
+            for key, card in self.host.cards.items():
+                if key not in keys and card._batch is previous:
+                    card.end_anim()
+
+        anim = QtCore.QVariantAnimation(self.host) if animate and not style.reduce_motion else None
         self.host._group_anim_busy = True
         try:
-            spans = [(self.host.cards[k], self.host.cards[k].begin_anim(on)) for k in keys]
+            cards = [self.host.cards[k] for k in keys]
+            spans = [(card, card.begin_anim(on, anim)) for card in cards]
         finally:
             self.host._group_anim_busy = False
 
-        if self.host._group_anim is not None:
-            self.host._group_anim.stop()
-            self.host._group_anim = None
-
-        if not animate or style.reduce_motion:
-            for card, (_start, target) in spans:
-                card.set_anim_height(target)
+        if anim is None:
+            for card in cards:
                 card.end_anim()
             self.host._after_group_change()
             return
 
-        anim = QtCore.QVariantAnimation(self.host)
         anim.setDuration(FoldCard.ANIM_MS + 15)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(style.ease_out())
 
         # A single card may reverse mid-flight. Its own animation then owns its height.
         def _frame(v) -> None:
             for card, (start, target) in spans:
-                if card.is_expanded() == on:
+                if card._batch is anim:
                     card.set_anim_height(start + (target - start) * float(v))
 
         def _done() -> None:
             for card, (_start, target) in spans:
-                if card.is_expanded() == on:
+                if card._batch is anim:
                     card.set_anim_height(target)
                     card.end_anim()
             self.host._group_anim = None
@@ -397,7 +399,7 @@ class SidebarController:
             self.host.left_body.verticalScrollBar().setValue(0)
 
     def _on_group_toggled(self, key: str, on: bool) -> None:
-        """某个分组被收放（点箭头 / 点整行 / 双击标题行）。
+        """某个分组被收放（点箭头 / 点整行）。
 
         不再有"手风琴"联动：多组可以自由同时展开，一组被收掉不影响其他组 ——
         这里是纯粹的"记状态 + 刷摘要"，把每个分组当成一件独立的事。
@@ -586,7 +588,7 @@ class SidebarController:
         if self.host._theme_key == style.SYSTEM_KEY:
             light = style.current_theme() == "paper"
             label += f"（当前跟随到{'纸白' if light else '石墨蓝'}）"
-        self.host.status.setText(f"已切换主题：{label}")
+        self.host.status.notify(f"已切换主题：{label}")
 
     def _sync_color_scheme_hook(self) -> None:
         """只在"跟随系统"时监听系统深浅变化，换到固定主题就把连接摘掉。"""
@@ -691,7 +693,7 @@ class SidebarController:
             self.host.left_wrap.setMinimumWidth(0)
             self.host.left_wrap.setMaximumWidth(16777215)
             self.host._freeze_content_width(self.host.left_content.width())
-            self.host.status.setText("已收起设置面板。")
+            self.host.status.notify("已收起设置面板。")
             pin = self.host._pin_left_rail
         else:
             self.host.left_wrap.setMinimumWidth(0)
@@ -701,7 +703,7 @@ class SidebarController:
             self.host.btn_left_dock.raise_()
             # 同样先把内容钉在最终宽度上：动画里只有"露出来的部分"在变，内部不重排
             self.host._freeze_content_width(new_left)
-            self.host.status.setText("已展开设置面板。")
+            self.host.status.notify("已展开设置面板。")
             pin = self.host._pin_left_open
 
         def _finished() -> None:
@@ -813,6 +815,9 @@ class SidebarController:
         anim.valueChanged.connect(frame)
         anim.finished.connect(done)
         self._left_anim = anim
+        if not fixed_right:
+            from .workspace import ResizePreview
+            ResizePreview.attach(self.host, anim)
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _pin_left_rail(self) -> None:

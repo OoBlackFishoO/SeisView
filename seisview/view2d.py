@@ -155,6 +155,8 @@ class _HoverLabel(QtWidgets.QLabel):
         return QtCore.QSize(0, fm.height() * max(1, len(self._full.splitlines())) + 10)
 
     def set_full_text(self, text: str) -> None:
+        if self._full == text:
+            return
         self._full = str(text)
         self.setToolTip(self._full)
         self._apply_elide()
@@ -294,8 +296,7 @@ class SliceView(pg.PlotWidget):
     traceStepped = QtCore.Signal(int)          # 聚焦时 ←/→：目标道 ±1
 
     def __init__(self, parent=None):
-        super().__init__(parent, background=style.GL_BG)
-        self.setMenuEnabled(False)
+        super().__init__(parent, background=style.GL_BG, enableMenu=False)
         self.setMouseEnabled(x=True, y=True)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
 
@@ -741,7 +742,7 @@ class SlicePanel(QtWidgets.QFrame):
         self._place_hud()
         if not self.hover.isVisible():
             self.hover.show()
-        self.hover.raise_()                     # 必须在图像之上
+            self.hover.raise_()
 
     def reset_hover(self) -> None:
         """鼠标离开画面：读数**收起来**。
@@ -763,7 +764,10 @@ class SlicePanel(QtWidgets.QFrame):
             area = self.view.rect()
         hint = self.hover.sizeHint()
         avail = max(1, area.width() - 2 * self.HUD_MARGIN)
-        width = max(1, min(max(hint.width(), self.HUD_MIN_W), avail))
+        # Reserve a signed scientific value so a change of sign or a digit
+        # crossing does not move the entire readout under the cursor.
+        reserve = self.hover.fontMetrics().horizontalAdvance("原值  -1.23456e-03") + 24
+        width = min(max(hint.width(), self.HUD_MIN_W, reserve), avail)
         height = min(hint.height(), max(1, area.height() - 2*self.HUD_MARGIN))
         right = QtCore.QRect(area.right() - width - self.HUD_MARGIN + 1,
                              area.bottom() - height - self.HUD_MARGIN + 1, width, height)
@@ -777,7 +781,8 @@ class SlicePanel(QtWidgets.QFrame):
                 target.moveLeft(area.left() + self.HUD_MARGIN)
                 if target.adjusted(-6, -6, 6, 6).contains(point):
                     target.moveTop(area.top() + self.HUD_MARGIN)
-        self.hover.setGeometry(target)
+        if self.hover.geometry() != target:
+            self.hover.setGeometry(target)
 
     def eventFilter(self, obj, ev) -> bool:                # noqa: N802 （Qt 接口名）
         """调整面板时旧坐标已失效，等下次移动鼠标再按新视口取值。"""
@@ -1008,8 +1013,7 @@ def _figure_plot(options: ExportFigureOptions, px_w: int,
                 force_edges=(options.x_edge_ticks if side in ("bottom", "top")
                              else options.y_edge_ticks))
             for side in ("left", "right", "top", "bottom")}
-    plot = pg.PlotWidget(background=_figure_background(options), axisItems=axes)
-    plot.setMenuEnabled(False)
+    plot = pg.PlotWidget(background=_figure_background(options), axisItems=axes, enableMenu=False)
     plot.resize(px_w, px_h)
     _apply_figure_margins(plot, options)
     for side in ("left", "bottom", "top", "right"):

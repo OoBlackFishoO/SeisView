@@ -654,6 +654,38 @@ class GuiRegressionTest(unittest.TestCase):
         self.assertLessEqual(abs(self.win.width() - w), 6, (self.win.width(), w))
         self.assertLessEqual(abs(self.win.height() - h), 6, (self.win.height(), h))
 
+    def test_home_fade_tracks_resize_and_stops_on_import(self):
+        w = self.win
+        w.resize(1400, 800)
+        w.clear_data()
+        self.assertTrue(w.slice_empty.isVisible() and w.body_split.isHidden())
+        self.assertEqual(w.width(), 1400)
+        anim = w._layout_anim
+        anim.setCurrentTime(anim.duration() // 4)
+        self.assertTrue(w._default_window_size()[0] < w.width() < 1400)
+        self.assertTrue(.16 < w.welcome_content.graphicsEffect().opacity() < 1.)
+        w._install_primary(_volume(), "", "A")
+        self.assertIsNone(w.welcome_content.graphicsEffect())
+        self.assertTrue(w.body_split.isVisible())
+        self.assertFalse(w._window_anim_running())
+
+    def test_home_respects_fixed_size_and_reduced_motion(self):
+        from unittest.mock import patch
+        w = self.win
+        w._size_mode = "fixed"
+        w.resize(1400, 800)
+        w.clear_data()
+        w._layout_anim.setCurrentTime(w._layout_anim.duration())
+        self.assertEqual(w.width(), 1400)
+        self.assertIsNone(w.welcome_content.graphicsEffect())
+        w._install_primary(_volume(), "", "A")
+        w._size_mode = "smart"
+        with patch.object(mw.style, "reduce_motion", True):
+            w.clear_data()
+        self.assertEqual(w.size().toTuple(), w._default_window_size())
+        self.assertIsNone(w.welcome_content.graphicsEffect())
+        self.assertFalse(w._window_anim_running())
+
     def test_reorder_keeps_panel_and_slot_during_pickup(self):
         w = self.win
         w._solo("slice")

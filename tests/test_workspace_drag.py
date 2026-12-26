@@ -73,6 +73,27 @@ class WorkspaceDrag(unittest.TestCase):
                     self.assertLessEqual(max(abs(a-b) for a,b in zip(rect.getRect(), actual[k].getRect())),
                                          7, (src, expected, k, plan.rects, actual))
 
+    def test_return_hint_is_visual_only_for_each_workspace_panel(self):
+        self.load(1)
+        w = self.w
+        before = w.docking._rects(False)
+        with patch.object(w.layout_engine, "apply_drop") as apply:
+            for src in ("slice", "trace", "right"):
+                header = getattr(w, src+"_header")
+                origin = header.mapToGlobal(header.rect().center())
+                self.begin(src, w.work_host.mapToGlobal(w.work_host.rect().center()))
+                w._move_drag(origin)
+                overlay = w.docking.overlay
+                self.assertIsNone(w._drag["intent"])
+                self.assertEqual(overlay.plan.action, "放回原位")
+                self.assertEqual(overlay.goal, overlay.origin)
+                w._move_drag(w.work_host.mapToGlobal(QPoint(-20, -20)))
+                self.assertIsNone(overlay.plan)
+                w._finish_drag(origin)
+                w.docking.cancel(immediate=True)
+            apply.assert_not_called()
+        self.assertEqual(before, w.docking._rects(False))
+
     def test_insert_moves_cached_images_ranges_and_source_together(self):
         self.load(3)
         w = self.w

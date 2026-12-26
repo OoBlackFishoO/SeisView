@@ -68,7 +68,8 @@ class ExportService:
         dlg.snapshot = initial
         dlg.source_paths = [ds.path for ds in host.datasets if ds.path]
         dlg.studio.bind(self.preview_figure, host.render_slots())
-        dlg.content_ctl.set_value("slice_image" if host.active in host.render_slots() else "wave_image")
+        section = host.active in host.render_slots() or (analysis and analysis.get("difference"))
+        dlg.content_ctl.set_value("slice_image" if section else "wave_image")
         dlg._on_content()
         try:
             if analysis is not None:
@@ -110,7 +111,7 @@ class ExportService:
             chaser["shown"] = min(target, shown + step)
             prog.setValue(chaser["shown"])
 
-        timer = QtCore.QTimer(host)
+        timer = QtCore.QTimer(prog)
         timer.setInterval(40)
         timer.timeout.connect(tick)
         timer.start()
@@ -141,29 +142,30 @@ class ExportService:
                     dlg, on_progress,
                     prog.wasCanceled if targets > 1 else None)
                 timer.stop()
-                prog.setValue(100)
-                prog.close()
                 canceled = prog.wasCanceled() and len(made) < targets
+                if not canceled:
+                    prog.setValue(100)
+                prog.close()
                 if canceled:
                     where = f" → {Path(made[0]).parent}" if made else "。"
-                    host.status.setText(
+                    host.status.notify(
                         f"已取消导出：已写出 {len(made)} / {targets} 张图{where}")
                 elif content == "wave_image":
-                    host.status.setText(f"已导出波形图 → {made[0]}")
+                    host.status.notify(f"已导出波形图 → {made[0]}")
                 elif content == "wiggle_image":
-                    host.status.setText(f"已导出 wiggle 剖面图 → {made[0]}")
+                    host.status.notify(f"已导出 wiggle 剖面图 → {made[0]}")
                 elif made:
-                    host.status.setText(
+                    host.status.notify(
                         f"已导出 {len(made)} 张剖面图 → {Path(made[0]).parent}")
                 else:
-                    host.status.setText("没有生成任何图片。")
+                    host.status.notify("没有生成任何图片。")
                 return
             if content == "slices":
                 made = self.export_slices(dlg, on_progress, prog.wasCanceled)
                 timer.stop()
                 prog.setValue(100)
                 prog.close()
-                host.status.setText(
+                host.status.notify(
                     f"已逐剖面导出 {len(made)} 个 "
                     f"{exporter.LABEL_OF.get(dlg.fmt(), dlg.fmt())} "
                     f"文件 → {dlg.path()}")
@@ -182,13 +184,16 @@ class ExportService:
             prog.close()
             host._error("导出失败", f"{type(exc).__name__}: {exc}")
             return
-        timer.stop()
-        prog.setValue(100)
-        prog.close()
-        size = Path(out).stat().st_size
-        host.status.setText(
-            f"已导出 {exporter.LABEL_OF.get(dlg.fmt(), dlg.fmt())} → {out}"
-            f"（{size / 1024 ** 2:.1f} MB）")
+        else:
+            timer.stop()
+            prog.setValue(100)
+            prog.close()
+            size = Path(out).stat().st_size
+            host.status.notify(
+                f"已导出 {exporter.LABEL_OF.get(dlg.fmt(), dlg.fmt())} → {out}"
+                f"（{size / 1024 ** 2:.1f} MB）")
+        finally:
+            prog.deleteLater()
 
     # ------------------------------------------------------------ 逐剖面
     def _snapshot(self):

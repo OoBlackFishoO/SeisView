@@ -654,7 +654,7 @@ def _lazy_seismic(p: Path, info: dict):
 def _load_seismic(p: Path, progress=None, cancel=None) -> np.ndarray:
     report = progress or (lambda frac, text: None)
     t0 = time.perf_counter()
-    report(0.02, "正在扫描道头…")
+    report(0., "正在扫描道头…")
     info = _scan_seismic(p)
     t1 = time.perf_counter()
     lazy = _lazy_seismic(p, info)
@@ -674,13 +674,13 @@ def _load_seismic(p: Path, progress=None, cancel=None) -> np.ndarray:
             "请先在外部抽稀或只取一部分炮")
     cube = np.full((info["n_shot"], info["n_r"], info["ns"]), np.nan, dtype=np.float32)
     n_blocks = max(1, len(info["blocks"]))
-    report(0.15, f"正在整块读入（{info['n_shot']} 炮）…")
+    report(0., f"正在整块读入（{info['n_shot']} 炮）…")
     with _open_seismic(p) as f:
         for k, (kind, payload) in enumerate(info["blocks"]):
             if cancel is not None and cancel():
                 raise LoadCancelled()
             if k % 16 == 0:
-                report(0.15 + 0.8 * k / n_blocks, f"正在读第 {k + 1}/{n_blocks} 炮…")
+                report(k / n_blocks, f"正在读第 {k + 1}/{n_blocks} 炮…")
             if kind == "range":
                 start, stop, r0 = payload
                 cube[k, r0:r0 + (stop - start)] = np.asarray(
@@ -729,7 +729,7 @@ def load_array(path: str | os.PathLike, key: str,
     try:
         if suffix in SEISMIC_SUFFIXES:
             return _load_seismic(p, report, cancel)
-        report(0.05, "正在读取…")
+        report(0., "正在读取…")
         arr = _load_array_plain(p, key, suffix)
         if cancel is not None and cancel():
             raise LoadCancelled()

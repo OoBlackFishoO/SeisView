@@ -13,7 +13,7 @@ from .figure_assistant import apply_patch, controls, value
 from .figure_marks import Mark
 from .file_refresh import read_checked, source_roles
 from .volume import compare_plan
-from .workbench import apply_display, display_state
+from .workbench import display_state, prepare_display_limits
 
 FILTER = "SeisView 绘图工程 (*.svfig)"
 MAX_BYTES = 2_000_000
@@ -170,6 +170,7 @@ def add_button(d, row):
     QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), d, lambda: save_dialog(d))
     QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+S"), d, lambda: save_dialog(d, True))
     row.addWidget(button)
+    return button
 
 
 def parse(path, locate=None):
@@ -214,45 +215,59 @@ def parse(path, locate=None):
     return data
 
 
-def read_sources(data, ctx):
+def _read_source(src, ctx, clim):
+    ctx.check()
+    if "path" in src:
+        if src.get("stamp") and loaders.source_version(src["path"]) != src["stamp"]:
+            raise ValueError(f"源文件已变化或被移动，请重新打开 {Path(src['path']).name}")
+        v, infos = read_checked(src["path"], src["key"], src["roles"], src["shape"],
+                                src["scales"], ctx, clim=clim)
+    else:
+        from .sample import build_sample_volume
+        v, infos = build_sample_volume(), []
+        v.meta["demo_gain"] = src["demo"]
+        v.dt, v.dx, v.ds = src["scales"]
+        if src["demo"] == 2:
+            v.data *= 2
+        require(list(v.shape) == src["shape"], "示例数据版本已改变。")
+    v.name = src["name"]
+    return v, infos
+
+
+def restore_group(h, data, title):
+    """Share a single animated card and commit only after every source is ready."""
+    from .loading import LoadCard
+    sources = data["sources"]
+    card = LoadCard(h, [src.get("path") or src["name"] for src in sources])
+    clim = data["display"].get("clim_combo", "auto"), 1.
     ready = []
-    for src in data["sources"]:
-        ctx.check()
-        if "path" in src:
-            v, infos = read_checked(src["path"], src["key"], src["roles"], src["shape"],
-                                    src["scales"], ctx)
-        else:
-            from .sample import build_sample_volume
-            v, infos = build_sample_volume(), []
-            v.meta["demo_gain"] = src["demo"]
-            v.dt, v.dx, v.ds = src["scales"]
-            if src["demo"] == 2:
-                v.data *= 2
-            require(list(v.shape) == src["shape"], "示例数据版本已改变。")
-        v.name = src["name"]
-        ready.append((v, infos))
-    require(compare_plan([v for v, _ in ready]).ok, "工程的数据已无法对齐。")
-    return ready
+    try:
+        for i, src in enumerate(sources):
+            card.index = i
+            ready.append(card.run(lambda ctx, item=src: _read_source(item, ctx, clim),
+                                  "正在读取数据…", title=title))
+        require(compare_plan([v for v, _ in ready]).ok, "工程的数据已无法对齐。")
+        install(h, data, ready)
+    finally:
+        card.finish()
 
 
 def install(h, data, ready):
-    for src, (v, infos) in zip(data["sources"], ready):
-        path = src.get("path", "")
-        if path:
-            h.tools.remember_source(path, infos)
-        if not h.datasets:
-            h.dataset_service.install_primary(v, path, src["key"], show_3d=False)
-        else:
-            h._append_dataset(v, path, src["key"])
-    for ds, src in zip(h.datasets, data["sources"]):
-        ds.alias = src.get("alias", "").strip()
-        ds.mode = src["mode"]
-        ds.pos.update(src["pos"])
-    h.active = data["active"]
-    h.mode_ctl.set_value(h.mode)
-    apply_display(h, data["display"])
-    h._refresh_all()
-    h._update_face_info()
+    prepare_display_limits(h, data["display"])
+    with h.dataset_service.grouped_install(display=data["display"]):
+        for src, (v, infos) in zip(data["sources"], ready):
+            path = src.get("path", "")
+            if path:
+                h.tools.remember_source(path, infos)
+            if not h.datasets:
+                h.dataset_service.install_primary(v, path, src["key"], show_3d=False)
+            else:
+                h._append_dataset(v, path, src["key"])
+            ds = h.datasets[-1]
+            ds.alias = src.get("alias", "").strip()
+            ds.mode = src["mode"]
+            ds.pos.update(src["pos"])
+        h.active = data["active"]
 
 
 def open_project(h, path):
@@ -266,9 +281,7 @@ def open_project(h, path):
                 "地震数据 (*.npy *.npz *.mat *.sgy *.segy *.su)")[0]
 
         data = parse(path, locate)
-        ready = tasks.run_offthread(lambda ctx: read_sources(data, ctx),
-                                    parent=h, label="正在打开绘图工程…")
-        install(h, data, ready)
+        restore_group(h, data, "正在打开绘图工程")
         h._remember_session()
         h.export_service.open_dialog(project=(path, data))
         return True

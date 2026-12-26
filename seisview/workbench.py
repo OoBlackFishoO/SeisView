@@ -103,7 +103,13 @@ def open_button(host, primary=False):
 def welcome(host):
     page = QtWidgets.QFrame()
     page.setObjectName("Chrome")
-    column = QtWidgets.QVBoxLayout(page)
+    # 只对中间的首页控件做透明度合成，避免高分屏每帧复制整个窗口。
+    row_layout = QtWidgets.QHBoxLayout(page)
+    row_layout.setContentsMargins(0, 0, 0, 0)
+    host.welcome_content = QtWidgets.QWidget()
+    host.welcome_content.setMaximumWidth(460)
+    row_layout.addWidget(host.welcome_content, 1)
+    column = QtWidgets.QVBoxLayout(host.welcome_content)
     column.setSpacing(6)
     column.addStretch(4)
     center = QtCore.Qt.AlignHCenter
@@ -140,15 +146,17 @@ def welcome(host):
 def demo(host):
     if not host.btn_sample.isEnabled():
         return
-    host.load_sample()
-    if not host.datasets or host.datasets[0].path:
-        return
-    # Use the exact same noise realization. The sole difference is the gain.
-    base = host.vol
-    base.name = "A · 原始振幅"
-    host._append_dataset(SeisVolume("B · 2 倍增益", base.data * 2,
-                                    dt=base.dt, dx=base.dx, ds=base.ds, meta={"demo_gain": 2}), "", "B")
-    host._apply_layout("ST")
+    with host.dataset_service.grouped_install():
+        host.load_sample()
+        if not host.datasets or host.datasets[0].path:
+            return
+        # Use the exact same noise realization. The sole difference is the gain.
+        base = host.vol
+        base.name = "A · 原始振幅"
+        host._append_dataset(SeisVolume("B · 2 倍增益", base.data * 2,
+                                        dt=base.dt, dx=base.dx, ds=base.ds, meta={"demo_gain": 2}), "", "B")
+        host._content_shown["right"] = False
+        host._align_pair_order("slice")
     host.status.setText("B 是 A 的 2 倍。点「分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
 
 
@@ -172,8 +180,8 @@ def display_state(host):
     return state
 
 
-def apply_display(host, state):
-    for name in _FLAGS + _COMBOS + _VALUES:
+def _apply_fields(host, state, names):
+    for name in names:
         w = getattr(host, name)
         val = state.get(name)
         with QtCore.QSignalBlocker(w):
@@ -188,6 +196,15 @@ def apply_display(host, state):
                     w.set_value(int(val))
                 else:
                     w.setValue(val)
+
+
+def prepare_display_limits(host, state):
+    # Match the worker's saved CLim before the very first dataset installation.
+    _apply_fields(host, state, ("clim_combo", "spin_manual"))
+
+
+def apply_display(host, state, *, relayout=True):
+    _apply_fields(host, state, _FLAGS + _COMBOS + _VALUES)
     if type(state.get("chk_pure")) is bool and type(state.get("chk_wiggle")) is bool:
         host.wave_mode.set_value("pure" if state["chk_pure"] else
                                  "overlay" if state["chk_wiggle"] else "off")
@@ -204,8 +221,8 @@ def apply_display(host, state):
         if isinstance(order, list) and all(isinstance(k, str) for k in order) and sorted(order) == sorted(host._free_pair()):
             host._pair_order = list(order)
         host.section_grid.apply_saved_layout()
-        host._build_work_tree()
-        host._relayout_content(animate=False)
+        if relayout:
+            host._relayout_content(animate=False)
 
 
 class SourceTitle(QtWidgets.QLabel):
@@ -324,6 +341,7 @@ class Workbench(QtWidgets.QFrame):
         host.playhead = PlayheadTrack()
         host.playhead.setMinimumWidth(62)
         host.playhead.seek.connect(self.seek)
+        host.playhead.seekFinished.connect(self.finish_seek)
         self._focus_state = None
         self.setObjectName("Chrome")
         row = QtWidgets.QGridLayout(self)
@@ -349,10 +367,14 @@ class Workbench(QtWidgets.QFrame):
         self.scale.setObjectName("Status")
         self.scale.setMinimumWidth(0)
         self.scale.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Preferred)
-        seek.addWidget(self.scale)
-        seek.addStretch(0)
+        self.legend = QtWidgets.QWidget()
+        legend = QtWidgets.QHBoxLayout(self.legend)
+        legend.setContentsMargins(0, 0, 0, 0)
+        legend.setSpacing(seek.spacing())
+        legend.addWidget(self.scale)
         self.gradient = QtWidgets.QLabel()
-        seek.addWidget(self.gradient)
+        legend.addWidget(self.gradient)
+        seek.addWidget(self.legend)
         self._cmap = None
         self.has_gradient = False
         self.source_buttons = []
@@ -511,6 +533,11 @@ class Workbench(QtWidgets.QFrame):
         if not self.seek_timer.isActive():
             self.seek_timer.start()
 
+    def finish_seek(self, pos):
+        # Release can land between two coalesced mouse moves.
+        self.pending = pos
+        self.flush_seek()
+
     def flush_seek(self):
         self.seek_timer.stop()
         value, self.pending = self.pending, None
@@ -652,8 +679,8 @@ class Workbench(QtWidgets.QFrame):
         buttons = occupied(self.transport[:3], grid.horizontalSpacing())
         spacing = self.navigation.layout().spacing()
         seek = occupied((self.host.slice_slider, self.host.btn_prev, self.host.btn_next), spacing)
-        wrap = bool(seek) and width < buttons + seek + 105
-        room = width - seek - (0 if wrap else buttons) - (128 if seek else 0)
+        wrap = bool(seek) and width < buttons + seek + 130
+        room = width - buttons - (0 if wrap else seek + (130 if seek else 0))
         return wrap, room
 
     def height_at_width(self, width):
@@ -671,8 +698,11 @@ class Workbench(QtWidgets.QFrame):
             grid.removeWidget(self.navigation)
             if wrap:
                 grid.addWidget(self.navigation, 1, 0, 1, 4)
+                grid.addWidget(self.legend, 0, 3, QtCore.Qt.AlignRight)
             else:
+                self.navigation.layout().addWidget(self.legend)
                 grid.addWidget(self.navigation, 0, 3)
+            self.legend.show()
 
         spacing = self.navigation.layout().spacing()
         if self.has_gradient:

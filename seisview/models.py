@@ -65,6 +65,21 @@ class Dataset:
         self.pos["time"] = min(max(int(self.pos.get("time", 0)), 0), self.vol.nt - 1)
 
 
+def source_label(path, same):
+    """同名文件仅补充足以区分它们的目录，导入前后使用同一规则。"""
+    others = set(same) - {path}
+    parts = []
+    for depth, part in enumerate(reversed(path.parent.parts), 1):
+        if not others:
+            break
+        remaining = {p for p in others if len(p.parent.parts) >= depth
+                     and p.parent.parts[-depth].casefold() == part.casefold()}
+        if remaining != others:
+            parts.insert(0, part.rstrip("\\/") or part)
+            others = remaining
+    return " / ".join([*parts, path.name])
+
+
 def refresh_names(datasets):
     """按当前对比组命名。跳过相同的中间目录，保留能区分来源的最近目录。"""
     paths = [PureWindowsPath(ds.path) if ds.path else None for ds in datasets]
@@ -73,17 +88,7 @@ def refresh_names(datasets):
             ds.auto_name = ds.vol.name
             continue
         same = [p for p in paths if p and p.name.casefold() == path.name.casefold()]
-        others = set(same) - {path}
-        parts = []
-        for depth, part in enumerate(reversed(path.parent.parts), 1):
-            if not others:
-                break
-            remaining = {p for p in others if len(p.parent.parts) >= depth
-                         and p.parent.parts[-depth].casefold() == part.casefold()}
-            if remaining != others:
-                parts.insert(0, part.rstrip("\\/") or part)
-                others = remaining
-        name = " / ".join([*parts, path.name])
+        name = source_label(path, same)
         if ds.key and (same.count(path) > 1 or (len(same) == 1 and path.suffix.lower() in (".mat", ".npz"))):
             name += " · " + ds.key
         ds.auto_name = name

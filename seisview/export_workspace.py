@@ -29,19 +29,24 @@ class ExportNav(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-        self.setStyleSheet(f"""
+        tabs = QtWidgets.QFrame()
+        tabs.setObjectName("TaskTabs")
+        tasks = QtWidgets.QHBoxLayout(tabs)
+        tasks.setContentsMargins(3, 3, 3, 3)
+        tasks.setSpacing(2)
+        row.addWidget(tabs)
+        self.stack.setStyleSheet(f"""
             QPushButton {{background: transparent; color:{style.TEXT_DIM}; border:none;
-                          padding:7px 14px; border-radius:5px; font-size:13px;}}
+                          padding:6px 12px; border-radius:4px;}}
             QPushButton:hover {{background:{style.CARD}; color:{style.TEXT};}}
             QPushButton:checked {{color:{style.ACCENT}; background:{style.CARD}; font-weight:600;}}
-            QPushButton#Task:checked {{color:{style.ON_ACCENT}; background:{style.ACCENT_DIM};}}
             QStackedWidget, QWidget#Modes {{background:transparent;}}
         """)
         for i, label in enumerate(("绘制图像", "转换数据")):
             btn = action(label)
             btn.setObjectName("Task")
             self.group.addButton(btn, i)
-            row.addWidget(btn)
+            tasks.addWidget(btn)
             page = QtWidgets.QWidget()
             page.setObjectName("Modes")
             line = QtWidgets.QHBoxLayout(page)
@@ -130,7 +135,13 @@ class FigureLevels(QtWidgets.QWidget):
         column.addLayout(row)
         row.addWidget(self.adjust, 1)
         row.addWidget(self.result)
+        self.lower = QtWidgets.QLabel("下限")
+        self.upper = QtWidgets.QLabel()
+        for label in (self.lower, self.upper):
+            label.setObjectName("Hint")
+        row.addWidget(self.lower)
         row.addWidget(self.low, 1)
+        row.addWidget(self.upper)
         row.addWidget(self.high, 1)
         self.last = None
         self.mode.currentIndexChanged.connect(self._changed)
@@ -147,6 +158,9 @@ class FigureLevels(QtWidgets.QWidget):
         self.adjust.setValue(0)
         self.adjust.setVisible(not manual)
         self.result.setVisible(not manual)
+        self.lower.setVisible(mode == "manual")
+        self.upper.setVisible(manual)
+        self.upper.setText("对称半宽 ±" if mode == "symmetric" else "上限")
         self.low.setVisible(mode == "manual")
         self.high.setVisible(manual)
         self.high.setAccessibleName("对称半宽" if mode == "symmetric" else "上限")
@@ -338,7 +352,7 @@ class ShotSheet(QtWidgets.QWidget):
                     combo.removeItem(before-1)
             row = combo.findData("choose")
             combo.insertItem(row, f"差值  {k+1} − {other+1}", value)
-            names = " − ".join(self.d._entries[i]["display_name"] for i in (k, other))
+            names = " − ".join(self.d._entries[i].get("display_name") or self.d._entries[i]["label"] for i in (k, other))
             combo.setItemData(row, names, QtCore.Qt.ToolTipRole)
         combo.setCurrentIndex(combo.findData(value))
 
@@ -468,18 +482,25 @@ class ShotSheet(QtWidgets.QWidget):
     def view_window(view, vol, mode):
         if not view._shape[0]:
             return None
+        return ShotSheet.index_window(view.viewRange(), vol, mode, view._extent)
+
+    @staticmethod
+    def index_window(bounds, vol, mode, extent=None):
         rows, cols = face_shape(vol, mode)
+
         def span(bounds, start, end, count):
+            if count == 1:
+                return 0, 0
             scale = count / (end-start)
             a, b = sorted((x-start)*scale for x in bounds)
             lo = max(0, min(count-2, math.floor(a+1e-6)))
             return lo, max(lo+1, min(count-1, math.ceil(b-1e-6)-1))
-        x, y = view.viewRange()
-        a, b, c, d = view._extent
+        x, y = bounds
+        a, b, c, d = extent if extent is not None else (0, cols, 0, rows)
         box = (*span(x, a, b, cols), *span(y, c, d, rows))
         return None if box == (0, cols-1, 0, rows-1) else box
 
-    def inherit(self, *, slots=None, position=None, mode=None, difference=False):
+    def inherit(self, *, slots=None, position=None, mode=None, difference=False, analysis_view=None):
         d = self.d
         host = d.parentWidget()
         slots = tuple(host.render_slots() if slots is None else slots)
@@ -495,7 +516,11 @@ class ShotSheet(QtWidgets.QWidget):
         self.enhance.setChecked(False)
         self.direction.setCurrentIndex(self.direction.findData(mode))
         self.shapes.button(2 if difference else len(slots)-1).setChecked(True)
-        self.delta.setChecked(difference)
+        # A separately scaled residual is an editable third cell. The standard
+        # per-cell limits and crop then round-trip through .svfig unchanged.
+        independent = bool(difference and analysis_view and
+                           analysis_view["original"] != analysis_view["delta"])
+        self.delta.setChecked(difference and not independent)
         d.combo_cmap.setCurrentIndex(0)
         d.levels._reset()
         levels = []
@@ -504,16 +529,28 @@ class ShotSheet(QtWidgets.QWidget):
             entry = d._entries[k]
             combo.setCurrentIndex(combo.findData(k))
             spin.setValue(entry["pos"][mode] if position is None else position)
+            if analysis_view:
+                continue
             if mode == host.datasets[k].mode and k < len(host.panels):
                 self.links.windows[i] = self.view_window(host.panels[k].view, entry["vol"], mode)
             levels.append(tuple(map(float, host._panel_image(k)[1])))
-        if difference:
+        if analysis_view:
+            d.combo_cmap.set_cmap(analysis_view["cmap"])
+            window = self.index_window(analysis_view["bounds"], d._entries[slots[0]]["vol"], mode)
+            self.links.windows[:3] = [window]*3
+            self.links.ranges = True
+            levels = [analysis_view["original"]]*2
+            if independent:
+                self.set_operands(2, slots[1], slots[0])
+                self.fields[2][2].setValue(position)
+                levels.append(analysis_view["delta"])
+        elif difference:
             self.links.windows[1] = self.links.windows[0]
             levels = levels[:1]
         self.screen_limits = levels[0] if len(set(levels)) == 1 else None
         if self.screen_limits is None:
             self.links.clim = False
-            self.links.limits[:len(slots)] = levels
+            self.links.limits[:len(levels)] = levels
         if len(slots) == 1:
             self.single = (slots[0], mode, self.fields[0][2].value(), self.links.windows[0])
             d.combo_scope.setCurrentIndex(d.combo_scope.findData("active"))
@@ -568,8 +605,11 @@ class ShotSheet(QtWidgets.QWidget):
     def sync(self):
         self.setVisible(bool(self.eligible) and self.d.content() in ("slice_image", "wiggle_image"))
         host = self.d.parentWidget()
-        self.match.setVisible(self.d.content() == "slice_image" and hasattr(host, "render_slots")
-                              and bool(host.render_slots()))
+        slots = host.render_slots() if self.d.content() == "slice_image" and hasattr(host, "render_slots") else ()
+        self.match.setVisible(bool(slots))
+        if slots:
+            self.match.setText("按当前对比排版" if len(slots) > 1 else "恢复主视图单图")
+            self.match.setToolTip("同步主视图的切片位置、显示范围和色限")
         self.controls.setVisible(self.active())
         rows, cols = self.shape()
         if self.residual():
@@ -605,21 +645,35 @@ class DataReceipt(QtWidgets.QFrame):
         self.heading = QtWidgets.QLabel()
         self.heading.setObjectName("Title")
         layout.addWidget(self.heading)
-        self.files = QtWidgets.QLabel()
-        self.files.setObjectName("SourceName")
-        self.files.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        self.files.setWordWrap(True)
-        layout.addWidget(self.files)
+        from .widgets import ElidedLabel
+        from .models import MAX_DATASETS
         self.info = QtWidgets.QLabel()
-        self.info.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.info.setTextFormat(QtCore.Qt.PlainText)
         self.info.setWordWrap(True)
-        self.info.setObjectName("Hint")
+        self.info.setObjectName("ResultValue")
         layout.addWidget(self.info)
-        self.sample_title = QtWidgets.QLabel()
+        sources = QtWidgets.QFrame()
+        sources.setObjectName("ToolStrip")
+        grid = QtWidgets.QGridLayout(sources)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(0, 1)
+        self.rows = []
+        for i in range(MAX_DATASETS):
+            title = ElidedLabel()
+            title.setTextFormat(QtCore.Qt.PlainText)
+            shape = QtWidgets.QLabel()
+            shape.setObjectName("Hint")
+            grid.addWidget(title, i, 0)
+            grid.addWidget(shape, i, 1)
+            self.rows.append((title, shape))
+        layout.addWidget(sources)
+        self.sample_title = ElidedLabel(tip_if_elided=True)
         self.sample_title.setObjectName("SourceName")
         self.sample_title.setTextFormat(QtCore.Qt.PlainText)
-        self.sample_title.setWordWrap(True)
         layout.addWidget(self.sample_title)
+        self._sample_key = None
         self.samples = QtWidgets.QTableWidget()
         self.samples.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.samples.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
@@ -637,11 +691,16 @@ class DataReceipt(QtWidgets.QFrame):
     def update_plan(self, d):
         self.heading.setText(("SEG-Y" if d.fmt() == "sgy" else d.fmt().upper()) + " 写入预览")
         indices = range(d.entry_count()) if d.dataset_scope() == "all" else (d._active,)
-        details = []
-        for i in indices:
-            v = d._entries[i]["vol"]
-            details.append(f"{i+1}    {d._entries[i]['display_name']}\n      {v.ns} 炮  ×  {v.nr} 道  ×  {v.nt} 采样")
-        self.files.setText("\n\n".join(details))
+        for row, (title, shape) in enumerate(self.rows):
+            title.setVisible(row < len(indices))
+            shape.setVisible(row < len(indices))
+            if row < len(indices):
+                i = indices[row]
+                entry = d._entries[i]
+                v = entry["vol"]
+                title.setText(f"{i+1}  ·  {entry['display_name']}")
+                title.setToolTip(entry["hint"])
+                shape.setText(f"{v.ns} 炮   ×   {v.nr} 道   ×   {v.nt} 采样")
         self.info.setText(d.scale_label.text() if d.content() == "slices"
                           else d.scale_label.text().split("\n")[-1])
         i = indices[0]
@@ -650,7 +709,15 @@ class DataReceipt(QtWidgets.QFrame):
         index = entry["pos"].get(axis, 0)
         if d.content() == "slices" and not d.current_only():
             index = d.slice_range()[0]
+        self.note.setText("按所选道头参数生成规则网格。原文件中的其他道头字段不会复制。"
+                          if d.fmt() in ("sgy", "su") else
+                          "保留原始采样值和缺道标记，不写入采样间隔、道间距或显示设置。")
         vol = entry["vol"]
+        # Typing a filename or changing a format does not change the sample.
+        key = (i, axis, index)
+        if self._sample_key == key:
+            return
+        self._sample_key = key
         if index >= vol.slice_index_range(axis):
             self.sample_title.setText("所选片层超出数据范围。")
             self.samples.setRowCount(0)
@@ -667,10 +734,6 @@ class DataReceipt(QtWidgets.QFrame):
                 cell = QtWidgets.QTableWidgetItem(f"{val:.6g}")
                 cell.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 self.samples.setItem(r, c, cell)
-        self.note.setText("按所选道头参数生成规则网格。原文件中的其他道头字段不会复制。"
-                          if d.fmt() in ("sgy", "su") else
-                          "矩阵保留原始采样值和缺道标记，不包含采样间隔、道间距或显示设置。")
-
 
 
 class DataFormats(QtWidgets.QWidget):

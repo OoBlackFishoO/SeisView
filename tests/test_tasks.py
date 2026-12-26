@@ -20,6 +20,41 @@ class TasksTest(unittest.TestCase):
         logging.getLogger("seisview.task").addHandler(logging.NullHandler())
         logging.getLogger("seisview.task").propagate = False
 
+    def test_load_card_delay_animation_and_cancel(self):
+        from seisview.loading import LoadCard
+        host = QtWidgets.QWidget()
+        self.addCleanup(host.close)
+        host.show()
+        card = LoadCard(host, ["one.npy", "two.npy"])
+        self.addCleanup(card.finish)
+        card.index = 1
+        self.assertEqual(card.run(lambda ctx: 9, "正在读取数据…"), 9)
+        self.assertFalse(card.isVisible())
+        snapshots = []
+
+        def slow(ctx):
+            ctx.report(0., "正在读取…")
+            for _ in range(200):
+                time.sleep(.01)
+                ctx.check()
+
+        def grab():
+            snapshots.append((card.isVisible(), card.signal.grab().toImage(),
+                              card.title.text(), card.signal.progress))
+
+        QtCore.QTimer.singleShot(330, card, grab)
+        QtCore.QTimer.singleShot(470, card, grab)
+        QtCore.QTimer.singleShot(540, card, card.stop.click)
+        with self.assertRaises(tasks.Cancelled):
+            card.run(slow, "正在读取数据…")
+        self.assertEqual(len(snapshots), 2)
+        for visible, _, title, progress in snapshots:
+            self.assertTrue(visible)
+            self.assertIn("2 / 2", title)
+            self.assertIsNone(progress)
+        self.assertNotEqual(snapshots[0][1], snapshots[1][1])
+        self.assertFalse(card.running)
+
     def test_work_runs_off_the_calling_thread(self) -> None:
         seen: dict = {}
 

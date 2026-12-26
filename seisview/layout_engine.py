@@ -335,8 +335,6 @@ class LayoutEngine:
         变成三块时回到默认构图，临时调整可拖动面板标题。
         """
         vis = self.host._layout_vis()
-        if "right" in vis:
-            self.host._ensure_view3d()
         if force_default:
             # "块数变化 → 回到默认构图"，**连同它的先后**：否则用户以前「⇄」翻过的那套会留着，
             # 看上去就像"默认没生效"（先后也是默认的一部分）。
@@ -346,6 +344,11 @@ class LayoutEngine:
             elif len(vis) == 2:
                 self.host._pair_order = list(self.host._thumb_order(pair_layout(tuple(vis))[0]))
         self.host._sync_pair_order()
+        # Dataset installation owns the final layout and window transition.
+        if self.host._suppress_window_resize:
+            return
+        if "right" in vis:
+            self.host._ensure_view3d()
         key = self.host._layout_key()
         need = (self.host._tree is None or self.host._tree.get("preset") != key
                 or tuple(self.host._tree.get("slots", ())) != tuple(self.host._slots()))
@@ -372,8 +375,8 @@ class LayoutEngine:
                                     "right": "right" in avail and not two_d}
         if one_d:
             self.host._content_shown = {"slice": False, "trace": True, "right": False}
-        if self.host.section_grid.quad:
-            self.host._content_shown.update(right=False, trace=not self.host.section_grid.compact())
+        if self.host.section_grid.many:
+            self.host.section_grid.apply_defaults()
         self.host._layout_preset = self.host._default3_key or "B"
         self.host._pair_order = list(self.host._free_pair())   # 三块用该构图的默认；二维只有两块时按那一对
         self.host._three_auto_closed = False
@@ -562,10 +565,10 @@ class LayoutEngine:
                 self.host.status.setText("至少要保留一块面板。")
                 return
             self.host._content_shown[key] = False
-            self.host.status.setText(f"已收起「{name}」。")
+            self.host.status.notify(f"已收起「{name}」。")
         else:
             self.host._content_shown[key] = True
-            self.host.status.setText(f"已显示「{name}」。")
+            self.host.status.notify(f"已显示「{name}」。")
         if key == "right":
             # 用户自己动了三维面板，就别再让"二维数据自动收起"覆盖他的选择
             self.host._three_auto_closed = False
@@ -649,13 +652,13 @@ class LayoutEngine:
             elif key in KEY_PAIR:
                 self.host._pair_defaults[key] = order
         self.host._save_ui_state()
-        self.host.status.setText("默认布局已保存。重新导入或复位布局时生效。")
+        self.host.status.notify("默认布局已保存。重新导入或复位布局时生效。")
 
     def _on_restore_builtin_defaults(self) -> None:
         """「恢复内置默认布局」：清掉自定义的默认，回到内置的 B 与各组合规范先后。"""
         self.host._reset_layout_defaults()
         self.host._save_ui_state()
-        self.host.status.setText("已恢复内置默认布局。")
+        self.host.status.notify("已恢复内置默认布局。")
 
     def _relayout_content(self, animate: bool = True,
                           duration: int = style.MOTION["base"]) -> None:
@@ -671,7 +674,8 @@ class LayoutEngine:
         采样数之比"、单道是一根扁条、三维取剖面宽度的 42%。空间不够时按
         主视图 → 侧栏 / 底栏 → 其它 的优先级让位。
         """
-        if self.host._tree is None or self.host._tree.get("preset") != self.host._layout_key():
+        if (self.host._tree is None or self.host._tree.get("preset") != self.host._layout_key()
+                or tuple(self.host._tree.get("slots", ())) != tuple(self.host._slots())):
             self.host._build_work_tree()
         shown = self.host._effective_shown()
         # 记下改尺寸**之前**的外框左上角：期间可能因最小尺寸约束触发隐式 resize，
@@ -1103,11 +1107,54 @@ class LayoutEngine:
         self.host._layout_anim = anim
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
+    def show_home(self) -> None:
+        """先在原尺寸绘制首页，保证缩窗的第一帧不再包含旧剖面。"""
+        h = self.host
+        resize = h._follow_layout and not (h.isFullScreen() or h.isMaximized() or h.isMinimized())
+        start = h.size()
+        end = QtCore.QSize(*h._default_window_size()) if resize else start
+        if style.reduce_motion or not h.isVisible() or h.isMinimized():
+            if resize:
+                h._resize_keeping_anchor(end.width(), end.height())
+                h._ensure_on_screen()
+            return
+
+        fade = QtWidgets.QGraphicsOpacityEffect(h.welcome_content)
+        fade.setOpacity(.16)
+        h.welcome_content.setGraphicsEffect(fade)
+        h.centralWidget().layout().activate()
+        h.repaint()
+
+        anim = QtCore.QVariantAnimation(h)
+        anim.setDuration(style.MOTION["slow"])
+        anim.setStartValue(0.)
+        anim.setEndValue(1.)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutSine)
+
+        def advance(t):
+            fade.setOpacity(.16 + .84*t)
+            if start != end:
+                size = start + (end - start)*t
+                h._resize_keeping_anchor(size.width(), size.height())
+
+        def finish():
+            h._stop_layout_anim()
+            if resize:
+                h._ensure_on_screen()
+
+        anim.valueChanged.connect(advance)
+        anim.finished.connect(finish)
+        h._layout_anim = anim
+        anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+
     def _stop_layout_anim(self) -> None:
         anim = getattr(self.host, "_layout_anim", None)
         self.host._layout_anim = None
         if anim is None:
             return
+        # 立即导入、撤销清空、最大化或退出时也要清理淡入效果。
+        if self.host.welcome_content.graphicsEffect() is not None:
+            self.host.welcome_content.setGraphicsEffect(None)
         try:
             if anim.state() == QtCore.QAbstractAnimation.State.Running:
                 anim.stop()
@@ -1197,10 +1244,9 @@ class LayoutEngine:
         anim.valueChanged.connect(_frame)
         anim.finished.connect(_finish)
         self.host._size_anims[id(splitter)] = anim
-        if (splitter is self.host.body_split and self.host.work_host.isVisible()
-                and not self.host._timer.isActive() and not self.host._content_shown.get("right")):
+        if splitter is self.host.body_split:
             from .workspace import ResizePreview
-            ResizePreview(self.host.work_host, anim)
+            ResizePreview.attach(self.host, anim)
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _stop_all_size_anims(self) -> None:

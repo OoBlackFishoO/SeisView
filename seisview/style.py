@@ -26,7 +26,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 #   base  —— 布局重排 / 尺寸插值（主力值；三块面板的收放都走它）
 #   slow  —— 窗口几何这类大范围变化
 #   sweep —— 一次性的"扫过"反馈（刷新键绕一圈）
-MOTION = {"fast": 100, "fold": 135, "sidebar": 175, "base": 190, "slow": 280, "sweep": 320, "camera": 360}
+MOTION = {
+    "hint": 80, "fast": 100, "target": 120, "fold": 135,
+    "sidebar": 180, "base": 190, "slow": 280, "sweep": 320, "camera": 360,
+}
 reduce_motion = False
 
 
@@ -159,7 +162,7 @@ _GRAPHITE = {
     "LINE": "#2C3B48", "LINE_HI": "#536777",
     "ACCENT": "#83D5DF", "ACCENT_DIM": "#204650", "ON_ACCENT": "#E4FAFC",
     "PRIMARY_HOVER": "#31606B", "TEXT": "#ECF2F6", "TEXT_DIM": "#B9CBD9",
-    "TEXT_MUTE": "#9BAFBE", "TEXT_OFF": "#586875",
+    "TEXT_MUTE": "#9BAFBE", "TEXT_OFF": "#748796",
     "BTN_HOVER": "#2C3E4B", "BTN_PRESSED": "#1B2934",
     "PLAY_BG": "#83D5DF", "PLAY_HOVER": "#9FE0E6", "PLAY_TEXT": "#10262F",
     "TABLE_ALT": "#19242D", "SLIDER_HANDLE": "#BCE9EF",
@@ -283,6 +286,8 @@ def _build_qss() -> str:
     每套主题都要重来一遍，所以它是个函数而不是一个常量。QSS 里所有颜色都走
     ``{TOKEN}`` —— 不留写死的十六进制"漏色点"，否则换主题时会有一两处颜色不变。
     """
+    secondary = 11 if compact else 12
+    danger = "#A32B33" if QtGui.QColor(PANEL).lightnessF() > .55 else "#FFA3A3"
     return f"""
 QWidget {{
     background-color: {BG};
@@ -319,7 +324,8 @@ QFrame#SettingGroup {{
     border: none;
     border-top: 1px solid {LINE};
 }}
-QFrame#Chrome > .QWidget, QFrame#SettingGroup .QWidget, QWidget#LeftSurface > .QWidget {{
+QFrame#Chrome > .QWidget, QFrame#Chrome > .QWidget > .QWidget,
+QFrame#SettingGroup .QWidget, QWidget#LeftSurface > .QWidget {{
     background: transparent;
 }}
 QFrame#Chrome {{
@@ -339,6 +345,21 @@ QPushButton#Disclosure:hover {{color: {ACCENT};}}
 QToolButton#ThemeCard {{border:1px solid {LINE}; border-radius:7px; background:{PANEL}; color:{TEXT};}}
 QToolButton#ThemeCard:hover {{border-color:{TEXT_DIM};}}
 QToolButton#ThemeCard:checked {{border:2px solid {ACCENT}; background:{CARD}; color:{ACCENT};}}
+/* Primary task navigation in analysis and export. */
+QFrame#TaskTabs {{
+    background: {CARD}; border: none; border-radius: 7px;
+}}
+QFrame#TaskTabs QPushButton {{
+    border: 1px solid transparent; border-radius: 4px;
+    padding: {4 if compact else 5}px 13px; color: {TEXT_DIM}; background: transparent;
+}}
+QFrame#TaskTabs QPushButton:hover {{ color: {TEXT}; background: {PANEL}; }}
+QFrame#TaskTabs QPushButton:checked {{ background: {ACCENT}; color: {BG}; font-weight: 600; }}
+QFrame#TaskTabs QPushButton:focus {{ border-color: {LINE_HI}; }}
+QFrame#TaskTabs QPushButton:pressed {{ background: {ACCENT_DIM}; color: {ON_ACCENT}; }}
+QFrame#ToolStrip {{ background: {CARD}; border: none; border-radius: 5px; }}
+QFrame#ToolStrip > .QWidget {{ background: transparent; }}
+QLabel#ResultValue {{ color: {ACCENT}; font-size: {12 if compact else 13}px; font-weight: 600; }}
 QTabWidget::pane {{ border:none; background:{BG}; }}
 QTabBar::tab {{
     border-bottom: 2px solid transparent; padding: 9px 15px; color:{TEXT_DIM};
@@ -358,7 +379,7 @@ QLabel#EmptyHint {{
 }}
 QLabel#SectionTitle {{
     color: {TEXT};
-    font-size: {12 if compact else 13}px;
+    font-size: {13 if compact else 14}px;
     font-weight: 600;
     letter-spacing: 0px;
     padding: 1px 0px;
@@ -372,7 +393,7 @@ QLabel#Title {{
 QLabel#Value {{
     font-family: "{MONO_FONT}", Consolas, monospace;
     color: {ACCENT};
-    font-size: 11px;
+    font-size: {secondary}px;
 }}
 QLabel#Hint {{
     color: {TEXT_MUTE};
@@ -421,12 +442,12 @@ QStackedWidget#Comparison, QStackedWidget#Comparison > .QWidget {{ background: t
 QLabel#Status {{
     font-family: "{MONO_FONT}", Consolas, monospace;
     color: {TEXT_DIM};
-    font-size: 11px;
+    font-size: {secondary}px;
 }}
 /* 对比面板的小标题：带数据源识别色（颜色由控件的行内样式覆盖） */
 QLabel#PanelTitle {{
     color: {TEXT_DIM};
-    font-size: 11px;
+    font-size: {secondary}px;
     font-weight: 600;
     letter-spacing: 0.4px;
 }}
@@ -472,7 +493,7 @@ QPushButton#SampleButton:hover, QPushButton#SampleButton:focus {{
     border-color: {ACCENT};
 }}
 QPushButton#SampleButton:pressed {{ background: {ACCENT_DIM}; }}
-QPushButton#Ghost {{
+QPushButton#Ghost, QPushButton#ClearData {{
     background-color: transparent;
     border: 1px solid {LINE};
     color: {TEXT_DIM};
@@ -481,6 +502,21 @@ QPushButton#Ghost:hover {{
     color: {TEXT};
     border-color: {LINE_HI};
 }}
+QPushButton#Ghost[parked="true"] {{
+    color: {ACCENT};
+    border-color: {ACCENT_DIM};
+    background-color: {CARD};
+    padding-left: 4px;
+    padding-right: 4px;
+}}
+QPushButton#ClearData {{ border-color: transparent; color: {TEXT_MUTE}; }}
+QPushButton#ClearData:hover {{ color: {danger}; border-color: {danger}; }}
+QPushButton#InlineDisclosure {{
+    color: {TEXT_DIM}; border: 1px solid transparent;
+    padding: 4px 6px; background-color: transparent;
+}}
+QPushButton#InlineDisclosure:checked {{ color: {ACCENT}; }}
+QPushButton#InlineDisclosure:hover {{ background-color: {CARD}; }}
 QPushButton#Play {{
     background-color: {PLAY_BG};
     border-color: {PLAY_BG};
@@ -507,7 +543,15 @@ QPushButton#Toggle:checked {{
     font-weight: 600;
 }}
 
+QPushButton#Ghost:pressed, QPushButton#ClearData:pressed, QPushButton#InlineDisclosure:pressed,
+QPushButton#Toggle:pressed, QToolButton#OpenFile:pressed, QToolButton#Recent:pressed {{
+    background-color: {BTN_PRESSED}; color: {TEXT};
+}}
+QPushButton#Play:pressed, QPushButton#Primary:pressed, QToolButton#OpenStart:pressed {{
+    background-color: {ACCENT_DIM}; color: {ON_ACCENT}; border-color: {LINE_HI};
+}}
 /* 具名按钮优先级高于通用 disabled 规则，选中和悬停也要服从禁用态。 */
+QPushButton#InlineDisclosure:disabled, QPushButton#ClearData:disabled,
 QPushButton#Primary:disabled, QPushButton#Play:disabled,
 QPushButton#Toggle:disabled, QPushButton#Ghost:disabled,
 QPushButton#SampleButton:disabled, QPushButton#Link:disabled,
@@ -611,6 +655,7 @@ QMenu::item:selected {{
     background-color: {ACCENT_DIM};
     color: {ON_ACCENT};
 }}
+QMenu::item:disabled {{ color: {TEXT_OFF}; background-color: transparent; }}
 QMenu::separator {{
     height: 1px;
     background: {LINE};
@@ -631,6 +676,11 @@ QComboBox {{
     min-height: 18px;
 }}
 QComboBox:hover {{ border-color: {LINE_HI}; }}
+QComboBox:focus, QComboBox:on {{ border-color: {ACCENT}; }}
+QPushButton:focus, QPushButton#Ghost:focus, QPushButton#InlineDisclosure:focus,
+QPushButton#Toggle:focus, QToolButton#Recent:focus, QToolButton#OpenFile:focus {{
+    border-color: {ACCENT};
+}}
 QComboBox::drop-down {{ border: none; width: 18px; }}
 QComboBox::down-arrow {{
     image: none;
@@ -810,7 +860,7 @@ QProgressBar {{
     border-radius: 3px;
     text-align: center;
     color: {TEXT_DIM};
-    font-size: 10px;
+    font-size: {secondary}px;
 }}
 QProgressBar::chunk {{ background-color: {ACCENT}; border-radius: 2px; }}
 
@@ -820,9 +870,9 @@ QLabel#HoverHud {{
     background-color: {CAPSULE_BG};
     color: {TEXT};
     border: 1px solid {LINE};
-    border-radius: 9px;
+    border-radius: 6px;
     padding: 3px 9px;
-    font-size: 10px;
+    font-size: {secondary}px;
 }}
 """
 

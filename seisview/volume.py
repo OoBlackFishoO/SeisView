@@ -48,6 +48,8 @@ class SeisVolume:
     dx: float = 12.5   # 检波器间距 (m)
     ds: float = 25.0   # 炮点间距 (m)
     meta: dict = field(default_factory=dict)
+    # A tiny worker-computed result, never part of the saved source metadata.
+    initial_clim: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     # ---------------------------------------------------------------- 尺寸
     @property

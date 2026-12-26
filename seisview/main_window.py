@@ -69,7 +69,7 @@ from . import APP_NAME, __version__
 from .about import show_about
 from . import icons, loaders, session, style, view2d
 from .section_grid import SectionGrid
-from .workbench import SourceTitle, Workbench, welcome, open_button, display_state, apply_display
+from .workbench import SourceTitle, Workbench, welcome, open_button, display_state, prepare_display_limits
 from . import instances, tasks
 from .app_state import DisplaySettings, WorkspaceState
 from .dataset_service import DatasetService, restore_sources
@@ -86,9 +86,9 @@ from .view2d import SlicePanel
 from .view_trace import TraceView
 from .volume import (SLICE_LABELS, SeisVolume, can_render_face, compare_plan,
                      compare_refusal, compare_summary, display_face, face_shape, volume_rank)
-from .workspace import Workspace, pane_header
+from .workspace import Workspace, WorkspaceStatus, pane_header
 from .widgets import (FoldCard, ImportIntentDialog,
-                      PanelCapsule, ValueLabel, WheelSafeSpinBox, make_panel, pair_layout)
+                      PanelCapsule, ValueLabel, WheelSafeSpinBox, make_panel)
 
 AXIS_TITLES = {"shot": "炮点 S", "recv": "检波器 R", "time": "时间 T"}
 
@@ -126,8 +126,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dataset_service = DatasetService(self)
         self._export_service = None
         self._analysis = None
-        self._prepare_analysis = QtCore.QTimer(self, singleShot=True, interval=850)
-        self._prepare_analysis.timeout.connect(self._warm_analysis)
+        self._pending_analysis = None
+        self._prepare_analysis = QtCore.QTimer(self, singleShot=True)
+        self._prepare_analysis.timeout.connect(self._prepare_analysis_step)
         self.workspace_state = WorkspaceState(    # 分屏布局与面板停靠状态
             content_shown={"slice": True, "trace": False, "right": False},
             pair_order=["slice", "right"],
@@ -174,13 +175,12 @@ class MainWindow(QtWidgets.QMainWindow):
         #   _default3_order 三块构图里"可换序那两块"的先后（空 = 内置 three_free_pair）
         #   _pair_defaults  两块构图每组合各自的先后，键 "SR"/"TR"/"ST"（缺 = 内置 PAIR_LAYOUT）
         self._show_3d_on_open = False
-        self._defer_volume = False
         self._default3_key = ""
         self._default3_order: tuple = ()
         self._pair_defaults: dict[str, tuple] = {}
         self._suppress_window_resize = False   # 换摆法时先别动窗口，交给 _animate_layout_change
         self._window_target: tuple[int, int] | None = None    # 最近一次算出的目标窗口尺寸
-        self._layout_anim: QtCore.QPropertyAnimation | None = None
+        self._layout_anim: QtCore.QVariantAnimation | None = None
         self._three_auto_closed = False    # 三维是被"二维数据"自动收起的
         self._is_2d = False                # 当前数据集是不是二维（ns == 1）
         self._is_1d = False                # 当前数据集是不是单道（ns == nr == 1）
@@ -711,7 +711,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_recent.setMenu(self.recent_menu)
 
         self.btn_clear = QtWidgets.QPushButton("清空数据")
-        self.btn_clear.setObjectName("Ghost")
+        self.btn_clear.setObjectName("ClearData")
         self.btn_clear.setMinimumWidth(66)
         self.btn_clear.hide()
         self.btn_clear.clicked.connect(self.clear_data)
@@ -737,6 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         lambda: self.focus_action.toggle() if self.datasets else None)
         self.btn_analysis = QtWidgets.QPushButton("分析")
         self.btn_analysis.setObjectName("Ghost")
+        self.btn_analysis.setToolTip("打开分析窗口  ·  F6")
         self.btn_analysis.clicked.connect(self.open_analysis)
         self.btn_analysis.hide()
         QtGui.QShortcut(QtGui.QKeySequence("F6"), self, self.open_analysis)
@@ -1031,6 +1032,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if ev.type() != QtCore.QEvent.Type.WindowStateChange:
             return
         state = self.windowState()
+        if not self.datasets and self._window_anim_running():
+            self._stop_layout_anim()
         if state & (QtCore.Qt.WindowState.WindowMaximized
                     | QtCore.Qt.WindowState.WindowFullScreen):
             geo = self.normalGeometry()
@@ -1067,7 +1070,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 and self.isVisible()):
             self._user_size = (self.width(), self.height())
         # right_holder 是这几块里最晚建出来的，它有 = 工作区各控件都齐了
-        if (getattr(self, "right_holder", None) is None
+        if (not self.datasets or getattr(self, "right_holder", None) is None
                 or self._layout_animating() or self._left_animating):
             return
         self._hold_content_min()
@@ -1232,10 +1235,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_statusbar(self) -> QtWidgets.QFrame:
         bar, lay = make_panel()
         bar.setObjectName("Chrome")
-        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setContentsMargins(12, 5, 12, 5)
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        self.status = QtWidgets.QLabel("就绪")
+        self.status = WorkspaceStatus()
         self.status.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                                   QtWidgets.QSizePolicy.Policy.Preferred)
         self.status.setObjectName("Status")
@@ -1579,15 +1582,47 @@ class MainWindow(QtWidgets.QMainWindow):
                     return
         self._import_paths(paths)
 
-    def _warm_analysis(self):
-        if self.datasets and self._analysis is None and self.isVisible():
+    def _prepare_analysis_step(self, *, immediate=False):
+        if self._analysis is not None or not self.datasets or not self.isVisible():
+            return
+        if not immediate and (self._import_busy or self._restoring or self._timer.isActive()
+                              or self._layout_animating() or self._left_animating
+                              or self.isMinimized() or QtWidgets.QApplication.activeModalWidget()
+                              or QtWidgets.QApplication.mouseButtons()):
+            self._prepare_analysis.start(200)
+            return
+        if self._pending_analysis is None:
             from .analysis_dialog import AnalysisDialog
-            self._analysis = AnalysisDialog(self, prepare=True)
-            self._analysis.ensurePolished()
+            self._pending_analysis = AnalysisDialog(self, prepare=True)
+        while not self._pending_analysis.prepare_step():
+            if not immediate:
+                self._prepare_analysis.start(24)
+                return
+        self._analysis, self._pending_analysis = self._pending_analysis, None
+
+    def _warm_analysis(self):
+        self._prepare_analysis.stop()
+        self._prepare_analysis_step(immediate=True)
+
+    def set_analysis_parked(self, description=""):
+        button = self.btn_analysis
+        button.setProperty("parked", bool(description))
+        button.setText("● 分析" if description else "分析")
+        button.setAccessibleName("恢复分析窗口" if description else "分析")
+        button.setToolTip(f"{description}\n恢复分析窗口  ·  F6" if description else "打开分析窗口  ·  F6")
+        button.style().unpolish(button)
+        button.style().polish(button)
+        button.update()
 
     def _drop_analysis(self):
         self._prepare_analysis.stop()
+        if self._pending_analysis is not None:
+            self._pending_analysis.cancel_preparation()
+            self._pending_analysis.deleteLater()
+            self._pending_analysis = None
         if self._analysis is not None:
+            if self._analysis.parked:
+                self.set_analysis_parked()
             self._analysis.timer.stop()
             self._analysis.close()
             self._analysis.deleteLater()
@@ -1602,11 +1637,12 @@ class MainWindow(QtWidgets.QMainWindow):
         dialog = self._analysis
         if dialog is None:
             return
-        if not dialog.isVisible():
-            dialog.bind_sources()
-            dialog.show()
         if dialog.isMinimized():
             dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+        if not dialog.isVisible():
+            if not dialog.parked:
+                dialog.bind_sources()
+            dialog.show()
         dialog.raise_()
         dialog.activateWindow()
 
@@ -1685,35 +1721,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dataset_service.clear_data()
         if self._cleared:
             message = f"已清空 {len(sources)} 份数据，可在最近文件中恢复。"
-            previous = self.status.text()
-            snapshot = self._cleared
-            self.status.setText(message)
-
-            def dismiss():
-                if self._cleared is snapshot and not self.datasets and self.status.text() == message:
-                    self.status.setText(previous)
-
-            QtCore.QTimer.singleShot(4500, self, dismiss)
+            self.status.set_context(self.status.text())
+            self.status.notify(message, 4500)
 
     def restore_cleared(self):
         if self.datasets or self._import_busy or self._restoring or not self._cleared:
             return
-        from .figure_project import install, read_sources
+        from .figure_project import restore_group
         snapshot = self._cleared
-
-        def read(ctx):
-            for src in snapshot["sources"]:
-                if src.get("stamp") and loaders.source_version(src["path"]) != src["stamp"]:
-                    raise ValueError(f"源文件已变化或被移动，请重新打开 {Path(src['path']).name}")
-            return read_sources(snapshot, ctx)
-
         self._restoring = True
         self.centralWidget().setEnabled(False)
         try:
-            ready = tasks.run_offthread(read, parent=self, label="正在恢复清空前的数据…")
-            install(self, snapshot, ready)
+            restore_group(self, snapshot, "正在恢复数据")
             self._cleared = None
-            self.status.setText(f"已恢复清空前的 {len(ready)} 份数据。")
+            self.status.notify(f"已恢复清空前的 {len(self.datasets)} 份数据。")
         except (tasks.Cancelled, loaders.LoadCancelled):
             self.status.setText("已取消恢复，可再次尝试。")
         except Exception as exc:
@@ -1805,7 +1826,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # ---- 面板布局：只开剖面（与刚打开一致），构图回到默认
         self._content_shown = {"slice": True, "trace": False, "right": False}
-        self._pair_order = list(pair_layout(("slice", "right"))[2])
+        self._sync_pair_order()
         self._layout_preset = self._default3_key or "B"
         if self.view3d is not None:
             self.view3d.clear_volume()
@@ -1818,13 +1839,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_gated_controls()
         self._sync_compare_controls()
         self._after_group_change(reset_scroll=True)
-        # 回到刚打开的窗口尺寸；全屏/最大化时保持窗口状态不变
-        if self._follow_layout and not (self.isFullScreen() or self.isMaximized()):
-            w, h = self._default_window_size()
-            self._resize_keeping_anchor(w, h)
-            self._ensure_on_screen()
-        self._relayout_content(animate=True)
-        self._update_references()
+        # The hidden splitter tree is reusable. Fit it when the next data arrives.
         self._update_status()
         self.status.setText("已清空数据。")
 
@@ -1944,7 +1959,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_faces()
         # 分析窗口在共享色限确定后更新，避免读到上一帧或触发重新选点。
         dialog = self._analysis
-        if dialog and dialog.sources and dialog.isMinimized():
+        if dialog and dialog.parked:
             return  # The dialog catches up in one pass when restored.
         if dialog and dialog.sources and dialog.sources != tuple(id(ds.vol) for ds in self.datasets):
             if dialog.isVisible():
@@ -2101,6 +2116,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _refresh_faces(self) -> None:
         """三维三个面：当前面的数组与二维面板**同源**，另外两面按同一口径算。"""
+        self._face_timer.stop()
         if not self.datasets or not self._content_shown.get("right"):
             return
         if self.view3d is None:
@@ -2115,12 +2131,23 @@ class MainWindow(QtWidgets.QMainWindow):
         settings = self._display_settings()
         limit = settings.decimation
         faces: dict[str, tuple[np.ndarray, tuple[float, float]]] = {}
+        # Shared levels depend on the positions of every compared volume on
+        # this axis. Keep only signatures, never copies of the 3D data.
+        keys = {}
         for mode in ("shot", "recv", "time"):
+            key = (ref_i, mode == ds.mode, settings.cmap, limit,
+                   settings.agc_window_for(mode), settings.clim_mode,
+                   settings.manual_halfwidth, settings.contrast,
+                   tuple((id(d.vol), d.pos[mode]) for d in self.datasets))
             if mode == ds.mode:
                 # **直接复用**二维面板这一轮的数组与色标：max|diff| 必须为 0
                 img, clim = self.pipeline.panel_image(
                     ref_i, self.datasets, settings)
-            else:
+                key += (tuple(clim),)
+            keys[mode] = key
+            if self.view3d.face_keys.get(mode) == key:
+                continue
+            if mode != ds.mode:
                 img = display_face(ds.vol, mode, ds.pos[mode],
                                    max_side=limit,
                                    agc_window=settings.agc_window_for(mode))
@@ -2129,8 +2156,10 @@ class MainWindow(QtWidgets.QMainWindow):
             faces[mode] = (img, clim)
         # 三维立方体跟**基准数据**（最高维那份）走，不是激活那份：对比组里可能
         # 激活到二维/一维数据，那时三维面板该继续显示那个体数据。
-        self.view3d.update_faces(ds.pos["shot"], ds.pos["recv"], ds.pos["time"],
-                                 faces, settings.cmap)
+        if faces:
+            self.view3d.update_faces(ds.pos["shot"], ds.pos["recv"], ds.pos["time"],
+                                     faces, settings.cmap)
+            self.view3d.face_keys = keys
         self._update_face_info()
 
     def _traces(self) -> tuple[list, list, tuple[int, int]]:
@@ -2298,8 +2327,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_status(self) -> None:
         if not self.datasets:
-            self.status.setText("就绪")
-            self.status.setToolTip("")
+            self.status.set_context("就绪")
             self.stats_label.setToolTip("")
             self.stats_label.setText("")
             return
@@ -2310,10 +2338,10 @@ class MainWindow(QtWidgets.QMainWindow):
         info = self._stats
         prefix = f"数据{self.active + 1}｜" if len(self.datasets) > 1 else ""
         if all(ds.vol.is_single_trace for ds in self.datasets):
-            self.status.setText(f"{prefix}单道波形　{vol.nt} 采样　dt {vol.dt * 1000:g} ms")
+            position = f"{prefix}单道波形　{vol.nt} 采样　dt {vol.dt * 1000:g} ms"
         else:
-            self.status.setText(f"{prefix}S {s}   R {r}   T {t * vol.dt:.3f} s")
-        self.status.setToolTip(f"dt {vol.dt*1000:g} ms   dx {vol.dx:g} m   ds {vol.ds:g} m")
+            position = f"{prefix}S {s}   R {r}   T {t * vol.dt:.3f} s"
+        self.status.set_context(position, f"dt {vol.dt*1000:g} ms   dx {vol.dx:g} m   ds {vol.ds:g} m")
         if not self.pipeline.has_valid_stats:
             self.stats_label.setText("抽样无有效值")
             self.stats_label.setToolTip("")
@@ -2392,7 +2420,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 ds.pos = {"shot": min(src.pos["shot"], ds.vol.ns - 1),
                           "recv": min(src.pos["recv"], ds.vol.nr - 1),
                           "time": min(src.pos["time"], ds.vol.nt - 1)}
-            self.status.setText("剖面参数已同步。")
+            self.status.notify("剖面参数已同步。")
         self._sync_compare_controls()
         self._sync_gated_controls()
         if self.datasets:
@@ -2474,7 +2502,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.vol.meta["time_known"] = True
         self._scale_baseline = values
         self._refresh_all(sync_controls=False)
-        self.status.setText(f"仅更新了数据 {self.active + 1} 的标尺。")
+        self.status.notify(f"仅更新了数据 {self.active + 1} 的标尺。")
 
     def _on_cmap(self) -> None:
         self._refresh_clim()
@@ -2561,8 +2589,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_slice_info()
         self._update_status()
         # 三维里另一根轴上的切片要跟着走；时间切片位置不变。
-        if self._content_shown.get("right"):
-            self._face_timer.start(20)
+        if self._content_shown.get("right") and not self._face_timer.isActive():
+            self._face_timer.start(32)
 
     def _on_reference_drag(self, slot: int, col: int) -> None:
         """拖动绿线：``col`` 是视图映射回原始网格的横向列号。"""
@@ -2768,7 +2796,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """多选时集中核对变量和轴序，单文件沿用原有导入流程。"""
         if not paths:
             return
-        if replace_current and (len(paths) != 1 or not self.datasets or self._import_busy):
+        if self._import_busy or (replace_current and (len(paths) != 1 or not self.datasets)):
             return False
         if any(Path(p).suffix.lower() == ".svfig" for p in paths):
             if len(paths) > 1:
@@ -2781,6 +2809,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._timer.isActive():
             self._stop()
             self.status.setText("已停止扫掠播放。")
+        from .loading import LoadCard
+        service = self.dataset_service
+        card = service.card = LoadCard(self, paths)
         self._import_busy = True
         try:
             selections = choices or [None] * len(paths)
@@ -2791,8 +2822,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     return
                 try:
                     sources = []
-                    for path in paths:
-                        infos = self.dataset_service.list_variables(path)
+                    for card.index, path in enumerate(paths):
+                        infos = service.list_variables(path)
                         if not infos:
                             return
                         sources.append((path, infos))
@@ -2800,29 +2831,45 @@ class MainWindow(QtWidgets.QMainWindow):
                 except (OSError, LoadError) as exc:
                     self._error("无法读取文件", str(exc))
                     return
+                card.pause()
                 if not dialog.exec():
                     self.status.setText("已取消导入。")
                     dialog.deleteLater()
                     return
                 selections = dialog.selections()
                 dialog.deleteLater()
-            self._defer_volume = bool(not self.datasets and len(paths) == MAX_DATASETS
-                                      and self._show_3d_on_open)
+            staged = [] if len(paths) > 1 and all(selections) else None
+            snap = service._source_snapshot()
             for i, (path, choice) in enumerate(zip(paths, selections)):
+                card.index = i
                 remaining = list(zip(paths[i+1:], selections[i+1:]))
-                if not self._import_one(path, first=(i == 0), pick=pick, choice=choice,
+                if not self._import_one(path, first=(i == 0), pick=pick, choice=choice, staged=staged,
                                         remaining=remaining, replace_current=replace_current):
+                    if staged is not None:
+                        service._restore_source(snap)
                     return False
+            if staged:
+                originals = [ds.vol for ds in self.datasets]
+                if staged[0][3] == "replace":
+                    originals.pop(self.active)
+                volumes = originals + [vol for vol, *_ in staged]
+                if len(volumes) > MAX_DATASETS or not compare_plan(volumes).ok:
+                    service._restore_source(snap)
+                    self._error("无法一起载入", f"最多同时对比 {MAX_DATASETS} 份数据。"
+                                if len(volumes) > MAX_DATASETS else compare_refusal(volumes))
+                    return False
+                with service.grouped_install():
+                    for vol, path, choice, intent in staged:
+                        self.tools.remember_source(path, choice.infos)
+                        install = self._apply_replace if intent == "replace" else self._append_dataset
+                        if not install(vol, path, choice.info.key):
+                            return False
+                self.status.setText(f"已载入 {len(staged)} 份数据。")
             return True
         finally:
+            service.card = None
             self._import_busy = False
-            self._finish_volume_defer()
-
-    def _finish_volume_defer(self):
-        deferred, self._defer_volume = self._defer_volume, False
-        if (deferred and self.datasets and not self.section_grid.quad
-                and "right" in self._available_panels() and not self._content_shown["right"]):
-            self._toggle_content("right")
+            card.finish()
 
     def _choose_variable(self, path: str, infos: list, ask: bool = True):
         """这次要载入哪个变量。
@@ -2849,7 +2896,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.dataset_service.pick_variable(path, infos)
 
     def _import_one(self, path: str, first: bool = False,
-                    pick: bool = True, choice=None, remaining=(), replace_current=False) -> bool:
+                    pick: bool = True, choice=None, remaining=(), replace_current=False, staged=None) -> bool:
         """导入单个文件：读变量清单 → 选变量 → 轴序 → （有数据时）问对比还是替换 → 装配。
 
         **变量在载入前就选好**：以前是"先载第一个、再在左栏换"，换一次要重读整个文件、
@@ -2887,7 +2934,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status.setText("已取消导入。")
             return False
         intent = None
-        if self.datasets:
+        if staged:
+            intent = "compare"
+        elif self.datasets:
             if choice is None:
                 from .batch_import import Selection
                 if info.ndim > 3 or min(info.shape, default=1) < 1:
@@ -2919,7 +2968,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.status.setText("已取消导入。")
                 return False
         self.table.select_key(info.key)
-        self.tools.remember_source(path, infos)
+        if staged is None:
+            self.tools.remember_source(path, infos)
         if len(info.shape) <= 1:
             vol = self.dataset_service.build_trace_vol(path, info.key, info)
         else:
@@ -2935,6 +2985,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if vol is None:
             self.dataset_service._restore_source(snap)
             return False
+        if staged is not None:
+            staged.append((vol, path, choice, intent))
+            return True
         if not self.datasets:
             # 没有数据：直接载入，不弹意图框
             ok = self._install_primary(vol, path, info.key)
@@ -2961,12 +3014,13 @@ class MainWindow(QtWidgets.QMainWindow):
         plan = compare_plan(vols)
         blocked = plan.ok and len(self.datasets) >= MAX_DATASETS
         if not first and plan.ok and not blocked:
-            self.status.setText("已追加为对比数据。")
+            self.status.notify("已追加为对比数据。")
             return "compare"
         base = self.reference_vol or self.datasets[0].vol
         norm = os.path.normcase(os.path.abspath(path))
         dup = any(d.path and os.path.normcase(os.path.abspath(d.path)) == norm
                   for d in self.datasets)
+        self.dataset_service.pause_progress()
         dlg = ImportIntentDialog(
             Path(path).name, self._shape_text(vol), self._shape_text(base),
             allow_compare=plan.ok and not blocked,
@@ -3004,8 +3058,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.recent_shortcuts.refresh(self._recent_entries())
 
     def _forget_recent(self, entry) -> None:
+        identity = session.recent_id(entry.path, entry.key)
         keep = [e for e in self._recent_entries()
-                if (e.path, e.key) != (entry.path, entry.key)]
+                if session.recent_id(e.path, e.key) != identity]
         self._save_recent(keep)
 
     def _restore_enabled(self) -> bool:
@@ -3093,7 +3148,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._relocating = (entry, path) if path != entry.path else None
         try:
             if self._import_paths([path]) and path != entry.path:
-                self.status.setText(f"已重新定位至 {path}")
+                self.status.notify(f"已重新定位至 {path}")
         finally:
             self._pending_entry = None
             self._pending_var_key = None
@@ -3154,7 +3209,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._relocating:
             old, target = self._relocating
             if any(e.path and Path(e.path) == Path(target) for e in entries):
-                items = [e for e in items if (e.path, e.key) != (old.path, old.key)]
+                identity = session.recent_id(old.path, old.key)
+                items = [e for e in items if session.recent_id(e.path, e.key) != identity]
         for entry in entries:
             if entry.path:
                 items = session.push_recent(items, entry)
@@ -3188,27 +3244,36 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
             finally:
                 self.centralWidget().setEnabled(True)
-            self._defer_volume = bool(len(ready) == MAX_DATASETS and self._show_3d_on_open)
-            for i, entry, infos, vol in ready:
-                if self.datasets and not compare_plan(
-                        [d.vol for d in self.datasets] + [vol]).ok:
-                    continue                   # 当初能对比，现在对不上：静默跳过
-                self.tools.remember_source(entry.path, infos)
-                ok = (self._install_primary(vol, entry.path, entry.key)
-                      if not self.datasets
-                      else self._append_dataset(vol, entry.path, entry.key))
-                if not ok:
-                    continue
-                ds = self.datasets[-1]
-                ds.alias = entry.alias
-                if entry.mode in SLICE_LABELS:
-                    ds.mode = entry.mode
-                ds.pos.update({k: v for k, v in entry.pos.items() if k in ds.pos})
-                ds.clamp_pos()
-                if i == saved.active:
-                    restored_active = restored
-                restored += 1
-            self._finish_volume_defer()
+            if progress is not None:
+                progress.setValue(95)
+                progress.setLabelText("正在准备剖面和工作区…")
+            if ready:
+                prepare_display_limits(self, saved.display)
+            with self.dataset_service.grouped_install(display=saved.display):
+                for i, entry, infos, vol in ready:
+                    if self.datasets and not compare_plan(
+                            [d.vol for d in self.datasets] + [vol]).ok:
+                        continue                   # 当初能对比，现在对不上：静默跳过
+                    self.tools.remember_source(entry.path, infos)
+                    ok = (self._install_primary(vol, entry.path, entry.key)
+                          if not self.datasets
+                          else self._append_dataset(vol, entry.path, entry.key))
+                    if not ok:
+                        continue
+                    ds = self.datasets[-1]
+                    ds.alias = entry.alias
+                    if entry.mode in SLICE_LABELS:
+                        ds.mode = entry.mode
+                    ds.pos.update({k: v for k, v in entry.pos.items() if k in ds.pos})
+                    ds.clamp_pos()
+                    if i == saved.active:
+                        restored_active = restored
+                    restored += 1
+                if restored:
+                    self.active = restored_active
+                    if progress is not None:
+                        progress.setValue(98)
+                        progress.setLabelText("正在恢复显示设置…")
             if not restored:
                 # 一份都没恢复（文件被移动、或当初没勾"记住轴序"）：得说一句，
                 # 否则用户看到的是"软件起来了但空的"，会以为坏了。
@@ -3217,15 +3282,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     "可以重新打开。")
                 _LOG.info("未能恢复上次会话：%d 份都没能载入", len(saved.entries))
                 return False
-            plan = self.compare_plan()
-            if plan.modes and self.mode not in plan.modes:
-                for ds in self.datasets:
-                    ds.mode = plan.primary_mode
-            self.active = restored_active
-            self.mode_ctl.set_value(self.mode)
-            apply_display(self, saved.display)
-            self._refresh_all()
-            self._update_face_info()
             missing = len(saved.entries) - restored
             self._preserve_session = False
             self.status.setText(f"已恢复上次的 {restored} 份数据"
@@ -3234,7 +3290,6 @@ class MainWindow(QtWidgets.QMainWindow):
                       len(saved.entries), "、".join(ds.vol.name for ds in self.datasets))
             return True
         finally:
-            self._defer_volume = False
             self._restoring = False
 
     @staticmethod
@@ -3289,6 +3344,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev) -> None:
         self._stop()
+        self._stop_layout_anim()
         self._drop_analysis()
         self._remember_session(closing=True)
         self._save_ui_state()          # 记住左栏状态，下次启动照着还原

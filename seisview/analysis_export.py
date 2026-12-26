@@ -1,5 +1,6 @@
 """Export a completed analysis without recomputing it or moving the workspace."""
 import csv
+import re
 import json
 from pathlib import Path
 
@@ -106,6 +107,7 @@ def write(d, path, kind):
             sidecar.write_text(json.dumps(meta, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
     elif d.page == DIFFERENCE:
         p = d.difference
+        p.clear_probe()
         start = 0 if kind == "triple" else 2
         plot_file(path, p.plots[start:], [label.full_text() for label in p.labels[start:]])
     elif d.page == MEASURE:
@@ -115,6 +117,23 @@ def write(d, path, kind):
     else:
         d.spectrum._hide_cursor()
         plot_file(path, [d.spectrum], [d.caption])
+
+
+def suggested_name(d, name):
+    from .analysis_dialog import DIFFERENCE
+    if d.page == DIFFERENCE:
+        a, b = d.difference.indices
+        ds = d.difference.sources[b]
+        mode = ds.mode
+        name += f"_{b+1}减{a+1}"
+    else:
+        ds = d.host.datasets[d.source.currentIndex()]
+        mode = d.mode
+    stem = ds.alias or (Path(ds.path).stem if ds.path else ds.display_name)
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem)[:72].strip(" .")
+    axis = {"shot": "S", "recv": "R", "time": "T"}[mode]
+    label, sep, source = name.partition("_数据")
+    return f"{stem}_{label}_{axis}{d.index.value():04d}{sep}{source}"
 
 
 def save(d, kind):
@@ -129,8 +148,9 @@ def save(d, kind):
         if d.source.count() > 1 and (d.kind or not d.overlay.isChecked()):
             name += f"_数据{d.source.currentIndex()+1}"
     ext = "png" if kind == "triple" else kind
+    stem = suggested_name(d, name)
     path, _ = QtWidgets.QFileDialog.getSaveFileName(
-        d, "导出" + name, str(Path(d.host._dir_hint())/f"{name}.{ext}"), f"{ext.upper()} (*.{ext})")
+        d, "导出" + name, str(Path(d.host._dir_hint())/f"{stem}.{ext}"), f"{ext.upper()} (*.{ext})")
     if not path:
         return
     dest = Path(path)

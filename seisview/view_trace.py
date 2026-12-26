@@ -26,8 +26,7 @@ class TraceView(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        self.plot = pg.PlotWidget(background=style.GL_BG)
-        self.plot.setMenuEnabled(False)
+        self.plot = pg.PlotWidget(background=style.GL_BG, enableMenu=False)
         self.plot.hideButtons()
         self.fit_button = view2d.FitButton(self.plot, self.reset_view, automatic=True)
         self.plot.scene().sigMouseClicked.connect(self._click)

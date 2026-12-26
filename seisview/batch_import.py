@@ -7,6 +7,7 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets
 
 from . import loaders
+from .models import source_label
 from .settings_cards import SettingsCards
 from .widgets import MarkedCheckBox, WheelSafeComboBox
 from .volume import compare_plan, compare_refusal
@@ -57,7 +58,7 @@ class ImportRow:
         self.dx = SettingsCards._spin(0.01, 10000, self.extra.get("dx", host.spin_dx.value()), 3, "")
         self.ds = SettingsCards._spin(0.01, 10000, self.extra.get("ds", host.spin_ds.value()), 3, "")
         self.source = QtWidgets.QLabel()
-        label = QtWidgets.QLabel(Path(path).name)
+        self.label = label = QtWidgets.QLabel(Path(path).name)
         label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         label.setMaximumWidth(160)
         label.setToolTip(str(path))
@@ -112,6 +113,13 @@ class BatchImport(QtWidgets.QDialog):
         for col, label in enumerate(("文件", "变量与形状", "轴序", "dt (ms)", "dx (m)", "ds (m)", "轴序来源")):
             grid.addWidget(QtWidgets.QLabel(label), 0, col)
         self.rows = [ImportRow(grid, i + 1, host, path, infos) for i, (path, infos) in enumerate(sources)]
+        paths = [Path(row.path) for row in self.rows]
+        for row, path in zip(self.rows, paths):
+            same = [src for src in paths if src.name.casefold() == path.name.casefold()]
+            text = source_label(path, same)
+            fm = row.label.fontMetrics()
+            row.label.setText(fm.elidedText(text, QtCore.Qt.ElideMiddle, row.label.maximumWidth()))
+            row.label.setAccessibleName(text)
         scroll.setWidget(frame)
         scroll.setMinimumHeight(frame.sizeHint().height() + 24)
         layout.addWidget(scroll)

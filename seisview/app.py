@@ -164,9 +164,14 @@ def main(argv: list[str] | None = None) -> int:
             win.status.setText(f"载入失败，可重新打开文件。{exc}")
         finally:
             if restoring:
+                splash.setLabelText("正在显示工作区…")
+                splash.setValue(100)
                 win.show()
-                # Finish only after the first layout, including cancellation and missing files.
-                QtCore.QTimer.singleShot(0, splash.finish)
+                # Flush the first layout and paint before fading the startup surface.
+                def reveal():
+                    win.repaint()
+                    splash.finish()
+                QtCore.QTimer.singleShot(0, reveal)
             router.publish([ds.path for ds in win.datasets])
             router.resume()
 

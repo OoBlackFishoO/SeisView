@@ -48,6 +48,55 @@ class StudioTests(unittest.TestCase):
         self.dlg.content_ctl.set_value(mode)
         self.dlg._on_content()
 
+    def test_proof_distinguishes_batch_from_composition(self):
+        d = self.dlg
+        d.show()
+        d.combo_scope.setCurrentIndex(d.combo_scope.findData("all"))
+        d.studio.refresh()
+        self.assertIn("2 张", d._ok.text())
+        self.assertIn("/2", d.studio.preview_title.text())
+        d.studio.source.setCurrentIndex(1 - d.studio.source.currentIndex())
+        self.assertTrue(d.studio.canvas.pending)
+        d.studio.refresh()
+        self.assertFalse(d.studio.canvas.pending)
+        d.sheet.shapes.button(1).click()
+        d.studio.refresh()
+        self.assertIn("拼图", d.studio.preview_title.text())
+        self.assertIn("1 个 PNG", d.scale_label.text())
+        self.assertNotIn("2 张", d._ok.text())
+
+    def test_invalid_levels_keep_last_valid_proof_and_focus_input(self):
+        d = self.dlg
+        d.show()
+        d.levels.mode.setCurrentIndex(d.levels.mode.findData("manual"))
+        d.levels.low.setText("-2")
+        d.levels.high.setText("2")
+        d.studio.refresh()
+        image = d.studio.canvas.image
+        self.assertFalse(image.isNull())
+        d.levels.low.setText("3")
+        d.studio.refresh()
+        self.assertEqual(d.studio.canvas.image, image)
+        self.assertIn("预览暂停", d.studio.note.text())
+        d._validate()
+        self.assertIs(d._failed_field, d.levels.low)
+        d.levels.low.setText("-1")
+        self.assertFalse(d.error.text())
+        d.studio.refresh()
+        self.assertNotIn("预览暂停", d.studio.note.text())
+
+    def test_conversion_receipt_reuses_first_slice(self):
+        d = self.dlg
+        self.select("slices")
+        d.combo_scope.setCurrentIndex(d.combo_scope.findData("all"))
+        d.show()
+        self.assertEqual(sum(not name.isHidden() for name, _ in d.receipt.rows), 2)
+        item = d.receipt.samples.item(0, 0)
+        self.assertIsNotNone(item)
+        d.edit_name.setText("shot")
+        self.assertIs(item, d.receipt.samples.item(0, 0))
+        self.assertTrue(d.studio.save_project.isHidden())
+
     def test_return_to_default_resizes_each_layout(self):
         d = self.dlg
         for layout in range(4):

@@ -111,7 +111,7 @@ class FourSections(unittest.TestCase):
         self.assertIsNone(grid.detail)
         self.assertFalse(grid.quad)
         self.assertEqual(w.slice_split.count(), 3)
-        self.assertTrue(w._content_shown["right"])
+        self.assertFalse(w._content_shown["right"])
         w._append_dataset(synthetic_volume(), "", "4")
         grid.toggle(2)
         w.clear_data()
@@ -145,7 +145,7 @@ class FourSections(unittest.TestCase):
         self.load(3)
         w._append_dataset(synthetic_volume(shape=(1, 1, 32)), "", "trace")
         self.assertFalse(w.section_grid.quad)
-        self.assertTrue(w._content_shown["right"])
+        self.assertFalse(w._content_shown["right"])
         self.assertEqual(sum(p.isVisible() for p in w.panels), 3)
         self.assertEqual(len(w._traces()[0]), 4)
         w.remove_dataset()
@@ -178,6 +178,121 @@ class FourSections(unittest.TestCase):
         self.assertEqual(panel.indices, (2, 3))
         panel.swap.click()
         self.assertEqual(panel.indices, (3, 2))
+
+    def test_three_faces_default_to_sections_and_restore_two_pane_preference(self):
+        w = self.w
+        self.load(2)
+        self.assertTrue(w._content_shown["right"])
+        w._append_dataset(synthetic_volume(), "", "third")
+        self.assertFalse(w._content_shown["right"])
+        w._toggle_content("right")
+        w._refresh_all()
+        self.assertTrue(w._content_shown["right"])
+        w.reset_panel_layout()
+        self.assertFalse(w._content_shown["right"])
+        w.remove_dataset()
+        self.assertTrue(w._content_shown["right"])
+        w._toggle_content("right")
+        w._append_dataset(synthetic_volume(), "", "third")
+        w.remove_dataset()
+        self.assertFalse(w._content_shown["right"])
+
+    def test_first_load_and_restore_commit_only_final_layout(self):
+        w = self.w
+        with tempfile.TemporaryDirectory() as folder:
+            files = [str(Path(folder)/f"gather{i}.npz") for i in range(3)]
+            data = np.arange(10*12*64, dtype="f4").reshape(10, 12, 64)
+            for i, path in enumerate(files):
+                np.savez(path, x=data+i)
+            spec = dict(key="x", shape=list(data.shape), roles=["shot", "recv", "time"],
+                        scales=[.002, 12., 30.], remember=False)
+            with patch.object(w, "_animate_layout_change", wraps=w._animate_layout_change) as animated:
+                w.open_selections(files, [spec]*3)
+                animated.assert_not_called()
+                self.assertFalse(w._window_anim_running())
+            w._on_active_changed(0)
+            w._on_slice_index(2)
+            wait(110)
+            before = [dict(ds.pos) for ds in w.datasets]
+            with patch.object(w, "_build_work_tree", wraps=w._build_work_tree) as rebuild:
+                w.clear_data()
+                wait(40)
+                rebuild.assert_not_called()
+            self.assertTrue(w.slice_empty.isVisible())
+            frames = []
+            draw = w._draw_sections
+
+            def observe(*args, **kwargs):
+                frames.append((w.active, [dict(ds.pos) for ds in w.datasets]))
+                draw(*args, **kwargs)
+
+            with patch.object(w, "_draw_sections", side_effect=observe):
+                w.restore_cleared()
+            self.assertEqual(frames, [(0, before)])
+            self.assertEqual(w.pos["shot"], 2)
+            self.assertFalse(w._window_anim_running())
+
+    def test_restore_three_files_reports_each_source_and_can_retry(self):
+        import time
+        from seisview.display_pipeline import DisplayPipeline
+        from seisview.loading import LoadCard
+        w = self.w
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = [str(Path(folder.name) / f"{k}.npz") for k in range(3)]
+        data = np.ones((6, 8, 32), dtype="f4")
+        for i, path in enumerate(paths):
+            np.savez(path, x=data+i)
+        spec = dict(key="x", shape=list(data.shape), roles=["shot", "recv", "time"],
+                    scales=[.002, 12., 30.], remember=False)
+        w._show_3d_on_open = True
+        with patch.object(w, "_ensure_view3d") as init:
+            w.open_selections(paths, [spec]*3)
+            init.assert_not_called()
+        self.assertFalse(w._content_shown["right"])
+        w.clim_combo.setCurrentIndex(w.clim_combo.findData("p99"))
+        w.clear_data()
+        frames = []
+        timer = QtCore.QTimer(w)
+
+        def inspect():
+            for card in w.findChildren(LoadCard):
+                if (card.running and card.isVisible() and card.index == 1 and
+                        "计算显示色限" in card.status.text()):
+                    frames.append((card.title.text(), card.file.text(), card.signal.progress,
+                                   card.signal.grab().toImage()))
+                    if len(frames) == 2:
+                        card.stop.click()
+
+        def delayed(vol, mode, half, check):
+            if vol.name.startswith("1"):
+                for _ in range(100):
+                    time.sleep(.01)
+                    check()
+
+        timer.timeout.connect(inspect)
+        timer.start(85)
+        with patch.object(DisplayPipeline, "prepare_clim", side_effect=delayed):
+            w.restore_cleared()
+        timer.stop()
+        self.assertEqual(len(frames), 2)
+        self.assertIn("2 / 3", frames[0][0])
+        self.assertEqual(frames[0][1:3], ("1.npz", None))
+        self.assertNotEqual(frames[0][-1], frames[1][-1])
+        self.assertFalse(w.datasets)
+        self.assertTrue(w._cleared)
+        import threading
+        sample = DisplayPipeline.base_sample
+        def checked_sample(vol):
+            self.assertNotEqual(threading.current_thread(), threading.main_thread())
+            return sample(vol)
+        with patch.object(DisplayPipeline, "base_sample", side_effect=checked_sample):
+            w.restore_cleared()
+        self.assertEqual(w.clim_combo.currentData(), "p99")
+        self.assertEqual(len(w.datasets), 3)
+        self.assertFalse(w._content_shown["right"])
+        w.remove_dataset()
+        self.assertTrue(w._content_shown["right"])
 
     def test_four_files_project_clear_and_session(self):
         w = self.w

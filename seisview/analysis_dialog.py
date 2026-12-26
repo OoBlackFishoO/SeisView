@@ -1,5 +1,9 @@
 """One temporary workspace for spectral, point and regional inspection."""
 
+import sys
+if sys.platform == "win32":
+    from ctypes.wintypes import MSG
+
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -76,6 +80,7 @@ class SpectrumReadout(QtWidgets.QFrame):
         # fonts. Reserve both lines before the first pointer event.
         self.setFixedHeight(2 * (self.fontMetrics().height() + 3) + 14)
         self.frequency = QtWidgets.QLabel()
+        self.frequency.setObjectName("ResultValue")
         self.position = QtWidgets.QLabel()
         grid.addWidget(self.frequency, 0, 0)
         grid.addWidget(self.position, 1, 0)
@@ -160,11 +165,35 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.timer.timeout.connect(self.refresh)
         self._loaded = None
         self._resume_refresh = False
+        self.parked = False
         self.live = LivePreview(self)
         self._scrubbing = False
         self.generation = 0
         self._ready_generation = -1
         self.points = []
+        self.sources = ()
+        self._assembly = self._build_controls()
+        if not prepare:
+            while not self.prepare_step():
+                pass
+            self.bind_sources()
+
+    def prepare_step(self):
+        """Finish one hidden group per idle turn. Explicit open drains the rest."""
+        if self._assembly is not None:
+            if next(self._assembly, False):
+                return False
+            self._assembly = None
+            self.ensurePolished()
+        return True
+
+    def cancel_preparation(self):
+        if self._assembly is not None:
+            self._assembly.close()
+            self._assembly = None
+
+    def _build_controls(self):
+        host = self.host
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(9)
@@ -174,14 +203,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         top = QtWidgets.QHBoxLayout()
         self.toolbar.addLayout(top)
         tabs = self.tabs = QtWidgets.QFrame()
-        tabs.setObjectName("AnalysisTabs")
-        tabs.setStyleSheet(f"""
-            QFrame#AnalysisTabs {{ background:{style.CARD};border-radius:7px; }}
-            QPushButton#Toggle {{ border:none;border-radius:5px;padding:6px 16px;
-                                  color:{style.TEXT_DIM};background:transparent; }}
-            QPushButton#Toggle:hover {{ color:{style.TEXT};background:{style.PANEL}; }}
-            QPushButton#Toggle:checked {{ background:{style.ACCENT};color:{style.BG};font-weight:600; }}
-        """)
+        tabs.setObjectName("TaskTabs")
         tab_row = QtWidgets.QHBoxLayout(tabs)
         tab_row.setContentsMargins(3, 3, 3, 3)
         tab_row.setSpacing(2)
@@ -218,6 +240,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.cycle.setToolTip("同步切换剖面与频谱  ·  Ctrl+Tab")
         top.addWidget(self.cycle)
 
+        yield True
         self.splitter = splitter = QtWidgets.QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         self.body = QtWidgets.QStackedWidget()
@@ -242,11 +265,14 @@ class AnalysisDialog(QtWidgets.QDialog):
         head.addWidget(self.select)
         self.reset = button("重置")
         head.addWidget(self.reset)
+        yield True
         self.section = Section()
         column.addWidget(self.section, 1)
-        self.range_bar = QtWidgets.QWidget()
+        yield True
+        self.range_bar = QtWidgets.QFrame()
+        self.range_bar.setObjectName("ToolStrip")
         line = QtWidgets.QHBoxLayout(self.range_bar)
-        line.setContentsMargins(0, 0, 0, 0)
+        line.setContentsMargins(8, 5, 8, 5)
         line.setSpacing(4)
         self.xname, self.yname = QtWidgets.QLabel(), QtWidgets.QLabel()
         self.bounds = [spin(k) for k in ("横轴起点", "横轴终点", "纵轴起点", "纵轴终点")]
@@ -260,10 +286,16 @@ class AnalysisDialog(QtWidgets.QDialog):
         for w in (self.yname, self.bounds[2], QtWidgets.QLabel("–"), self.bounds[3]):
             line.addWidget(w)
         column.addWidget(self.range_bar)
-        self.instructions = hint()
+        self.instructions = ElidedLabel(tip_if_elided=True)
+        self.instructions.setObjectName("Hint")
         self.instructions.setAlignment(Qt.AlignCenter)
+        head.setStretch(0, 0)
         head.insertWidget(1, self.instructions, 1)
+        self.select.setToolTip("在左图拖动框选，完成后恢复选道")
+        self.select.setMinimumWidth(self.select.fontMetrics().horizontalAdvance("框选中") + 26)
+        self.reset.setObjectName("Ghost")
 
+        yield True
         results = QtWidgets.QVBoxLayout(right)
         results.setContentsMargins(12, 12, 12, 12)
         results.setSpacing(10)
@@ -274,7 +306,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         options.addStretch()
         self.scope = WheelSafeComboBox()
         self.scope.setAccessibleName("振幅谱范围")
-        self.scope.addItems(["单道", "范围平均"])
+        self.scope.addItems(["单道", "选区平均"])
         self.length = WheelSafeComboBox()
         self.length.setAccessibleName("时频窗长")
         self.length.addItem("自动窗长", 0)
@@ -294,20 +326,25 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.shared.setChecked(True)
         for w in (self.scope, self.length, self.db, self.overlay, self.shared):
             options.addWidget(w)
+        yield True
         self.output = QtWidgets.QStackedWidget()
         self.spectrum = SpectrumPlot()
+        yield True
         self.table = QtWidgets.QTableWidget()
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.horizontalHeader().setMinimumSectionSize(64)
         self.table.setAlternatingRowColors(True)
         self.message = hint()
         self.message.setAlignment(Qt.AlignCenter)
         for w in (self.spectrum, self.table, self.message):
             self.output.addWidget(w)
         results.addWidget(self.output, 1)
+        yield True
         self.readout = SpectrumReadout()
         self.readout.hide()
         self.spectrum.reading.connect(self.readout.display)
@@ -321,16 +358,20 @@ class AnalysisDialog(QtWidgets.QDialog):
         results.addWidget(self.detail)
         splitter.splitterMoved.connect(self._remember_split)
 
+        yield True
         self.navigation = AnalysisNavigation()
         self.index = self.navigation.index
         self.slice_label = self.navigation.label
         self.playhead = self.navigation.track
         root.addWidget(self.navigation)
+        yield True
         bottom = self.bottom = QtWidgets.QHBoxLayout()
         root.addLayout(bottom)
         self.info = hint()
         bottom.addWidget(self.info, 1)
         self.feedback = hint()
+        self.feedback.setObjectName("ResultValue")
+        self.feedback.setWordWrap(False)
         bottom.addWidget(self.feedback)
         self.feedback_timer = QtCore.QTimer(self, interval=1600, singleShot=True)
         self.feedback_timer.timeout.connect(self.feedback.clear)
@@ -377,9 +418,6 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.section.selected.connect(self.select_region)
         self.section.adjusted.connect(self.adjust_region)
         self.section.dragFinished.connect(self._finish_adjustment)
-        self.sources = ()
-        if not prepare:
-            self.bind_sources()
 
     def bind_sources(self):
         self._stop_preview()
@@ -412,42 +450,85 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.source.setCurrentIndex(current)
             self.source.setToolTip(self.source.currentData(Qt.ToolTipRole) or "")
 
+    def nativeEvent(self, event_type, message):
+        # 在 Windows 创建最小化标题栏之前拦截标题栏按钮和系统菜单。
+        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
+            msg = MSG.from_address(int(message))
+            if (msg.message == 0x0112 and msg.wParam & 0xfff0 == 0xf020
+                    and getattr(self, "sources", ())):  # WM_SYSCOMMAND / SC_MINIMIZE
+                self.park()
+                return True, 0
+        return super().nativeEvent(event_type, message)
+
+    def park(self):
+        """收纳到主窗口。保留选区、测量、独立切片和缩放。"""
+        if self.parked:
+            return
+        self.parked = True
+        self._resume_refresh = self.timer.isActive() or self._scrubbing
+        self._stop_preview()
+        self.timer.stop()
+        if self.page == DIFFERENCE:
+            label = self.diff_tab.text()
+        else:
+            group = self.kinds if self.page == SPECTRUM else self.methods
+            label = group.checkedButton().text() + " · " + self.source.currentText()
+        if not self.navigation.isHidden():
+            label += f" · {self.slice_label.text()} {self.index.value()}"
+        self.host.set_analysis_parked(label)
+        if self.isMinimized():
+            # showMinimized() 会在状态变化通知之后再次 show，等它完成再隐藏。
+            QtCore.QTimer.singleShot(0, self._hide_parked)
+        else:
+            self._hide_parked()
+
+    def _hide_parked(self):
+        if self.parked:
+            self.hide()
+            self.host.activateWindow()
+
+    def _resume_parked(self):
+        self.parked = False
+        self.host.set_analysis_parked()
+        if self.sources != tuple(id(ds.vol) for ds in self.host.datasets):
+            self.bind_sources()
+        else:
+            if self.source_names != [ds.display_name for ds in self.host.datasets]:
+                self.update_names(self.source.currentIndex())
+                self.configure()
+            if self._resume_refresh:
+                self.configure()
+                if self.page != DIFFERENCE:
+                    self.timer.start(0)
+            else:
+                self.sync_display()
+        self._resume_refresh = False
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() != QtCore.QEvent.WindowStateChange or not getattr(self, "sources", ()):
             return
         if self.isMinimized():
-            self._resume_refresh = self.timer.isActive() or self._scrubbing
-            self._stop_preview()
-            self.timer.stop()
-        elif event.oldState() & Qt.WindowMinimized and self.host.datasets:
-            if self.sources != tuple(id(ds.vol) for ds in self.host.datasets):
-                self.bind_sources()
-            else:
-                if self.source_names != [ds.display_name for ds in self.host.datasets]:
-                    self.update_names(self.source.currentIndex())
-                    self.configure()
-                if self._resume_refresh:
-                    self.configure()
-                    if self.page != DIFFERENCE:
-                        self.timer.start(0)
-                else:
-                    self.sync_display()
-            self._resume_refresh = False
+            self.park()
+        elif self.parked and self.isVisible() and event.oldState() & Qt.WindowMinimized:
+            self._resume_parked()
 
-    def _fit_window(self, difference=False, *, opening=False):
+    def _fit_window(self):
+        """所有分析页共用一个窗口尺寸。只在打开窗口时适配屏幕。"""
         if self.isMaximized() or self.isFullScreen() or self.isMinimized():
             return
-        screen = self.host.screen() if opening or not self.isVisible() else self.screen()
-        available = screen.availableGeometry()
+        available = self.host.screen().availableGeometry()
+        limit = available.size() - QtCore.QSize(40, 65)
+        # 各页共用下限，避免 Qt 根据某一瞬间同时可见的控件改动外框。
+        # 频谱读数从第 3 份数据起每列多占约 100 像素（含列间距）。
+        minimum = QtCore.QSize(max(900, 680 + 100*len(self.host.datasets)), 540)
         preferred = self._preferred_size
         if preferred.isEmpty():
-            preferred = QtCore.QSize(1400, 830) if difference else QtCore.QSize(1140, 700)
-            if self.isVisible() and not opening:
-                preferred = preferred.expandedTo(self.size())
+            preferred = QtCore.QSize(1140, 700)
         self._sizing = True
         try:
-            self.resize(preferred.boundedTo(available.size() - QtCore.QSize(40, 65)))
+            self.setMinimumSize(minimum.boundedTo(limit))
+            self.resize(preferred.boundedTo(limit))
             if self.isVisible():
                 frame = self.frameGeometry()
                 self.move(max(available.left(), min(frame.x(), available.right()-frame.width()+1)),
@@ -457,11 +538,14 @@ class AnalysisDialog(QtWidgets.QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.parked and not self.isMinimized():
+            self._resume_parked()
+            return
         # Hidden toolbar controls can temporarily inflate Qt's minimum size.
         # Re-evaluate after their visibility and fonts have been resolved.
         self.layout().invalidate()
         self.layout().activate()
-        self._fit_window(self.page == DIFFERENCE, opening=True)
+        self._fit_window()
         self.splitter.setSizes([self._left_percent*10, (100-self._left_percent)*10])
 
     def _remember_split(self, *_):
@@ -470,6 +554,9 @@ class AnalysisDialog(QtWidgets.QDialog):
             self._left_percent = round(100*sizes[0]/sum(sizes))
 
     def done(self, result):
+        if self.parked:
+            self.host.set_analysis_parked()
+        self.parked = self._resume_refresh = False
         self._stop_preview()
         prefs = self._preferred_size, self._left_percent
         if prefs != self.host._analysis_preferences:
@@ -699,24 +786,23 @@ class AnalysisDialog(QtWidgets.QDialog):
                 self.configure()
 
     def _show_difference(self):
-        if self.body.currentIndex() == 0 and self._preferred_size.isEmpty():
-            self._fit_window(difference=True)
         self.timer.stop()
         self.generation += 1
         if self.difference is None:
             self.difference = DifferencePanel(self.host, self.host.render_slots(), self.navigation)
+            self._fit_toolbar()
             self.body.addWidget(self.difference)
             self.toolbar.addWidget(self.difference.controls, 1)
             self.bottom.insertWidget(1, self.difference.footer, 1)
             self.difference.ready.connect(self._difference_ready)
         else:
+            self._fit_toolbar()
             self.difference.sync(entering=True)
         self.body.setCurrentWidget(self.difference)
         self._difference_ready(self.difference.delta is not None)
         self._sync_scope()
         self.difference.footer.show()
         self.difference.controls.show()
-        self._fit_toolbar()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -737,9 +823,10 @@ class AnalysisDialog(QtWidgets.QDialog):
         self._stop_preview()
         diff = self.page == DIFFERENCE
         self.info.setVisible(not diff)
-        if self.difference is not None:
-            self.difference.footer.setVisible(diff)
-            self.difference.controls.setVisible(diff)
+        # 先腾出上一页的空间，再显示新工具栏，避免两个工具栏同时撑大窗口。
+        if self.difference is not None and not diff:
+            self.difference.footer.hide()
+            self.difference.controls.hide()
         self.source.setVisible(not diff and self.source.count() > 1)
         self.single_name.setVisible(not diff and self.source.count() == 1)
         if self.source.count() == 1:
@@ -789,7 +876,8 @@ class AnalysisDialog(QtWidgets.QDialog):
         measure = self.page == MEASURE
         for btn in self.methods.buttons():
             btn.setVisible(not spectra)
-        self.reset.setText("清除测点" if measure else "清除选区")
+        self.reset.setText("清除测点" if measure else "恢复全范围")
+        self.reset.setAccessibleName(self.reset.text())
         self.heading.setText("原始波形" if wave else "原始剖面")
         self.select.setChecked(False)
         self.select.setVisible(spectra)
@@ -800,7 +888,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         multiple = spectra and self.source.count() > 1
         self.cycle.setVisible(multiple)
         if multiple:
-            self.cycle.setText(f" 切换   {i+1}/{self.source.count()}")
+            self.cycle.setText(f" 下一份   {i+1}/{self.source.count()}")
             # QAbstractButton.setText resets the shortcut when the counter changes.
             self.cycle.setShortcut("Ctrl+Tab")
         self.overlay.setVisible(multiple and self.kind == AMPLITUDE)
@@ -846,18 +934,35 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.section.selecting = active
         self.section.default_cursor = Qt.CrossCursor if active or self.page != SPECTRUM else Qt.ArrowCursor
         self.section.viewport().setCursor(self.section.default_cursor)
-        if active:
-            msg = "拖动框选"
-        elif self.page == MEASURE:
-            msg = "点击两点测量"
-        elif self.page == REGION:
-            msg = "拖动框选或调整边角"
-        elif self.kind != FK and not self.section.wave:
-            msg = "拖动选道"
+        self.select.setText("框选中" if active else "框选")
+        self._selection_hint()
+
+    def _selection_hint(self):
+        if self.page == MEASURE:
+            msg = ("点击起点", "点击终点", "再次点击重新测量")[len(self.points)]
+            self.reset.setEnabled(bool(self.points))
         else:
-            msg = ""
-        self.instructions.setText(msg)
-        self.instructions.setVisible(bool(msg))
+            x0, x1, y0, y1 = self.box
+            limited = (y0, y1) != (0, self.section.rows-1)
+            if not self.single:
+                limited |= (x0, x1) != (0, self.section.cols-1)
+            self.reset.setEnabled(limited)
+            if self.select.isChecked():
+                msg = "拖动框选范围"
+            elif limited:
+                count = f"{y1-y0+1} 采样点"
+                unit = "炮" if self.mode == "recv" else "道"
+                msg = count if self.single else f"{x1-x0+1} {unit} × {count}"
+                if self.mode == "time":
+                    msg = f"{x1-x0+1} 道 × {y1-y0+1} 炮"
+            elif self.page == REGION:
+                msg = "拖动框选范围"
+            elif self.kind == FK or self.section.wave or not self.single:
+                msg = "全范围"
+            else:
+                msg = "拖动选道"
+        if self.instructions.full_text() != msg:
+            self.instructions.setText(msg)
 
     def clear_selection(self):
         if self.page == MEASURE:
@@ -907,6 +1012,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         if self.single:
             bounds = (self.trace, self.trace, *bounds[2:])
         self.selection = bounds
+        self._selection_hint()
         window = None if self.page == MEASURE else bounds
         if self.single and bounds[2:] == (0, self.section.rows-1):
             window = None
@@ -923,6 +1029,7 @@ class AnalysisDialog(QtWidgets.QDialog):
         caption = "导出频谱" if self.page == SPECTRUM else "复制结果"
         if self.action.text() != caption:
             self.action.setText(caption)
+        self.feedback_timer.stop()
         self.feedback.clear()
         self.generation += 1
         if not self.timer.isActive():
@@ -989,8 +1096,11 @@ class AnalysisDialog(QtWidgets.QDialog):
             a, b, c, d = self.selection
             # Don't start a modal progress dialog while the plot owns the mouse.
             if (b-a+1)*(d-c+1)*len(self.host.datasets) >= 300_000:
+                self.feedback.setText("松开后更新结果")
                 self.timer.start(90)
                 return
+        if self.feedback.text() == "松开后更新结果":
+            self.feedback.clear()
         self.readout.setVisible(self.page == SPECTRUM)
         self.detail.setVisible(self.page != SPECTRUM)
         self.summary.setVisible(self.page != SPECTRUM or self.kind != AMPLITUDE)
@@ -1106,7 +1216,13 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.summary.setText(summary)
         self.readout.bind(self._spectra[0], [self.short_names[i] for i in regions],
                           list(regions), axes)
-        self.info.setText(self.info.text() + "    ·    " + detail)
+        # Keep sampling and comparability warnings visible. Put the processing
+        # details on the same label without growing the footer when switching.
+        self.info.setToolTip(self.info.toolTip() + "\n" + detail)
+        if self.kind == AMPLITUDE:
+            self.info.setText(self.info.text() + f"    ·    Δf {1/(len(section)*dt):.4g} {unit}")
+        else:
+            self.info.setText(self.info.text() + ("    ·    共同峰值 0 dB" if multi else "    ·    本图峰值 0 dB"))
         self.caption = name + "    " + self.caption
         self.output.setCurrentWidget(self.spectrum)
         self._mark_ready()
@@ -1139,30 +1255,44 @@ class AnalysisDialog(QtWidgets.QDialog):
     def show_table(self, headers, data, indices=()):
         self.output.setCurrentWidget(self.table)
         keys = list(dict.fromkeys(k for column in data for k in column))
-        self.table.setColumnCount(len(headers))
+        # Keep row selection and scroll position as the ROI moves.
+        if self.table.columnCount() != len(headers):
+            self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
         self.table.horizontalHeader().setTextElideMode(Qt.ElideMiddle)
         for col, name in enumerate(headers):
             header = self.table.horizontalHeaderItem(col)
+            if col and not indices:
+                header.setForeground(QtGui.QColor(style.TEXT_DIM))
+                header.setToolTip("")
             if col and indices:
                 index = indices[col-1]
                 header.setForeground(QtGui.QColor(style.SCREEN_LINES[index]))
                 header.setToolTip(self.host.datasets[index].hint)
-        self.table.setRowCount(len(keys))
+        if self.table.rowCount() != len(keys):
+            self.table.setRowCount(len(keys))
         lines = [self.caption, "\t".join(headers)]
         for row, key in enumerate(keys):
             cells = [key]+[text(values.get(key)) for values in data]
             for col, val in enumerate(cells):
-                item = QtWidgets.QTableWidgetItem(val)
+                item = self.table.item(row, col)
+                if item is None:
+                    item = QtWidgets.QTableWidgetItem()
+                    self.table.setItem(row, col, item)
+                if item.text() != val:
+                    item.setText(val)
                 if col == 0:
+                    item.setToolTip("")
                     if key == "能量":
                         item.setToolTip("有效采样的振幅平方和")
                     elif key in ("相关系数", "相对误差"):
                         item.setToolTip("以首列数据为基准，使用共同有效点计算" +
                                         ("相对 L2 误差" if key == "相对误差" else "相关系数"))
-                if col and indices:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                self.table.setItem(row, col, item)
+                if col:
+                    item.setTextAlignment((Qt.AlignRight if indices else Qt.AlignCenter) | Qt.AlignVCenter)
+                accent = key in ("RMS", "相关系数", "相对误差", "视速度") and val != "—"
+                item.setForeground(QtGui.QColor(style.ACCENT if accent else
+                                               style.TEXT if col and val != "—" else style.TEXT_DIM))
             lines.append("\t".join(cells))
         self.clipboard_text = "\n".join(lines)
         self._mark_ready()
@@ -1182,7 +1312,8 @@ class AnalysisDialog(QtWidgets.QDialog):
             data = ("振幅数据 · CSV", "csv") if self.kind == AMPLITUDE else ("频谱矩阵与坐标 · NPY + JSON", "npy")
             choices = [("频谱图 · PNG", "png"), ("矢量图 · SVG", "svg"), data]
         elif self.page == DIFFERENCE:
-            choices = [("差值图 · PNG", "png"), ("三图对比 · PNG", "triple"), ("差值矩阵 · NPY + JSON", "npy")]
+            choices = [("保存当前差值图 · PNG", "png"), ("保存三图对比 · PNG", "triple"),
+                       ("导出差值数据 · NPY + JSON", "npy")]
         else:
             choices = [("复制结果", "copy"), ("带测量线的剖面 · PNG", "png") if self.page == MEASURE
                        else ("区域统计表 · CSV", "csv")]
@@ -1197,14 +1328,19 @@ class AnalysisDialog(QtWidgets.QDialog):
         if not self.ensure_result():
             return
         diff = self.page == DIFFERENCE
+        view = None
         if diff:
-            slots = self.difference.indices
-            mode = self.difference.sources[slots[0]].mode
+            pair = self.difference
+            slots = pair.indices
+            mode = pair.sources[slots[0]].mode
+            view = dict(bounds=pair.views[0].viewRange(), cmap=pair.cmap,
+                        original=tuple(map(float, pair.original_levels)),
+                        delta=tuple(map(float, pair.bar.levels)))
         else:
             slots = (self.source.currentIndex(),) if self.page == MEASURE else tuple(self.regions)
             mode = self.mode
         self.host.export_service.open_dialog(analysis=dict(
-            slots=slots, position=self.index.value(), mode=mode, difference=diff))
+            slots=slots, position=self.index.value(), mode=mode, difference=diff, analysis_view=view))
 
     def export(self):
         if not self.ensure_result():

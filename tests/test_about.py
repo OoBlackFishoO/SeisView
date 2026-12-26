@@ -46,7 +46,7 @@ class AboutTests(unittest.TestCase):
     def test_local_history(self):
         d = self.dialog
         self.assertIsNone(d.manager)
-        self.assertEqual(list(history())[:4], ["v0.8.1", "v0.7.8", "v0.6.10", "v0.5.0"])
+        self.assertEqual(list(history())[:4], ["v0.8.11", "v0.7.8", "v0.6.10", "v0.5.0"])
         self.assertEqual(len(history()), 9)
         self.assertIn("v0.7.8", d.previous.text())
         self.assertIn("四图对比", d.details.toPlainText())

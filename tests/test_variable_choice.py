@@ -137,14 +137,50 @@ class VariableChoiceTest(unittest.TestCase):
             dialog.rows[1].variable.setCurrentIndex(1)
             return 1
 
-        with patch.object(BatchImport, "exec", review):
-            self.win._import_paths([str(a), str(b)])
+        import threading
+        from seisview.display_pipeline import DisplayPipeline
+        calls = []
+        sample = DisplayPipeline.base_sample
+
+        def record(volume):
+            calls.append(threading.get_ident())
+            return sample(volume)
+
+        with (patch.object(BatchImport, "exec", review),
+              patch.object(DisplayPipeline, "base_sample", side_effect=record),
+              patch.object(self.win, "_rebuild_slice_panels", wraps=self.win._rebuild_slice_panels) as rebuild):
+            self.assertTrue(self.win._import_paths([str(a), str(b)]))
+        self.assertEqual(rebuild.call_count, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn(threading.get_ident(), calls)
 
         self.assertEqual(_FakeChoice.constructed, 0)
         self.assertEqual([d.key for d in self.win.datasets], ["x", "y"])
         self.assertEqual(len(self.win.datasets), 2)
 
     # ------------------------------------------------------------ 单变量
+    def test_cancelling_second_read_keeps_workspace(self):
+        from unittest.mock import patch
+        from seisview.batch_import import BatchImport
+        from seisview import tasks
+        files = [str(self._npz(f"{i}.npz", x=np.ones((4, 6, 32), np.float32))) for i in range(2)]
+        service = self.win.dataset_service
+        before = service._source_snapshot()
+        read = service.read_volume
+
+        def load(path, *args):
+            if path == files[1]:
+                raise tasks.Cancelled()
+            return read(path, *args)
+
+        with (patch.object(BatchImport, "exec", return_value=1),
+              patch.object(service, "read_volume", side_effect=load)):
+            self.assertFalse(self.win._import_paths(files))
+        self.assertEqual(service._source_snapshot(), before)
+        self.assertFalse(self.win.datasets)
+        self.assertFalse(self.win._import_busy)
+        self.assertIsNone(service.card)
+
     def test_single_variable_skips_the_dialog(self) -> None:
         path = self._npz("single.npz", only=np.zeros((3, 4, 8), np.float32))
 

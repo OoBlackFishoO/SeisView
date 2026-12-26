@@ -121,6 +121,28 @@ class InspectionTests(unittest.TestCase):
         QtTest.QTest.qWait(180)
         return d
 
+    def test_selection_feedback_tracks_inclusive_bounds_and_points(self):
+        d = self.dialog(second=True)
+        d.select_region((3, 21, 20, 150))
+        self.assertIn("19 道 × 131", d.instructions.full_text())
+        self.assertTrue(d.reset.isEnabled())
+        d.pages.button(1).click()
+        d.methods.button(REGION).click()
+        d.refresh()
+        first = d.table.item(0, 1)
+        d.adjust_region((3, 20, 20, 150))
+        d.refresh()
+        self.assertIs(first, d.table.item(0, 1))
+        self.assertIn("18 道", d.instructions.full_text())
+        d.reset.click()
+        self.assertFalse(d.reset.isEnabled())
+        d.methods.button(MEASURE).click()
+        self.assertFalse(d.reset.isEnabled())
+        d.pick((2, 7))
+        self.assertIn("终点", d.instructions.full_text())
+        d.reset.click()
+        self.assertIn("起点", d.instructions.full_text())
+
     def test_live_section_colors_keep_region_zoom_and_raw_statistics(self):
         w = self.w
         w.btn_compare_sample.click()
@@ -152,6 +174,60 @@ class InspectionTests(unittest.TestCase):
         d.refresh()
         self.assertEqual(stats, d.clipboard_text)
 
+    def test_analysis_pages_keep_one_window_without_floating_controls(self):
+        class WindowEvents(QtCore.QObject):
+            def __init__(self):
+                super().__init__()
+                self.extra = []
+                self.resizes = []
+
+            def eventFilter(self, obj, event):
+                if event.type() == QtCore.QEvent.Show and isinstance(obj, QtWidgets.QWidget):
+                    if obj.isWindow() and obj is not d and obj.windowType() != QtCore.Qt.ToolTip:
+                        self.extra.append((type(obj).__name__, obj.objectName()))
+                if obj is d and event.type() == QtCore.QEvent.Resize and d.isVisible():
+                    self.resizes.append(event.size())
+                return False
+
+        w = self.w
+        for i in range(4):
+            v = synthetic_volume((3, 30, 200), name=f"v{i}", with_bad=False)
+            if i == 0:
+                w.dataset_service.install_primary(v, "", "A", show_3d=False)
+                continue
+            w._append_dataset(v, "", str(i))
+            w._warm_analysis()
+            d = w._analysis
+            events = WindowEvents()
+            self.app.installEventFilter(events)
+            try:
+                w.open_analysis()
+                QtTest.QTest.qWait(100)
+                for manual in (False, True):
+                    if manual:
+                        d.resize(1000, 610)
+                    before = d.geometry()
+                    events.resizes.clear()
+                    for page in (2, 1, 0, 2):
+                        d.pages.button(page).click()
+                        if page == 0:
+                            for kind in (TIME_FREQ, FK, 0):
+                                d.kinds.button(kind).click()
+                                d.refresh()
+                                self.app.processEvents()
+                        self.app.processEvents()
+                        self.assertEqual(d.geometry(), before)
+                    self.assertEqual(events.resizes, [])
+                    d.close()
+                    w.open_analysis()
+                    self.app.processEvents()
+                    self.assertEqual(d.size(), before.size())
+                self.assertEqual(events.extra, [])
+            finally:
+                self.app.removeEventFilter(events)
+                w._drop_analysis()
+                w._analysis_preferences = QtCore.QSize(), 45
+
     def test_minimized_analysis_defers_display_and_resumes_once(self):
         from unittest.mock import patch
         w = self.w
@@ -165,6 +241,8 @@ class InspectionTests(unittest.TestCase):
         zoom = diff.views[0].viewRange()
         d.showMinimized()
         QtTest.QTest.qWait(40)
+        self.assertTrue(d.parked and d.isHidden())
+        self.assertTrue(w.btn_analysis.property("parked"))
         with patch.object(diff, "_sync_colors", wraps=diff._sync_colors) as colors:
             w.cmap_combo.set_cmap("gray")
             w._on_contrast(150)
@@ -177,6 +255,35 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(diff.bar.levels, w._clim)
         np.testing.assert_allclose(zoom, diff.views[0].viewRange())
         np.testing.assert_array_equal(diff.images[0].image, w.panels[diff.indices[0]].view._img.image)
+
+    def test_park_keeps_measurements_and_local_slice_until_close(self):
+        w = self.w
+        w.btn_compare_sample.click()
+        w.open_analysis()
+        d = w._analysis
+        d.pages.button(1).click()
+        d.index.stepBy(1)
+        d.pick((30, 57))
+        d.pick((3, 15))
+        d.section.vb.scaleBy((.5, .5))
+        QtTest.QTest.qWait(150)
+        zoom, pos = d.section.vb.viewRange(), d.index.value()
+        d.park()
+        self.assertTrue(d.isHidden() and not d.timer.isActive())
+        self.assertIn("两点测量", w.btn_analysis.toolTip())
+        w.btn_analysis.click()
+        self.assertFalse(d.parked or w.btn_analysis.property("parked"))
+        self.assertTrue(d.isVisible())
+        self.assertEqual(d.index.value(), pos)
+        self.assertEqual(d.points, [(30, 57), (3, 15)])
+        np.testing.assert_allclose(zoom, d.section.vb.viewRange())
+        d.close()
+        w.open_analysis()
+        self.assertEqual(d.points, [])
+        d.park()
+        w.clear_data()
+        self.assertIsNone(w._analysis)
+        self.assertFalse(w.btn_analysis.property("parked"))
 
     def test_live_difference_limits_preserve_raw_delta(self):
         w = self.w
@@ -305,6 +412,25 @@ class InspectionTests(unittest.TestCase):
             self.assertLess(hi-lo, b-a)
         sec.vb.scaleBy((8, 8))
         np.testing.assert_allclose(sec.viewRange(), sec.full)
+
+    def test_partial_preparation_can_be_interrupted_by_open_or_clear(self):
+        w = self.w
+        w.btn_compare_sample.click()
+        w._prepare_analysis_step()
+        pending = w._pending_analysis
+        self.assertIsNotNone(pending)
+        self.assertIsNone(w._analysis)
+        w.open_analysis()
+        self.assertIs(w._analysis, pending)
+        self.assertIsNone(w._pending_analysis)
+        self.assertFalse(w._prepare_analysis.isActive())
+        w.clear_data()
+        w.btn_compare_sample.click()
+        w._prepare_analysis_step()
+        w.clear_data()
+        self.assertIsNone(w._pending_analysis)
+        self.assertIsNone(w._analysis)
+        self.assertFalse(w._prepare_analysis.isActive())
 
     def test_measurement_region_round_trip_and_clear(self):
         w = self.w

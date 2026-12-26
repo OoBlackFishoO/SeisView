@@ -14,6 +14,7 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets
 
 from . import loaders, tasks
+from .display_pipeline import DisplayPipeline
 from .loaders import LoadCancelled, LoadError
 from .models import MAX_DATASETS, Dataset
 from .volume import (SeisVolume, compare_plan, compare_refusal, compare_summary,
@@ -26,17 +27,28 @@ _LOG = logging.getLogger("seisview.dataset")
 LARGE_LOAD_BYTES = int(1.5 * 1024 ** 3)
 
 
-def read_samples(path, key, roles, scales, extra, ctx, report):
+def read_samples(path, key, roles, scales, extra, ctx, report, clim=("auto", 1.0)):
     """Read on a worker with no references to Qt widgets."""
-    arr = loaders.load_array(path, key, progress=report, cancel=ctx.cancelled)
+    def reading(fraction, message):
+        if fraction < 1:
+            report(fraction, message)
+
+    arr = loaders.load_array(path, key, progress=reading, cancel=ctx.cancelled)
     ctx.check()
     name = f"{Path(path).stem}·{key}"
     dt, dx, ds = scales
     if arr.ndim < 2:
         arr = np.asarray(arr).ravel().astype(np.float32, copy=False)
         roles = ["time"]
-    return loaders.build_volume(name, arr, roles, dt=dt, dx=dx, ds=ds,
-                                meta={**extra.get("meta", {}), "source_roles": list(roles)})
+    vol = loaders.build_volume(name, arr, roles, dt=dt, dx=dx, ds=ds,
+                               meta={**extra.get("meta", {}), "source_roles": list(roles)})
+    ctx.check()
+    if clim[0] != "manual":
+        report(0., "正在计算显示色限…")
+        DisplayPipeline.prepare_clim(vol, *clim, ctx.check)
+    ctx.check()
+    report(1., "正在准备剖面…")
+    return vol
 
 
 def restore_sources(saved, defaults, ctx):
@@ -46,10 +58,14 @@ def restore_sources(saved, defaults, ctx):
     for i, entry in enumerate(entries):
         ctx.check()
         path = entry.path
-        label = f"恢复 {i+1}/{len(entries)}　{Path(path).name}"
+        label = f"恢复 {i+1}/{len(entries)}"
 
+        # Per-stage counters may restart at zero. The startup bar spans the whole group.
+        peak = 0.
         def report(frac, text):
-            ctx.report((i + frac) / len(entries), label + (f"\n{text}" if text else ""))
+            nonlocal peak
+            peak = max(peak, frac)
+            ctx.report(.95 * (i + .9*peak) / len(entries), f"{label}　{text}　{Path(path).name}")
 
         report(0., "正在检查文件…")
         try:
@@ -67,8 +83,10 @@ def restore_sources(saved, defaults, ctx):
             extra = loaders.load_meta(path, entry.key)
             scales = entry.scales or tuple(extra.get(name) or fallback
                                            for name, fallback in zip(("dt", "dx", "ds"), defaults))
-            vol = read_samples(path, entry.key, roles, scales, extra, ctx, report)
+            mode = saved.display.get("clim_combo", "auto")
+            vol = read_samples(path, entry.key, roles, scales, extra, ctx, report, (mode, 1.))
             result.append((i, entry, infos, vol))
+            ctx.report(.95 * (i + 1) / len(entries), f"{label}　已读取 {Path(path).name}")
         except (LoadCancelled, tasks.Cancelled):
             raise tasks.Cancelled() from None
         except Exception:
@@ -80,6 +98,34 @@ def restore_sources(saved, defaults, ctx):
 class DatasetService:
     def __init__(self, host) -> None:
         self.host = host
+        self.card = None
+        self.defer_refresh = False
+
+    def pause_progress(self):
+        if self.card is not None:
+            self.card.pause()
+
+    def run_load(self, path, work, label):
+        if self.card is not None:
+            return self.card.run(work, label)
+        from .loading import LoadCard
+        card = LoadCard(self.host, [path])
+        try:
+            return card.run(work, label)
+        finally:
+            card.finish()
+
+    @contextlib.contextmanager
+    def grouped_install(self, *, display=None):
+        """Install a validated group, then build panels and assign the GL volume once."""
+        first = not self.host.datasets
+        self.defer_refresh = True
+        try:
+            yield
+        finally:
+            self.defer_refresh = False
+            if self.host.datasets:
+                self.after_dataset_change(animate_layout=not first, display=display)
 
     # ------------------------------------------------------------ 忙碌 / 来源
     @contextlib.contextmanager
@@ -97,8 +143,7 @@ class DatasetService:
     def list_variables(self, path: str):
         """Keep metadata and header scans off the UI thread."""
         try:
-            return tasks.run_offthread(lambda ctx: loaders.list_variables(path),
-                                       parent=self.host, label="正在扫描文件…")
+            return self.run_load(path, lambda ctx: loaders.list_variables(path), "正在扫描文件…")
         except tasks.Cancelled:
             self.host.status.setText("已取消扫描。")
             return []
@@ -176,6 +221,8 @@ class DatasetService:
             host._error("无法读取文件", f"{type(exc).__name__}: {exc}")
             return False
 
+        if not infos:
+            return False
         snap = self._source_snapshot()
         host.src_path = path
         p = Path(path)
@@ -213,6 +260,7 @@ class DatasetService:
         if len(infos) == 1:
             return infos[0]
         dlg = VariableChoiceDialog(Path(path).name, infos, self.host)
+        self.pause_progress()
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return None
         return dlg.selected()
@@ -266,8 +314,8 @@ class DatasetService:
         """把一维/标量变量读成 ``(1, 1, T)`` 的单道体数据（只读，不装配）。"""
         host = self.host
         try:
-            arr = tasks.run_offthread(lambda ctx: np.asarray(loaders.load_array(path, key)).ravel(),
-                                      parent=host, label="正在读取单道…")
+            arr = self.run_load(path, lambda ctx: np.asarray(loaders.load_array(path, key)).ravel(),
+                                 "正在读取单道…")
         except tasks.Cancelled:
             return None
         except LoadError as exc:
@@ -301,10 +349,12 @@ class DatasetService:
         全在主线程跑时窗口会变成"未响应"，用户只能等或强杀。这里复用
         :mod:`seisview.tasks` 的"后台算 + 主线程泵事件"，并提供取消入口。
         """
-        def work(ctx):
-            return read_samples(path, key, roles, (dt, dx, ds), extra, ctx, ctx.report)
+        clim = self.host.clim_combo.currentData(), self.host.spin_manual.value()
 
-        return tasks.run_offthread(work, parent=self.host, label="正在载入数据…")
+        def work(ctx):
+            return read_samples(path, key, roles, (dt, dx, ds), extra, ctx, ctx.report, clim)
+
+        return self.run_load(path, work, "正在读取数据…")
 
     def resolve_roles(self, path, info, silent=False):
         host, key = self.host, info.key
@@ -326,6 +376,7 @@ class DatasetService:
                     return None
                 roles = list(initial)
             else:
+                self.pause_progress()
                 answer = ask_axis_order(f"{Path(path).name}  ▸  {key}", info.shape,
                                         initial, host)
                 if answer is None:
@@ -376,6 +427,7 @@ class DatasetService:
         estimate = loaders.load_estimate(path, key)
         if (not silent and estimate is not None and not estimate["lazy"]
                 and estimate["bytes"] >= LARGE_LOAD_BYTES):
+            self.pause_progress()
             if not host._confirm_large_load(estimate):
                 host.status.setText("已取消载入。")
                 return None
@@ -443,7 +495,18 @@ class DatasetService:
         host._stop_all_size_anims()       # 面板/树马上要销毁，别让旧动画继续摸它们
         host.docking.cancel(immediate=True)
 
-        # ---- 数据集合
+        # 清理期间不绘制中间状态。恢复绘制后再启动首页与窗口的同步过渡。
+        host.setUpdatesEnabled(False)
+        try:
+            self._clear_workspace()
+        finally:
+            host.setUpdatesEnabled(True)
+            host.update()
+        host.layout_engine.show_home()
+
+    def _clear_workspace(self):
+        host = self.host
+        host.body_split.hide()
         # 先把每块面板的图 / 叠加曲线 / 提示线 / 读数显式复位，再移除面板与数据。
         # 只依赖 deleteLater 的话，对比多面板 + 缓存的组合下容易留残影。
         for panel in list(host.panels):
@@ -491,7 +554,7 @@ class DatasetService:
         host._recompute_base_clim(0)
         # 刚载入：按数据维度给一次默认排版
         if show_3d is None:
-            show_3d = (host._show_3d_on_open and not host._defer_volume) if path else True
+            show_3d = host._show_3d_on_open if path else True
         self.default_view_for(vol, show_3d=show_3d)
         host._is_2d = bool(vol.is_single_shot)
         host._is_1d = bool(vol.is_single_trace)
@@ -580,8 +643,10 @@ class DatasetService:
         self.after_dataset_change()
         return True
 
-    def after_dataset_change(self, animate_layout: bool = True) -> None:
+    def after_dataset_change(self, animate_layout: bool = True, *, display=None) -> None:
         """数据集合发生变化后统一收尾。"""
+        if self.defer_refresh:
+            return
         self.host.docking.cancel(immediate=True)
         host = self.host
         host._pick_undo = None
@@ -589,6 +654,10 @@ class DatasetService:
         host._stop()
         host.tools.pending = None
         host.tools.seek_timer.stop()
+        host._stop_layout_anim()
+        host._stop_all_size_anims()
+        host._window_target = None
+        host._suppress_window_resize = True
         host.setUpdatesEnabled(False)
         try:
             # 兼容性判定放在最前：切片模式键、面板可见性、三维归属都依赖它
@@ -602,12 +671,15 @@ class DatasetService:
             host.mode_ctl.set_value(host.mode)
             self.sync_dimensional_defaults()
             host._rebuild_slice_panels()
+            if display is not None:
+                from .workbench import apply_display
+                apply_display(host, display, relayout=False)
             host._sync_panel_chips()           # 剖面块数圆点跟着**可见块数**走
             host.btn_export.setEnabled(True)
             host.btn_clear.show()
             host.btn_analysis.show()
             if host._analysis is None:
-                host._prepare_analysis.start()
+                host._prepare_analysis.start(400)
             host.btn_export.show()
             if host.router:
                 host.router.publish([d.path for d in host.datasets])
@@ -636,25 +708,17 @@ class DatasetService:
             summary = host.vol.meta.get("summary")     # SEG-Y/SU 带自己的载入摘要
             if summary:
                 host.src_info.setText(summary)
-            # 数据规模变了 → 三块的自然尺寸与窗口尺寸都要按新数据重算一遍。
-            host._suppress_window_resize = True
-            try:
-                host._relayout_content(animate=False)
-            finally:
-                host._suppress_window_resize = False
-        finally:
-            host.setUpdatesEnabled(True)
-            host.update()
-        if animate_layout:
-            host._animate_layout_change()
-        else:
-            if host._window_target is not None and not (
-                    host.isFullScreen() or host.isMaximized()):
-                # 首次载入直接落到最终尺寸：只出现一帧最终画面
+            # Only now are the pane count, saved view, controls and size hints final.
+            host._relayout_content(animate=False)
+            if not animate_layout and host._window_target is not None:
                 host._resize_keeping_anchor(*host._window_target)
                 host._ensure_on_screen()
-            # 尺寸落定后强制同步画完最终布局与面板内容，避免先看到一帧中间状态
-            host.repaint()
+        finally:
+            host._suppress_window_resize = False
+            host.setUpdatesEnabled(True)
+        if animate_layout:
+            host._animate_layout_change()
+        host.update()
 
     def default_view_for(self, vol: SeisVolume | None, *, show_3d: bool = True) -> None:
         """按数据维度给一次默认排版。

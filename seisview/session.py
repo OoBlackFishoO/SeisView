@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -137,17 +138,35 @@ def session_of(entries: list[Entry], active: int = 0) -> Session:
 
 
 # ------------------------------------------------------------------ 最近文件
+def recent_id(path: str, key: str) -> tuple[str, str]:
+    """按当前系统的路径规则比较，保留变量名的大小写。无需访问磁盘。"""
+    return os.path.normcase(os.path.normpath(path)), key
+
+
+def _unique_recent(items, limit=MAX_RECENT):
+    # 记录按新到旧排列。先合并旧版本留下的重复项，再截断。
+    seen = set()
+    result = []
+    for item in items:
+        if len(result) >= limit:
+            break
+        if item is None or not item.path:
+            continue
+        identity = recent_id(item.path, item.key)
+        if identity not in seen:
+            seen.add(identity)
+            result.append(item)
+    return result
+
+
 def push_recent(items: list[Entry], entry: Entry,
                 limit: int = MAX_RECENT) -> list[Entry]:
     """把这条插到最前面；同路径同变量只留一条；超过上限截断。"""
-    if not entry.path:
-        return list(items)[:limit]
-    rest = [e for e in items if (e.path, e.key) != (entry.path, entry.key)]
-    return ([entry] + rest)[:limit]
+    return _unique_recent([entry, *items], limit)
 
 
 def dump_recent(items: list[Entry]) -> str:
-    return json.dumps([_entry_to_dict(e) for e in items][:MAX_RECENT],
+    return json.dumps([_entry_to_dict(e) for e in _unique_recent(items)],
                       ensure_ascii=False)
 
 
@@ -160,5 +179,4 @@ def parse_recent(text: str | None) -> list[Entry]:
         return []
     if not isinstance(raw, list):
         return []
-    out = [e for e in (_entry_from_dict(item) for item in raw) if e is not None]
-    return out[:MAX_RECENT]
+    return _unique_recent(_entry_from_dict(item) for item in raw)

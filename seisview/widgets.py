@@ -38,15 +38,58 @@ class DisclosureButton(QtWidgets.QPushButton):
 
     def __init__(self, title):
         super().__init__(title)
-        self.setObjectName("Toggle")
+        self.setObjectName("InlineDisclosure")
         self.setCheckable(True)
         self.setIconSize(QtCore.QSize(12, 12))
         self.toggled.connect(self.restyle)
         self.restyle()
 
     def restyle(self):
-        ink = style.ON_ACCENT if self.isChecked() else style.TEXT_DIM
+        ink = style.ACCENT if self.isChecked() else style.TEXT_DIM
         self.setIcon(QtGui.QIcon(icons.chevron(12, ink, down=self.isChecked())))
+
+
+class DisclosurePanel(QtWidgets.QWidget):
+    """Reveal extra fields below a fixed row without redistributing its space."""
+
+    def __init__(self, button, fields):
+        super().__init__()
+        self.button = button
+        self.fields = fields
+        clip = QtWidgets.QVBoxLayout(self)
+        clip.setContentsMargins(0, 8, 0, 0)
+        clip.setSizeConstraint(QtWidgets.QLayout.SetNoConstraint)
+        clip.addWidget(fields, 0, QtCore.Qt.AlignTop)
+        self.animation = QtCore.QPropertyAnimation(self, b"maximumHeight", self)
+        self.animation.setEasingCurve(style.ease_out())
+        self.animation.setDuration(style.MOTION["target"])
+        self.animation.finished.connect(self._settle)
+        button.toggled.connect(self._toggle)
+        self._settle()
+
+    def _toggle(self, expanded):
+        self.animation.stop()
+        start = min(self.height(), self.maximumHeight()) if self.isVisible() else 0
+        if style.reduce_motion or not self.button.isVisible():
+            self._settle()
+            return
+        self.setMaximumHeight(start)
+        self.show()
+        height = self.fields.sizeHint().height()
+        self.fields.setMinimumHeight(height)
+        target = height + self.layout().contentsMargins().top() if expanded else 0
+        if start == target:
+            self._settle()
+            return
+        self.animation.setStartValue(start)
+        self.animation.setEndValue(target)
+        self.animation.start()
+
+    def _settle(self):
+        expanded = self.button.isChecked()
+        self.fields.setMinimumHeight(0)
+        self.setMaximumHeight(16777215 if expanded else 0)
+        self.setVisible(expanded)
 
 
 class MarkedCheckBox(QtWidgets.QCheckBox):
@@ -441,8 +484,11 @@ class PlayheadTrack(QtWidgets.QWidget):
         self._dragging = False
 
     def set_range(self, count: int, pos: int = 0) -> None:
-        self._count = max(0, int(count))
-        self._pos = max(0, min(int(pos), max(0, self._count - 1)))
+        count = max(0, int(count))
+        pos = max(0, min(int(pos), max(0, count - 1)))
+        if (self._count, self._pos) == (count, pos):
+            return
+        self._count, self._pos = count, pos
         self.update()
 
     def set_position(self, pos: int) -> None:
@@ -466,33 +512,32 @@ class PlayheadTrack(QtWidgets.QWidget):
         w, h = self.width(), self.height()
         mid = h * 0.5
 
-        p.setPen(QtGui.QPen(QtGui.QColor(style.LINE_HI), 1))
-        p.drawLine(2, int(mid), w - 2, int(mid))
-
-        if self._count > 0:
-            # 每 1/10 一格刻度，首尾加粗
-            step = max(1, self._count // 10)
-            p.setPen(QtGui.QPen(QtGui.QColor(style.LINE_HI), 1))
-            for i in range(0, self._count, step):
-                x = self._x_of(i, w)
-                p.drawLine(int(x), int(mid - 3), int(x), int(mid + 3))
-
-            if self._reference is not None and self._reference != self._pos:
-                mark = round(self._x_of(self._reference, w))
-                p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 2))
-                p.drawLine(mark, int(mid - 6), mark, int(mid + 6))
-
-            if 0 <= self._hover < self._count:
-                xh = self._x_of(self._hover, w)
-                p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_MUTE), 1))
-                p.drawLine(int(xh), int(mid - 6), int(xh), int(mid + 6))
-
-            x = self._x_of(self._pos, w)
-            p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT), 1))
-            p.drawLine(int(x), 4, int(x), h - 4)
-            p.setBrush(QtGui.QColor(style.ACCENT))
-            p.setPen(QtCore.Qt.PenStyle.NoPen)
-            p.drawEllipse(QtCore.QPointF(x, mid), 3.5, 3.5)
+        # The handle follows the pointer immediately, even when a slice is
+        # still being computed. The model remains the source of truth on release.
+        hovering = 0 <= self._hover < self._count
+        target = self._hover if self._dragging and hovering else self._pos
+        x = self._x_of(target, w)
+        accent = QtGui.QColor(style.ACCENT)
+        p.setPen(QtGui.QPen(QtGui.QColor(style.LINE_HI), 2))
+        p.drawLine(5, int(mid), w - 5, int(mid))
+        spacing = max(1, min(10, w // 15))
+        for i in range(0, self._count, max(1, self._count // spacing)):
+            tick = round(self._x_of(i, w))
+            p.drawLine(tick, int(mid - 2), tick, int(mid + 2))
+        p.setPen(QtGui.QPen(accent, 2))
+        p.drawLine(5, int(mid), round(x), int(mid))
+        if self._reference is not None and self._reference != target:
+            mark = round(self._x_of(self._reference, w))
+            p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 2))
+            p.drawLine(mark, int(mid - 6), mark, int(mid + 6))
+        if hovering and self._hover != target:
+            xh = round(self._x_of(self._hover, w))
+            p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 1))
+            p.drawLine(xh, int(mid - 6), xh, int(mid + 6))
+        radius = 5.0 if self._dragging else 4.0 if hovering else 3.5
+        p.setBrush(accent)
+        p.setPen(QtCore.Qt.NoPen)
+        p.drawEllipse(QtCore.QPointF(x, mid), radius, radius)
 
     def set_reference(self, index: int | None) -> None:
         if self._reference != index:
@@ -502,33 +547,37 @@ class PlayheadTrack(QtWidgets.QWidget):
     def _x_of(self, index: int, w: int) -> float:
         if self._count <= 1:
             return w * 0.5
-        return 2 + (w - 4) * (index / (self._count - 1))
+        return 5 + (w - 10) * (index / (self._count - 1))
 
     def _index_of(self, x: float) -> int:
         if self._count <= 1:
             return 0
         w = self.width()
-        frac = (x - 2) / max(1.0, w - 4)
+        frac = (x - 5) / max(1.0, w - 10)
         return int(round(max(0.0, min(1.0, frac)) * (self._count - 1)))
 
     # ------------------------------------------------------------ 交互
     def mousePressEvent(self, ev) -> None:
         if ev.button() == QtCore.Qt.MouseButton.LeftButton and self._count > 0:
             self._dragging = True
-            self.seek.emit(self._index_of(ev.position().x()))
+            self._hover = self._index_of(ev.position().x())
+            self.update()
+            self.seek.emit(self._hover)
 
     def mouseMoveEvent(self, ev) -> None:
         idx = self._index_of(ev.position().x())
         if idx != self._hover:
             self._hover = idx
             self.update()
-        if self._dragging:
-            self.seek.emit(idx)
+            if self._dragging:
+                self.seek.emit(idx)
 
     def mouseReleaseEvent(self, ev) -> None:
         if self._dragging and ev.button() == QtCore.Qt.LeftButton:
             self._dragging = False
-            self.seekFinished.emit(self._index_of(ev.position().x()))
+            idx = self._index_of(ev.position().x())
+            self._hover = idx if self.rect().contains(ev.position().toPoint()) else -1
+            self.seekFinished.emit(idx)
         self.update()
 
     def leaveEvent(self, ev) -> None:
@@ -944,8 +993,7 @@ class ArrayViewDialog(QtWidgets.QDialog):
 
     def _make_plot(self) -> QtWidgets.QWidget:
         """数值曲线：单道记录、子波这类数据一眼就能看出波形。"""
-        plot = pg.PlotWidget(background=style.GL_BG)
-        plot.setMenuEnabled(False)
+        plot = pg.PlotWidget(background=style.GL_BG, enableMenu=False)
         plot.showGrid(x=True, y=True, alpha=0.12)
         plot.setMinimumHeight(150)
         plot.setLabel("bottom", "序号")
@@ -1225,7 +1273,7 @@ class ExportDialog(QtWidgets.QDialog):
         slab.setObjectName("Hint")
         self.combo_scope = WheelSafeComboBox()
         self.combo_scope.addItem("当前数据", "active")
-        self.combo_scope.addItem("全部对比数据", "all")
+        self.combo_scope.addItem("全部数据 · 分别导出", "all")
         self.combo_scope.currentIndexChanged.connect(lambda _i: self._refresh_texts())
         self.combo_overlay = WheelSafeComboBox()
         self.combo_overlay.addItem("全部叠加", "all")
@@ -1251,7 +1299,9 @@ class ExportDialog(QtWidgets.QDialog):
         self.lab_path = QtWidgets.QLabel("保存到")
         self.lab_path.setObjectName("Hint")
         self.path_edit = QtWidgets.QLineEdit()
-        self.path_edit.setMinimumWidth(180)
+        self.path_edit.setMinimumWidth(140)
+        self.path_edit.setAccessibleName("保存位置")
+        self.path_edit.textChanged.connect(self.path_edit.setToolTip)
         btn_browse = QtWidgets.QPushButton("浏览…")
         btn_browse.setObjectName("Ghost")
         btn_browse.clicked.connect(self._browse)
@@ -1426,7 +1476,11 @@ class ExportDialog(QtWidgets.QDialog):
         btns.rejected.connect(self.reject)
         destination.addSpacing(8)
         destination.addWidget(btns)
-        root.addLayout(destination)
+        footer = QtWidgets.QFrame()
+        footer.setObjectName("Chrome")
+        destination.setContentsMargins(10, 8, 10, 8)
+        footer.setLayout(destination)
+        root.addWidget(footer)
         self._ok.setMinimumWidth(94)
 
         self.sheet = ShotSheet(self, WheelSafeComboBox, WheelSafeSpinBox)
@@ -1440,6 +1494,12 @@ class ExportDialog(QtWidgets.QDialog):
         self.workspace.addWidget(self.receipt, 1)
         self.body_lay.insertWidget(0, self.studio.presets)
         self.workspace.addWidget(self.studio.panel, 1)
+        self._failed_field = None
+        for edit in (self.path_edit, self.edit_name, self.levels.low, self.levels.high):
+            edit.textChanged.connect(self._clear_validation)
+        for field in (self.spin_start, self.spin_stop):
+            field.valueChanged.connect(self._clear_validation)
+        self.levels.mode.currentIndexChanged.connect(self._clear_validation)
         self._on_content()
 
     def _sync_bar_controls(self):
@@ -1831,6 +1891,8 @@ class ExportDialog(QtWidgets.QDialog):
         self.receipt.setVisible(not self.is_image())
         self._ok.setText(("导出 " if self.is_image() else "转换为 ") +
                          ("SEG-Y" if self.fmt() == "sgy" else self.fmt().upper()))
+        self.lab_path.setText("输出目录" if content == "slices" else "保存到")
+        self.combo_scope.setItemText(1, "全部数据 · 分别出图" if content == "slice_image" else "全部对比数据")
         self.lab_fmt.setVisible(self.is_image())
         self.combo_fmt.setVisible(self.is_image())
         self.formats.sync(self)
@@ -1860,6 +1922,7 @@ class ExportDialog(QtWidgets.QDialog):
         self.scope_row.setVisible(
             (lines or content in ("slices", "slice_image")) and not self.sheet.active() and len(self._entries) > 1)
         self._line_scope_changed()
+        self._failed_field = None
         self.error.setText("")
         self._refresh_path()
         self.studio.sync()
@@ -1935,20 +1998,23 @@ class ExportDialog(QtWidgets.QDialog):
             count = len(slots) if self._scope_all() else 1
             if self.sheet.active():
                 rows, cols = self.sheet.shape()
-                detail = f"{rows} × {cols}  {self.sheet.direction.currentText()}拼图"
+                detail = f"{rows} × {cols} 拼图"
             elif content == "wave_image":
                 span = self.time_range() or (0, self._time_max())
                 detail = f"{self.entry_count() if self.overlay_enabled() else 1} 条波形    ·    {span[0]:g} – {span[1]:g} s"
             elif content == "wiggle_image":
                 detail = f"{len(slots)} 幅剖面叠加" if self.overlay_enabled() and len(slots) > 1 else "单幅波形剖面"
             elif self._scope_all():
-                detail = f"{count} 幅剖面分别导出"
+                detail = "分别出图"
             elif self.sheet.single:
                 k, mode, index, _ = self.sheet.single
                 detail = f"数据 {k+1} · {SLICE_LABELS[mode]} {index}"
             else:
                 detail = f"{SLICE_LABELS[self._mode]} {self._current_index(self._mode)}"
-            output = f"{count} 个 {self.fmt().upper()} 文件"
+            suffix = self.fmt().upper()
+            self._ok.setText(f"导出 {count} 张 {suffix}" if count > 1 else f"导出 {suffix}")
+            self.lab_path.setText("命名基准" if count > 1 else "保存到")
+            output = f"{count} 个 {suffix} 文件"
             self.scale_label.setText(f"{detail}    ·    {output}")
         else:
             self.scale_label.setText(exporter.describe(self._vol.data, self.fmt()))
@@ -2039,9 +2105,27 @@ class ExportDialog(QtWidgets.QDialog):
                 path += self.SUFFIX[fmt]
             self.path_edit.setText(path)
 
-    def _fail(self, message: str) -> None:
-        """报错：显示文字并让对话框把这段高度撑开（不然红字会被挤掉）。"""
+    def _clear_validation(self, *_):
+        if self._failed_field is not None:
+            target = self._failed_field
+            sender = self.sender()
+            if sender is not None and sender is not target:
+                limits = (self.levels.low, self.levels.high, self.levels.mode)
+                bounds = (self.spin_start, self.spin_stop)
+                if not any(target in group and sender in group for group in (limits, bounds)):
+                    return
+            self._failed_field = None
+            self.error.setText("")
+
+    def _fail(self, message: str, field=None) -> None:
         self.error.setText(message)
+        self._failed_field = field if field is not None else self.path_edit
+        if self._failed_field.isVisible():
+            if self.body.isAncestorOf(self._failed_field):
+                self.scroll.ensureWidgetVisible(self._failed_field, 10, 24)
+            self._failed_field.setFocus()
+            if hasattr(self._failed_field, "selectAll"):
+                self._failed_field.selectAll()
 
     def summary(self) -> str:
         """把「这次导出到底要干什么」汇总成几行，给确认框用。"""
@@ -2059,7 +2143,10 @@ class ExportDialog(QtWidgets.QDialog):
                 if self.sheet.residual():
                     lines.append("C    B − A（原始振幅）" + ("   独立 P98" if self.sheet.enhanced() else "   共用色限"))
             lines.append(f"{opt.width_mm:g} × {opt.height_mm:g} mm · {opt.dpi} DPI")
-            lines.append(f"保存到：{self.path()}")
+            if self._scope_all() and len(self.studio.slots) > 1:
+                lines.append(f"保存目录：{Path(self.path()).parent}")
+            else:
+                lines.append(f"保存到：{self.path()}")
             return "\n".join(lines)
 
         if content == "slices":
@@ -2102,16 +2189,40 @@ class ExportDialog(QtWidgets.QDialog):
             self._fail(str(exc))
             return False
         exists = bool(existing)
-        if len(paths) > 1:
-            body += f"\n输出 {len(paths)} 个文件，首个为 {paths[0].name}，末个为 {paths[-1].name}。"
-        if exists:
-            body += f"\n\n将覆盖 {len(existing)} 个已有文件，包括 " + "、".join(existing[:3])
+        action = "导出" if self.is_image() else "转换"
         box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle("确认导出")
-        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
-        box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        box.setText(body)
-        ok = box.addButton("覆盖" if exists else "导出",
+        box.setWindowTitle(f"确认{action}")
+        box.setIcon(QtWidgets.QMessageBox.Warning if exists else QtWidgets.QMessageBox.Question)
+        box.setTextFormat(QtCore.Qt.PlainText)
+        count = len(paths)
+        if exists:
+            title = f"将覆盖 {len(existing)} 个已有文件"
+            names = "、".join(existing[:3]) + ("…" if len(existing) > 3 else "")
+        else:
+            title = f"确认{action} {count} 个文件？" if count else f"确认{action}？"
+            names = ""
+        box.setText(title)
+        if count > 1 and self.is_image():
+            files = "\n".join(p.name for p in paths)
+        elif count > 1:
+            files = f"{paths[0].name}  …  {paths[-1].name}"
+        else:
+            files = paths[0].name if paths else ""
+        location = str(paths[0].parent) if paths else self.path()
+        info = [names if exists else files, self.scale_label.text(), location]
+        box.setInformativeText("\n".join(part for part in info if part))
+        box.setDetailedText(body)
+        info_label = box.findChild(QtWidgets.QLabel, "qt_msgbox_informativelabel")
+        if info_label is not None:
+            info_label.setMinimumWidth(380)
+        # Qt 自带的详情按钮在展开和收起时会重新写入系统语言。
+        details = box.findChild(QtWidgets.QTextEdit)
+        for button in box.buttons():
+            if details is not None and box.buttonRole(button) == QtWidgets.QMessageBox.ButtonRole.ActionRole:
+                button.setText("查看详情")
+                button.clicked.connect(lambda checked=False, btn=button: btn.setText(
+                    "收起详情" if details.isVisible() else "查看详情"))
+        ok = box.addButton("确认覆盖" if exists else action,
                            QtWidgets.QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
         # 默认按钮 = 按回车时触发的那一个。凡是有覆盖风险的情况（目标文件已存在、
@@ -2146,7 +2257,8 @@ class ExportDialog(QtWidgets.QDialog):
             try:
                 self.levels.manual_limits()
             except ValueError as exc:
-                self._fail(str(exc))
+                edit = self.levels.high if self.levels.low.isHidden() else self.levels.low
+                self._fail(str(exc), edit)
                 return
         if content == "slices":
             if not path:
@@ -2158,16 +2270,16 @@ class ExportDialog(QtWidgets.QDialog):
             try:
                 exporter.check_name(self.name_prefix())
             except exporter.ExportError as exc:
-                self._fail(str(exc))
+                self._fail(str(exc), self.edit_name)
                 return
             if not self.chk_current.isChecked():
                 a, b = self.slice_range()
                 total = exporter.slice_count(self._vol.data, self.slice_axis())
                 if not (0 <= a < total) or not (0 <= b < total):
-                    self._fail(f"片层范围超出下标 0 ~ {total - 1}。")
+                    self._fail(f"片层范围超出下标 0 ~ {total - 1}。", self.spin_start)
                     return
                 if a > b:
-                    self._fail(f"片层范围不合法：起点 {a} 大于终点 {b}。")
+                    self._fail(f"起点 {a} 大于终点 {b}，请调整片层范围。", self.spin_stop)
                     return
             if self._confirm():
                 self.accept()
@@ -2176,7 +2288,10 @@ class ExportDialog(QtWidgets.QDialog):
             self._fail("请先指定保存路径。")
             return
         p = Path(path)
-        if p.parent and not p.parent.exists():
+        if p.is_dir():
+            self._fail("请在目录后填写保存文件名。")
+            return
+        if not p.parent.is_dir():
             self._fail(f"目录不存在：{p.parent}")
             return
         if not p.suffix:
@@ -2458,6 +2573,9 @@ class FoldCard(QtWidgets.QFrame):
         gap = 7 if style.compact else 11
         outer.setContentsMargins(12, gap, 12, gap)
         outer.setSpacing(4 if style.compact else 8)
+        # A parent may still have the previous frame's height during a layout
+        # pass. Keep surplus space below the fields, never above the header.
+        outer.setAlignment(QtCore.Qt.AlignTop)
 
         self.header = QtWidgets.QWidget()
         self.header.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -2518,6 +2636,7 @@ class FoldCard(QtWidgets.QFrame):
                                  QtWidgets.QSizePolicy.Policy.Preferred)
         # 折叠动画只裁剪外壳，避免逐帧把内部输入框压扁后再撑开。
         clip = QtWidgets.QVBoxLayout(self._body)
+        clip.setAlignment(QtCore.Qt.AlignTop)
         clip.setContentsMargins(0, 0, 0, 0)
         self._fields = QtWidgets.QWidget()
         clip.addWidget(self._fields, 0, QtCore.Qt.AlignmentFlag.AlignTop)
@@ -2526,9 +2645,12 @@ class FoldCard(QtWidgets.QFrame):
         self.body.setSpacing(8)
         outer.addWidget(self._body)
 
+        self.body.setAlignment(QtCore.Qt.AlignTop)
+        self.body.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
+        self._batch = None
         self._anim = QtCore.QPropertyAnimation(self._body, b"maximumHeight", self)
         self._anim.setDuration(self.ANIM_MS)
-        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutCubic)
+        self._anim.setEasingCurve(style.ease_out())
         self._anim.finished.connect(self.end_anim)
         self._expanded = True
         self.set_expanded(expanded, animate=False)
@@ -2540,6 +2662,9 @@ class FoldCard(QtWidgets.QFrame):
         箭头与插槽里的小控件自己会接收点击，不会冒泡到这里，所以不会重复触发。
         """
         if obj is self.header:
+            # A double-click is the second press. Only its release toggles.
+            if ev.type() in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+                return ev.button() == QtCore.Qt.LeftButton
             if ev.type() == QtCore.QEvent.Type.MouseButtonRelease \
                     and ev.button() == QtCore.Qt.MouseButton.LeftButton \
                     and self.header.rect().contains(ev.position().toPoint()):
@@ -2589,7 +2714,11 @@ class FoldCard(QtWidgets.QFrame):
             return QtCore.QSize(60, 30)
         want = layout.sizeHint()
         least = layout.minimumSize()
-        return QtCore.QSize(max(0, least.width()), want.height())
+        # layout.sizeHint() excludes the QFrame border. The clipping widget
+        # otherwise cuts off the last pixel of the segmented controls.
+        m = self.contentsMargins()
+        return QtCore.QSize(least.width() + m.left() + m.right(),
+                            want.height() + m.top() + m.bottom())
 
     def sizeHint(self) -> QtCore.QSize:                 # noqa: N802 （Qt 接口名）
         return self.minimumSizeHint()
@@ -2613,7 +2742,7 @@ class FoldCard(QtWidgets.QFrame):
         self._anim.start()
 
     # ------------------------------------------------- 供主窗口统一进度驱动
-    def begin_anim(self, on: bool) -> tuple[float, float]:
+    def begin_anim(self, on: bool, batch=None) -> tuple[int, int]:
         """摆好起始状态，返回这次动画的 ``(起点高度, 终点高度)``。
 
         供两种驱动共用：单张卡片自己跑 QPropertyAnimation，或者 ⇕ 用一个
@@ -2621,7 +2750,10 @@ class FoldCard(QtWidgets.QFrame):
         一次顺得多）。
         """
         on = bool(on)
-        self._anim.stop()          # 自己那条动画要让位（批量折叠是外部驱动的）
+        self._anim.stop()
+        # Two reversals can return to the same boolean state while an older
+        # batch is still running. Only the latest owner may write this height.
+        self._batch = batch
         self._expanded = on
         self.arrow.setIcon(QtGui.QIcon(icons.chevron(
             12, style.TEXT_DIM if on else style.TEXT_MUTE, down=on)))
@@ -2632,9 +2764,8 @@ class FoldCard(QtWidgets.QFrame):
         self._header_lay.setStretch(3, 1 if on else 0)
         self._header_lay.setStretch(4, 0 if on else 1)
         height = self._fields.sizeHint().height()
-        self._fields.setMinimumHeight(height)
-        target = float(height) if on else 0.0
-        start = float(self._body.height()) if self._body.isVisible() else 0.0
+        target = height if on else 0
+        start = min(self._body.height(), self.anim_height) if self._body.isVisible() else 0
         self._body.setMaximumHeight(int(start))
         self.toggled.emit(on)
         return start, target
@@ -2647,7 +2778,7 @@ class FoldCard(QtWidgets.QFrame):
 
     def end_anim(self) -> None:
         """动画收尾：展开时放开上限（内容要能跟着布局长），收起时钉在 0。"""
-        self._fields.setMinimumHeight(0)
+        self._batch = None
         self._body.setMaximumHeight(16777215 if self._expanded else 0)
 
     @property
@@ -2656,10 +2787,6 @@ class FoldCard(QtWidgets.QFrame):
 
     def toggle(self) -> None:
         self.set_expanded(not self._expanded)
-
-    def mouseDoubleClickEvent(self, ev) -> None:     # noqa: N802 （Qt 接口名）
-        """双击标题行也能折叠 —— 和中间面板的操作习惯一致。"""
-        self.toggle()
 
 
 # ==================================================================== 拖动辅助
@@ -2837,29 +2964,21 @@ class ImportIntentDialog(QtWidgets.QDialog):
 
         separate = QtWidgets.QPushButton("新窗口打开")
         separate.clicked.connect(lambda: self._pick("new"))
-        foot.insertWidget(0, separate)
-        if compare_blocked:
-            primary = QtWidgets.QPushButton("替换当前激活的一份")
-            primary.setObjectName("Primary")
-            primary.clicked.connect(lambda: self._pick("replace"))
-            foot.addWidget(cancel)
-            foot.addWidget(primary)
-            primary.setDefault(True)
+        replace = QtWidgets.QPushButton("替换当前激活的一份" if compare_blocked else "替换")
+        replace.setAutoDefault(False)
+        replace.clicked.connect(lambda: self._pick("replace"))
+        if allow_compare and not compare_blocked:
+            foot.insertWidget(0, separate)
+            primary = QtWidgets.QPushButton("对比")
+            primary.clicked.connect(lambda: self._pick("compare"))
         else:
-            replace = QtWidgets.QPushButton("替换")
-            replace.clicked.connect(lambda: self._pick("replace"))
-            foot.addWidget(cancel)
-            if allow_compare:
-                compare = QtWidgets.QPushButton("对比")
-                compare.setObjectName("Primary")
-                compare.clicked.connect(lambda: self._pick("compare"))
-                foot.addWidget(replace)
-                foot.addWidget(compare)
-                compare.setDefault(True)
-            else:
-                replace.setObjectName("Primary")
-                foot.addWidget(replace)
-                replace.setDefault(True)
+            primary = separate
+        # Enter should never discard a loaded dataset.
+        primary.setObjectName("Primary")
+        primary.setDefault(True)
+        primary.setFocus()
+        for button in (cancel, replace, primary):
+            foot.addWidget(button)
         root.addLayout(foot)
 
     def _pick(self, choice: str) -> None:

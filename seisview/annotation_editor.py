@@ -24,6 +24,7 @@ class ProofCanvas(QtWidgets.QWidget):
         self.studio = studio
         self.image = QtGui.QImage()
         self.message = "正在生成预览…"
+        self.pending = False
         self.setMinimumSize(150, 90)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -251,7 +252,13 @@ class ProofCanvas(QtWidgets.QWidget):
             self.selected = None
             self.commit(items)
 
+    def set_pending(self, pending):
+        if self.pending != pending:
+            self.pending = pending
+            self.update()
+
     def display(self, image=None, message=""):
+        self.set_pending(False)
         self.image = image if image is not None else QtGui.QImage()
         self.message = message
         if self.image.isNull():
@@ -338,7 +345,7 @@ class ProofCanvas(QtWidgets.QWidget):
         return None, None
 
     def mousePressEvent(self, event):
-        if self.image.isNull() or event.button() not in (Qt.LeftButton, Qt.MiddleButton):
+        if self.pending or self.image.isNull() or event.button() not in (Qt.LeftButton, Qt.MiddleButton):
             return
         pos = event.position()
         if event.button() == Qt.MiddleButton:
@@ -507,6 +514,13 @@ class ProofCanvas(QtWidgets.QWidget):
             p.fillRect(box, Qt.white)
             p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             p.drawImage(box, self.image)
+            if self.pending:
+                veil = QtGui.QColor(style.BG)
+                veil.setAlpha(155)
+                p.fillRect(box, veil)
+                p.setPen(QtGui.QColor(style.TEXT))
+                p.drawText(self.rect(), Qt.AlignCenter, "正在更新预览…")
+                return
             if self.swap_to in self.panels and self.swap_to != self.swap_from:
                 p.setPen(QtGui.QPen(QtGui.QColor("#159bd8"), 3))
                 p.drawRect(self.area(self.swap_to))

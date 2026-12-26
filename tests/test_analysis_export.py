@@ -131,6 +131,37 @@ class ExportTests(unittest.TestCase):
         p.sync()
         self.assertFalse(d.action.isEnabled())
 
+    def test_difference_handoff_matches_analysis_not_workspace(self):
+        d = self.inspector()
+        d.diff_tab.click()
+        p = d.difference
+        p.minuend.setCurrentIndex(3)
+        p.reference.setCurrentIndex(2)
+        d.index.setValue(6)
+        d.refresh()
+        self.app.processEvents()
+        p._adjust(.0125)
+        p.views[0].setRange(xRange=(5, 18), yRange=(30, 126), padding=0)
+        original = [dict(ds.pos) for ds in self.w.datasets]
+        with patch.object(self.w.export_service, "open_dialog") as call:
+            d._figure()
+        settings = call.call_args.kwargs["analysis"]
+        self.assertEqual(analysis_export.suggested_name(d, "差值"), "data3_差值_4减3_S0006")
+        dlg = self.figure()
+        sheet = dlg.sheet
+        sheet.inherit(**settings)
+        self.assertEqual(sheet.cells(), [(2, 6), (3, 6), (3, 6)])
+        self.assertEqual(sheet.operands(2), (3, 2))
+        self.assertEqual(sheet.links.windows[:3], [(5, 17, 30, 125)]*3)
+        self.assertEqual(dlg.combo_cmap.cmap(), p.cmap)
+        with patch.object(view2d, "build_slice_figure", wraps=view2d.build_slice_figure) as build:
+            self.w.export_service.preview_figure(dlg)
+            self.assertEqual(build.call_args.args[3], (-.0125, .0125))
+            np.testing.assert_allclose(build.call_args.args[0], p.delta[30:126, 5:18])
+        self.assertEqual(original, [dict(ds.pos) for ds in self.w.datasets])
+        sheet.match.click()
+        self.assertFalse(sheet.calculated())
+
     def test_workspace_crop_shared_seek_and_axes(self):
         w = self.w
         for axis in ("shot", "recv", "time"):

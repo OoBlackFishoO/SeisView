@@ -109,6 +109,7 @@ class VolumeView3D(gl.GLViewWidget):
         self._lens = (1.0, 1.0, 1.0)    # 各轴的显示长度 (R, S, T)
 
         self._box: gl.GLBoxItem | None = None
+        self.face_keys: dict[str, tuple] = {}
         self._faces: dict[str, gl.GLImageItem] = {}
         self._press_pos: QtCore.QPoint | None = None
         # 自动取景：为 True 时面板尺寸一变就按记下的视角重算取景距离（用户转过/缩放过
@@ -122,6 +123,7 @@ class VolumeView3D(gl.GLViewWidget):
     # ------------------------------------------------------------ 构建
     def set_volume(self, vol: SeisVolume) -> None:
         self.clear()
+        self.face_keys.clear()
         self._faces.clear()
         self._vol = vol
 
@@ -194,6 +196,7 @@ class VolumeView3D(gl.GLViewWidget):
     def clear_volume(self) -> None:
         self._stop_camera()
         self.clear()
+        self.face_keys.clear()
         self._faces.clear()
         self._box = None
         self._vol = None
@@ -212,7 +215,7 @@ class VolumeView3D(gl.GLViewWidget):
     def update_faces(self, s: int, r: int, t: int,
                      faces: dict[str, tuple[np.ndarray, tuple[float, float]]],
                      cmap: str) -> None:
-        """用主窗口算好的三个面刷新贴图。
+        """只上传本轮发生变化的切片，未提供的面保留原贴图和变换。
 
         ``faces[mode] = (二维显示数组, 色标)``，数组由 ``volume.display_face``
         产出，与二维剖面**完全相同**（含同一套抽稀、AGC 与色标）。这里只负责
@@ -222,37 +225,40 @@ class VolumeView3D(gl.GLViewWidget):
             return
         self._s, self._r, self._t = s, r, t
 
-        shot_img = render.face_texture(
-            render.face_orientation(faces["shot"][0], "shot"),
-            cmap, faces["shot"][1])
-        item = self._faces["shot"]
-        item.setData(shot_img)
-        item.resetTransform()
-        item.scale(self._lens[0] / shot_img.shape[0],
-                   self._lens[2] / shot_img.shape[1], 1.0)
-        item.rotate(90, 1, 0, 0)                 # 局部 y → 世界 Z
-        item.translate(0, self._disp(1, s), 0)
+        if "shot" in faces:
+            shot_img = render.face_texture(
+                render.face_orientation(faces["shot"][0], "shot"),
+                cmap, faces["shot"][1])
+            item = self._faces["shot"]
+            item.setData(shot_img)
+            item.resetTransform()
+            item.scale(self._lens[0] / shot_img.shape[0],
+                       self._lens[2] / shot_img.shape[1], 1.0)
+            item.rotate(90, 1, 0, 0)                 # 局部 y → 世界 Z
+            item.translate(0, self._disp(1, s), 0)
 
-        recv_img = render.face_texture(
-            render.face_orientation(faces["recv"][0], "recv"),
-            cmap, faces["recv"][1])
-        item = self._faces["recv"]
-        item.setData(recv_img)
-        item.resetTransform()
-        item.scale(self._lens[1] / recv_img.shape[0],
-                   self._lens[2] / recv_img.shape[1], 1.0)
-        item.rotate(120, 1, 1, 1)
-        item.translate(self._disp(0, r), 0, 0)
+        if "recv" in faces:
+            recv_img = render.face_texture(
+                render.face_orientation(faces["recv"][0], "recv"),
+                cmap, faces["recv"][1])
+            item = self._faces["recv"]
+            item.setData(recv_img)
+            item.resetTransform()
+            item.scale(self._lens[1] / recv_img.shape[0],
+                       self._lens[2] / recv_img.shape[1], 1.0)
+            item.rotate(120, 1, 1, 1)
+            item.translate(self._disp(0, r), 0, 0)
 
-        time_img = render.face_texture(
-            render.face_orientation(faces["time"][0], "time"),
-            cmap, faces["time"][1])
-        item = self._faces["time"]
-        item.setData(time_img)
-        item.resetTransform()
-        item.scale(self._lens[0] / time_img.shape[0],
-                   self._lens[1] / time_img.shape[1], 1.0)
-        item.translate(0, 0, self._disp_z(t))
+        if "time" in faces:
+            time_img = render.face_texture(
+                render.face_orientation(faces["time"][0], "time"),
+                cmap, faces["time"][1])
+            item = self._faces["time"]
+            item.setData(time_img)
+            item.resetTransform()
+            item.scale(self._lens[0] / time_img.shape[0],
+                       self._lens[1] / time_img.shape[1], 1.0)
+            item.translate(0, 0, self._disp_z(t))
 
     # ------------------------------------------------------------ 相机
     def _fit_distance(self, azimuth: float, elevation: float,
