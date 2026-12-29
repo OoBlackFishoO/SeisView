@@ -1,10 +1,13 @@
 """Shared screen geometry and pointer behavior for the current seismic channel."""
 import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
+from shiboken6 import isValid
 
 Qt = QtCore.Qt
 GREEN = "#00ba82"
 HIT_RADIUS = 6
+_POINTER_EVENTS = (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
+                   QtCore.QEvent.MouseButtonRelease)
 
 
 def trace_pen():
@@ -21,6 +24,9 @@ class TraceCursor(QtCore.QObject):
     Sections arbitrate corner grips and trace picks themselves. Result plots
     pass a pick callback to consume only drags that start over the line.
     """
+    # Safe defaults during construction and PySide wrapper teardown.
+    tag = pick = start = None
+
     def __init__(self, plot, label, pick=None, enabled=None):
         super().__init__(plot)
         self.plot, self.label, self.pick, self.enabled = plot, label, pick, enabled
@@ -41,9 +47,10 @@ class TraceCursor(QtCore.QObject):
 
     def cancel(self):
         self.start = None
-        if not self.tag.isHidden():
+        if self.tag is not None and isValid(self.tag) and not self.tag.isHidden():
             self.tag.hide()
-            self.plot.viewport().unsetCursor()
+            if isValid(self.plot):
+                self.plot.viewport().unsetCursor()
 
     def hit(self, pos):
         if not self.line.isVisible():
@@ -70,12 +77,13 @@ class TraceCursor(QtCore.QObject):
 
     def eventFilter(self, obj, event):
         t = event.type()
-        if t == QtCore.QEvent.Hide:
-            self.cancel()
-        elif t == QtCore.QEvent.Leave and self.start is None:
-            self.cancel()
-        if self.pick is None or t not in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseMove,
-                                           QtCore.QEvent.MouseButtonRelease):
+        # Qt can still send viewport cleanup events after Python has cleared
+        # the filter's attributes. Never touch plot state for unrelated events.
+        if t not in _POINTER_EVENTS:
+            if t == QtCore.QEvent.Hide or (t == QtCore.QEvent.Leave and self.start is None):
+                self.cancel()
+            return False
+        if self.pick is None or not isValid(self.plot) or not isValid(self.tag):
             return False
         if not self.line.isVisible() or (self.enabled and not self.enabled()):
             return False

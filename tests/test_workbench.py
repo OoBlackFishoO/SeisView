@@ -346,6 +346,26 @@ class WorkspaceChecks(unittest.TestCase):
             self.assertFalse(dlg._confirm())
             dlg.close()
 
+    def test_follow_system_owns_one_connection_and_releases_it_once(self):
+        from seisview import style
+        w = self.win
+        original = w._theme_key
+        try:
+            w._theme_key = style.SYSTEM_KEY
+            w._sync_color_scheme_hook()
+            connection = w._scheme_hook
+            self.assertTrue(connection)
+            w._sync_color_scheme_hook()
+            self.assertIs(w._scheme_hook, connection)
+            w._theme_key = "paper"
+            w._sync_color_scheme_hook()
+            self.assertIsNone(w._scheme_hook)
+            self.assertFalse(connection)
+            w._sync_color_scheme_hook()
+        finally:
+            w._theme_key = original
+            w._sync_color_scheme_hook()
+
     def test_sample_table_uses_theme_for_both_rows_and_selection(self):
         from seisview import style
         from seisview.widgets import ArrayViewDialog

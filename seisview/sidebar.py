@@ -616,21 +616,17 @@ class SidebarController:
 
     def _sync_color_scheme_hook(self) -> None:
         """只在"跟随系统"时监听系统深浅变化，换到固定主题就把连接摘掉。"""
+        follow = self.host._theme_key == style.SYSTEM_KEY
+        if self.host._scheme_hook is not None:
+            if not follow:
+                QtCore.QObject.disconnect(self.host._scheme_hook)
+                self.host._scheme_hook = None
+            return
+        if not follow:
+            return
         hints = QtGui.QGuiApplication.styleHints()
-        if hints is None:                                   # pragma: no cover
-            return
-        try:
-            hints.colorSchemeChanged.disconnect(self.host._on_system_scheme_changed)
-        except Exception:
-            pass
-        self.host._scheme_hook = None
-        if self.host._theme_key != style.SYSTEM_KEY:
-            return
-        try:
-            hints.colorSchemeChanged.connect(self.host._on_system_scheme_changed)
-            self.host._scheme_hook = hints.colorSchemeChanged
-        except Exception:                                   # pragma: no cover
-            self.host._scheme_hook = None
+        if hints is not None and hasattr(hints, "colorSchemeChanged"):
+            self.host._scheme_hook = hints.colorSchemeChanged.connect(self.host._on_system_scheme_changed)
 
     def _on_system_scheme_changed(self, *_args) -> None:
         """系统切了浅色/深色：跟随系统时立刻跟着换（不写回偏好，偏好仍是 system）。"""

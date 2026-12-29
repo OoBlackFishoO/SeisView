@@ -10,9 +10,19 @@ from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
 from PySide6 import QtCore, QtTest, QtGui
 from seisview import analysis, analysis_export, analysis_png, frequency
 from seisview.analysis_dialog import AMPLITUDE, BANDS, FK, FX, TIME_FREQ
+from seisview.trace_cursor import TraceCursor
 
 
 class FrequencyTests(unittest.TestCase):
+    def test_viewport_events_during_cursor_teardown(self):
+        # PySide can re-wrap the QObject while its viewport is being destroyed,
+        # with no instance attributes left on the Python event filter.
+        cursor = TraceCursor.__new__(TraceCursor)
+        QtCore.QObject.__init__(cursor)
+        for kind in (QtCore.QEvent.ChildRemoved, QtCore.QEvent.Hide, QtCore.QEvent.Leave,
+                     QtCore.QEvent.MouseMove, QtCore.QEvent.Destroy):
+            self.assertFalse(cursor.eventFilter(None, QtCore.QEvent(kind)))
+
     def test_fx_against_single_trace_with_silent_channel(self):
         t = np.arange(256)
         q = np.cos(2*np.pi*t/16)
