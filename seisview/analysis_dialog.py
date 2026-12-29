@@ -7,18 +7,24 @@ if sys.platform == "win32":
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import analysis as calc, icons, render, tasks, style
+from . import analysis as calc, calibration, icons, render, tasks, style
+from .motion import Menu, Reveal, ToolButton
+from .analysis_controls import RangeButton, ROW_HEIGHT, SourcePicker
 from .analysis_navigation import AnalysisNavigation
 from .analysis_plots import Section, SpectrumPlot
+from .analysis_table import ResultTable
 from .live_analysis import LivePreview, spectrum_work, statistics_work
 from .models import MAX_DATASETS
 from .quality import DifferencePanel, grid_mismatch
 from .volume import display_face
-from .widgets import ElidedLabel, MarkedCheckBox, WheelSafeComboBox, WheelSafeSpinBox
+from .widgets import (ActionButton, ElidedLabel, MarkedCheckBox, AnalysisComboBox,
+                      WheelSafeSpinBox, analysis_input)
 
 Qt = QtCore.Qt
-SPECTRUM, MEASURE, REGION, DIFFERENCE = range(4)
-AMPLITUDE, TIME_FREQ, FK = range(3)
+SPECTRUM, MEASURE, REGION, DIFFERENCE, WAVEFIELD, DIAGNOSTIC = range(6)
+# Navigation categories are independent of the result renderer used by a tool.
+SPECTRA_TAB, TOOLS_TAB, COMPARE_TAB, TRANSFORM_TAB, QUALITY_TAB = range(5)
+AMPLITUDE, TIME_FREQ, FK, AUTO_CORR, FX, BANDS = range(6)
 
 
 def _bounded_image(image):
@@ -27,18 +33,19 @@ def _bounded_image(image):
 
 
 def button(name, role="Ghost"):
-    btn = QtWidgets.QPushButton(name)
+    btn = ActionButton(name)
     btn.setObjectName(role)
     btn.setAutoDefault(False)
     return btn
 
 
-def segments(layout, names, start=0):
+def segments(layout, names, start=0, *, ids=None, role="AnalysisTab"):
     group = QtWidgets.QButtonGroup(layout)
     for i, name in enumerate(names):
-        btn = button(name, "Toggle")
+        btn = button(name, role)
+        btn.setCursor(Qt.PointingHandCursor)
         btn.setCheckable(True)
-        group.addButton(btn, i+start)
+        group.addButton(btn, ids[i] if ids is not None else i+start)
         btn.setChecked(i == 0)
         layout.addWidget(btn)
     return group
@@ -53,17 +60,12 @@ def hint():
 
 
 def spin(name):
-    w = WheelSafeSpinBox()
+    w = analysis_input(WheelSafeSpinBox())
     w.setAccessibleName(name)
-    w.setKeyboardTracking(False)
-    w.setMinimumWidth(65)
+    w.setMinimumWidth(48)
     return w
 
 
-def text(val):
-    if val is None:
-        return "—"
-    return val if isinstance(val, str) else f"{val:.6g}"
 
 
 class SpectrumReadout(QtWidgets.QFrame):
@@ -148,10 +150,13 @@ class AnalysisDialog(QtWidgets.QDialog):
     def __init__(self, host, *, prepare=False):
         super().__init__(host)
         self.host = host
+        from .analysis_memory import AnalysisMemory
+        self.memory = AnalysisMemory(host)
+        self.diagnostic = None
+        self.setObjectName("AnalysisWindow")
         self.setWindowTitle("分析 · SeisView")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint)
         self.setWindowFlag(Qt.WindowMinimizeButtonHint)
-        self.setSizeGripEnabled(True)
         if not hasattr(host, "_analysis_preferences"):
             size, share = QtCore.QSize(), 45
             if host.tools.persist:
@@ -164,10 +169,15 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.timer = QtCore.QTimer(self, interval=90, singleShot=True)
         self.timer.timeout.connect(self.refresh)
         self._loaded = None
+        self._visible_tool = None
         self._resume_refresh = False
         self.parked = False
         self.live = LivePreview(self)
+        self.roi_worker = LivePreview(self)
+        self._roi_pending = False
         self._scrubbing = False
+        self._idle_panel = QtCore.QTimer(self, singleShot=True, interval=300)
+        self._idle_panel.timeout.connect(self._prepare_panel)
         self.generation = 0
         self._ready_generation = -1
         self.points = []
@@ -196,11 +206,11 @@ class AnalysisDialog(QtWidgets.QDialog):
         host = self.host
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(9)
-        self.toolbar = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.LeftToRight)
-        self.toolbar.setSpacing(16)
+        root.setSpacing(8)
+        self.toolbar = QtWidgets.QVBoxLayout()
+        self.toolbar.setSpacing(5)
         root.addLayout(self.toolbar)
-        top = QtWidgets.QHBoxLayout()
+        top = self.top = QtWidgets.QHBoxLayout()
         self.toolbar.addLayout(top)
         tabs = self.tabs = QtWidgets.QFrame()
         tabs.setObjectName("TaskTabs")
@@ -208,42 +218,60 @@ class AnalysisDialog(QtWidgets.QDialog):
         tab_row.setContentsMargins(3, 3, 3, 3)
         tab_row.setSpacing(2)
         top.addWidget(tabs)
-        self.pages = segments(tab_row, ("频谱分析", "测量与统计", "差值分析"))
-        self.diff_tab = self.pages.button(2)
+        self.pages = segments(tab_row, ("信号分析", "变换域分析", "属性与测量", "对比分析", "质量分析"),
+                              ids=(SPECTRA_TAB, TRANSFORM_TAB, TOOLS_TAB, COMPARE_TAB, QUALITY_TAB),
+                              role="AnalysisPage")
+        self.transform_tab = self.pages.button(TRANSFORM_TAB)
+        self.tools_tab = self.pages.button(TOOLS_TAB)
+        self.compare_tab = self.pages.button(COMPARE_TAB)
+        self.quality_tab = self.pages.button(QUALITY_TAB)
+        self.quality_tab.setToolTip("信噪比、局部相关性、逐炮曲线、相干性和同相轴倾角")
+        self.compare_row = QtWidgets.QHBoxLayout()
+        self.compare_row.setSpacing(4)
+        self.compare_row.addStrut(ROW_HEIGHT)
+        self.toolbar.addLayout(self.compare_row)
+        self.comparisons = segments(self.compare_row, ("差值分析", "互相关时移"))
+        self.diff_tab, self.correlation_tab = self.comparisons.buttons()
+        self.kinds = segments(self.compare_row, ("振幅谱", "时频图", "f-x 谱", "f-k 谱", "频带分解", "单道自相关"),
+                              ids=(AMPLITUDE, TIME_FREQ, FX, FK, BANDS, AUTO_CORR))
+        self.band_grid = None
+        self.methods = segments(self.compare_row, ("瞬时属性", "两点测量", "区域统计"),
+                                ids=(WAVEFIELD, MEASURE, REGION))
+        self.methods.button(MEASURE).setChecked(True)
+        self.attributes_tab = self.methods.button(WAVEFIELD)
+        self.method_tabs = QtWidgets.QHBoxLayout()
+        self.method_tabs.setSpacing(4)
+        self.compare_row.addLayout(self.method_tabs)
+        self.compare_row.addStretch(1)
+        self.has_difference = False
+        self._comparison_pair = None
         self.difference = None
+        self.wavefield = None
         top.addStretch()
+        self.pending_label = QtWidgets.QLabel()
+        self.pending_label.setObjectName("Hint")
+        self.pending_label.hide()
+        top.addWidget(self.pending_label)
         self.source_label = QtWidgets.QLabel()
         self.source_label.setObjectName("Hint")
-        top.addWidget(self.source_label)
-        self.source = WheelSafeComboBox()
+        self.source = SourcePicker()
         self.source.setAccessibleName("分析数据")
-        self.source.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.source.setMinimumContentsLength(12)
-        self.source.setMaximumWidth(290)
-        top.addWidget(self.source, 1)
         self.single_name = ElidedLabel(tip_if_elided=True)
         self.single_name.setTextFormat(Qt.PlainText)
-        self.single_name.setMaximumWidth(290)
-        self.single_name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        top.addWidget(self.single_name, 1)
+        self.single_name.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.cycle = button("切换数据", "CycleSource")
         self.cycle.setAccessibleName("切换数据")
         ink = style.ACCENT
         self.cycle.setIcon(QtGui.QIcon(icons.swap(18, ink)))
         self.cycle.setIconSize(QtCore.QSize(18, 18))
         self.cycle.setCursor(Qt.PointingHandCursor)
-        self.cycle.setStyleSheet(f"""
-            QPushButton#CycleSource {{background:{style.CARD}; color:{ink}; border:1px solid {ink};
-                                     border-radius:5px; padding:6px 12px; font-weight:600;}}
-            QPushButton#CycleSource:hover {{background:{style.PANEL};}}
-        """)
-        self.cycle.setToolTip("同步切换剖面与频谱  ·  Ctrl+Tab")
-        top.addWidget(self.cycle)
+        self.cycle.setToolTip("同步切换剖面与结果  ·  Ctrl+Tab")
 
         yield True
         self.splitter = splitter = QtWidgets.QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         self.body = QtWidgets.QStackedWidget()
+        self.body.setObjectName("AnalysisBody")
         self.body.addWidget(splitter)
         root.addWidget(self.body, 1)
         left, right = QtWidgets.QFrame(), QtWidgets.QFrame()
@@ -252,69 +280,79 @@ class AnalysisDialog(QtWidgets.QDialog):
         splitter.setHandleWidth(7)
         splitter.addWidget(left)
         splitter.addWidget(right)
-        column = QtWidgets.QVBoxLayout(left)
-        column.setContentsMargins(12, 12, 12, 12)
-        column.setSpacing(10)
-        head = QtWidgets.QHBoxLayout()
+        column = self.column = QtWidgets.QVBoxLayout(left)
+        column.setContentsMargins(8, 6, 8, 6)
+        column.setSpacing(6)
+        head = self.section_head = QtWidgets.QHBoxLayout()
         column.addLayout(head)
         self.heading = QtWidgets.QLabel()
-        self.heading.setObjectName("Title")
-        head.addWidget(self.heading, 1)
+        self.heading.setObjectName("SectionTitle")
+        head.addStrut(ROW_HEIGHT)
+        head.setSpacing(6)
+        head.addWidget(self.source_label)
+        head.addWidget(self.source, 1)
+        head.addWidget(self.single_name, 1)
+        head.addWidget(self.heading)
+        head.addWidget(self.cycle)
         self.select = button("框选", "Toggle")
         self.select.setCheckable(True)
-        head.addWidget(self.select)
+        top.addWidget(self.select)
         self.reset = button("重置")
-        head.addWidget(self.reset)
         yield True
         self.section = Section()
         column.addWidget(self.section, 1)
         yield True
-        self.range_bar = QtWidgets.QFrame()
-        self.range_bar.setObjectName("ToolStrip")
-        line = QtWidgets.QHBoxLayout(self.range_bar)
-        line.setContentsMargins(8, 5, 8, 5)
-        line.setSpacing(4)
         self.xname, self.yname = QtWidgets.QLabel(), QtWidgets.QLabel()
         self.bounds = [spin(k) for k in ("横轴起点", "横轴终点", "纵轴起点", "纵轴终点")]
         for field in self.bounds:
-            field.setMaximumWidth(93)
+            field.setMaximumWidth(82)
+            field.setToolTip("直接输入后按 Enter 生效，↑ ↓ 微调一个点。")
         self.xdash = QtWidgets.QLabel("–")
-        for w in (self.xname, self.bounds[0], self.xdash, self.bounds[1]):
-            line.addWidget(w)
-        line.addStretch(1)
-        line.addSpacing(8)
-        for w in (self.yname, self.bounds[2], QtWidgets.QLabel("–"), self.bounds[3]):
-            line.addWidget(w)
-        column.addWidget(self.range_bar)
+        self.range_bar = RangeButton(self)
+        top.addWidget(self.range_bar)
         self.instructions = ElidedLabel(tip_if_elided=True)
         self.instructions.setObjectName("Hint")
-        self.instructions.setAlignment(Qt.AlignCenter)
-        head.setStretch(0, 0)
-        head.insertWidget(1, self.instructions, 1)
-        self.select.setToolTip("在左图拖动框选，完成后恢复选道")
+        self.instructions.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.instructions.setFixedWidth(160)
+        top.addWidget(self.instructions)
+        top.addWidget(self.reset)
         self.select.setMinimumWidth(self.select.fontMetrics().horizontalAdvance("框选中") + 26)
         self.reset.setObjectName("Ghost")
 
         yield True
         results = QtWidgets.QVBoxLayout(right)
-        results.setContentsMargins(12, 12, 12, 12)
-        results.setSpacing(10)
-        options = QtWidgets.QHBoxLayout()
-        results.addLayout(options)
-        self.kinds = segments(options, ("振幅谱", "时频图", "f-k 谱"))
-        self.methods = segments(options, ("两点测量", "区域统计"), start=MEASURE)
-        options.addStretch()
-        self.scope = WheelSafeComboBox()
+        results.setContentsMargins(8, 6, 8, 6)
+        results.setSpacing(6)
+        self.signal_options = QtWidgets.QFrame()
+        self.signal_options.setFixedHeight(ROW_HEIGHT)
+        results.addWidget(self.signal_options)
+        options = QtWidgets.QHBoxLayout(self.signal_options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.setSpacing(6)
+        self.signal_parameter = QtWidgets.QLabel()
+        options.addWidget(self.signal_parameter)
+        self.scope = AnalysisComboBox()
         self.scope.setAccessibleName("振幅谱范围")
         self.scope.addItems(["单道", "选区平均"])
-        self.length = WheelSafeComboBox()
+        self.tf_method = AnalysisComboBox()
+        self.tf_method.setAccessibleName("时频分析方法")
+        self.tf_method.addItem("STFT", "stft")
+        self.tf_method.addItem("Morlet CWT", "cwt")
+        self.tf_method.setToolTip("STFT 使用固定窗长。Morlet 连续小波变换的时间窗口随频率升高而缩短。")
+        self.resolution = AnalysisComboBox()
+        self.resolution.setAccessibleName("Morlet 时频分辨率")
+        for label, omega in (("时间优先", 4), ("均衡", 6), ("频率优先", 10)):
+            self.resolution.addItem(label, omega)
+        self.resolution.setCurrentIndex(1)
+        self.resolution.setToolTip("Morlet 参数 ω₀ 依次为 4、6、10。较小值便于分开相邻事件，较大值便于分辨相邻频率。")
+        self.length = AnalysisComboBox()
         self.length.setAccessibleName("时频窗长")
         self.length.addItem("自动窗长", 0)
         for size in (8, 16, 32, 64, 128, 256, 512, 1024):
             self.length.addItem(f"{size} 点窗", size)
-        self.db = WheelSafeComboBox()
+        self.db = AnalysisComboBox()
         self.db.setAccessibleName("动态范围")
-        self.db.setToolTip("时频图和 f-k 谱的显示动态范围，峰值为 0 dB")
+        self.db.setToolTip("时频图、f-x 谱和 f-k 谱的显示动态范围，峰值为 0 dB")
         for depth in (30, 40, 60, 80, 100):
             self.db.addItem(f"{depth} dB", depth)
         self.db.setCurrentIndex(2)
@@ -324,21 +362,23 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.shared.setToolTip("以全部匹配数据的峰值为 0 dB")
         self.overlay.setChecked(True)
         self.shared.setChecked(True)
-        for w in (self.scope, self.length, self.db, self.overlay, self.shared):
+        for w in (self.scope, self.tf_method, self.length, self.resolution, self.db):
+            options.addWidget(w)
+        self.per_trace = MarkedCheckBox("逐道归一")
+        self.per_trace.setToolTip("每道以自身峰值为 0 dB，便于对比频率组成。关闭后保留道间能量差异。")
+        options.addWidget(self.per_trace)
+        options.addStretch()
+        for w in (self.overlay, self.shared):
             options.addWidget(w)
         yield True
         self.output = QtWidgets.QStackedWidget()
+        self.output.setObjectName("AnalysisResults")
         self.spectrum = SpectrumPlot()
+        from .spectral_tools import SpectralTools
+        self.links = SpectralTools(self, results)
+        self.autocorr = None
         yield True
-        self.table = QtWidgets.QTableWidget()
-        self.table.verticalHeader().hide()
-        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
-        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        self.table.setShowGrid(False)
-        self.table.verticalHeader().setDefaultSectionSize(32)
-        self.table.horizontalHeader().setMinimumSectionSize(64)
-        self.table.setAlternatingRowColors(True)
+        self.table = ResultTable()
         self.message = hint()
         self.message.setAlignment(Qt.AlignCenter)
         for w in (self.spectrum, self.table, self.message):
@@ -366,18 +406,39 @@ class AnalysisDialog(QtWidgets.QDialog):
         root.addWidget(self.navigation)
         yield True
         bottom = self.bottom = QtWidgets.QHBoxLayout()
+        bottom.setSpacing(8)
         root.addLayout(bottom)
         self.info = hint()
+        self.info.setFixedHeight(ROW_HEIGHT)
+        self.info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         bottom.addWidget(self.info, 1)
         self.feedback = hint()
         self.feedback.setObjectName("ResultValue")
         self.feedback.setWordWrap(False)
+        self.feedback.setMinimumWidth(self.feedback.fontMetrics().horizontalAdvance("正在更新选区…"))
         bottom.addWidget(self.feedback)
         self.feedback_timer = QtCore.QTimer(self, interval=1600, singleShot=True)
         self.feedback_timer.timeout.connect(self.feedback.clear)
-        self.action = QtWidgets.QToolButton()
+        self.open_folder = QtWidgets.QPushButton("打开所在文件夹")
+        self.open_folder.setObjectName("Link")
+        self.open_folder.setCursor(Qt.PointingHandCursor)
+        self.open_folder.hide()
+        self.open_folder.clicked.connect(self._show_export_folder)
+        bottom.addWidget(self.open_folder)
+        self.feedback_timer.timeout.connect(self.open_folder.hide)
+        self._region_notice = QtCore.QTimer(self, interval=160, singleShot=True)
+        self._region_notice.timeout.connect(self._show_pending_region)
+        self.figure_button = button("剖面排版", "FigureButton")
+        self.figure_button.setIcon(QtGui.QIcon(icons.kind("slice", 18)))
+        self.figure_button.setIconSize(QtCore.QSize(18, 18))
+        self.figure_button.setCursor(Qt.PointingHandCursor)
+        self.figure_button.setEnabled(False)
+        self.figure_button.clicked.connect(self._figure)
+        bottom.addWidget(self.figure_button)
+        self.action = ToolButton()
         self.action.setEnabled(False)
         self.action.setText("导出频谱")
+        self.action.setToolTip("预览并保存高清 PNG，展开菜单可选布局、背景或其他格式")
         self.action.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
         self.action.setCursor(Qt.PointingHandCursor)
         self.action.setStyleSheet(f"""
@@ -386,20 +447,26 @@ class AnalysisDialog(QtWidgets.QDialog):
             QToolButton:hover {{background:{QtGui.QColor(style.ACCENT).lighter(108).name()};}}
             QToolButton:disabled {{background:{style.CARD};color:{style.TEXT_MUTE};}}
             QToolButton::menu-button {{ width:21px;border-left:1px solid {style.BG}; }}
+            QToolButton::menu-button:hover {{ background:{style.ACCENT_DIM}; }}
         """)
-        self.menu = QtWidgets.QMenu(self.action)
+        self.menu = Menu(self.action)
         self.action.setMenu(self.menu)
         self.menu.aboutToShow.connect(self._export_menu)
         bottom.addWidget(self.action)
-        close = button("关闭")
-        bottom.addWidget(close)
-        close.clicked.connect(self.accept)
+        self.action.setFixedWidth(self.action.fontMetrics().horizontalAdvance("导出自相关") + 54)
+        for btn in (self.figure_button, self.action):
+            btn.setFixedHeight(34)
         self.action.clicked.connect(self.export)
         self.select.toggled.connect(self.selection_mode)
         self.reset.clicked.connect(self.clear_selection)
-        self.pages.idClicked.connect(self.configure)
-        self.methods.idClicked.connect(self.configure)
-        self.kinds.idClicked.connect(self.configure)
+        self.pages.idClicked.connect(self.change_tool)
+        self.comparisons.idClicked.connect(self._choose_comparison)
+        self.methods.idClicked.connect(self._choose_tool)
+        self.kinds.idClicked.connect(self.change_tool)
+        self.memory.bind("signal", self, "scope length db overlay shared tf_method resolution per_trace")
+        self.per_trace.toggled.connect(self.configure)
+        self.tf_method.currentIndexChanged.connect(self._change_time_frequency)
+        self.resolution.currentIndexChanged.connect(self._change_time_frequency)
         self.scope.currentIndexChanged.connect(self.configure)
         self.overlay.toggled.connect(self.schedule)
         self.shared.toggled.connect(self.schedule)
@@ -416,19 +483,30 @@ class AnalysisDialog(QtWidgets.QDialog):
             field.valueChanged.connect(lambda val, k=i: self.edit_bounds(k, val))
         self.section.picked.connect(self.pick)
         self.section.selected.connect(self.select_region)
+        self.section.drafting.connect(self._draft_region)
         self.section.adjusted.connect(self.adjust_region)
         self.section.dragFinished.connect(self._finish_adjustment)
 
     def bind_sources(self):
+        self.links.reset()
+        if self.band_grid is not None:
+            self.band_grid.release_images()
         self._stop_preview()
         host = self.host
+        if self.diagnostic is not None:
+            self.diagnostic.cancel()
+            self.diagnostic.cache = self.diagnostic.curves = self.diagnostic.values = None
+            self.diagnostic.display_values = None
+            self.diagnostic.image.clear()
         self.sources = tuple(id(ds.vol) for ds in host.datasets)
+        self._sampling = self._sampling_signature()
         self._loaded = self._point_key = None
         self._measurements = {}
         self.points = []
         self.navigation.reset()
         self.sync_difference(rebind=True)
         self._spectra = None
+        self.regions = {}
         self.readout.key = None
         self.update_names(host.active)
         self.configure()
@@ -443,12 +521,84 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.source.clear()
             for i, ds in enumerate(self.host.datasets):
                 name = ds.display_name
-                self.source.addItem(style.source_icon(i), f"{i+1}   {name}")
+                self.source.addItem(style.source_icon(i), f"{i+1} · {name}")
                 self.source.setItemData(i, ds.hint, Qt.ToolTipRole)
                 self.names.append(f"{i+1} · {name}")
                 self.short_names.append(f"{i+1} · {self.fontMetrics().elidedText(name, Qt.ElideMiddle, 125)}")
             self.source.setCurrentIndex(current)
             self.source.setToolTip(self.source.currentData(Qt.ToolTipRole) or "")
+
+    def reorder_sources(self, order):
+        """A permutation preserves the volumes, local slice, windows and picks.
+
+        order[new slot] is the previous slot, including any trace-only rows.
+        Keep pending work that uses volume references. Jobs carrying old column
+        numbers must be cancelled before they can publish their results.
+        """
+        if not self.sources or len(self.sources) != len(order) or tuple(self.sources[i] for i in order) != tuple(
+                id(ds.vol) for ds in self.host.datasets):
+            return  # A parked dialog may still refer to a replaced workspace.
+        dest = {old: new for new, old in enumerate(order)}
+        interrupted = self._scrubbing or self._roi_pending
+        self._stop_preview()
+        self.sources = tuple(self.sources[i] for i in order)
+        self._sampling = tuple(self._sampling[i] for i in order)
+        if self._loaded:
+            self._loaded = dest[self._loaded[0]], self._loaded[1]
+        if self._comparison_pair:
+            self._comparison_pair = tuple(dest[i] for i in self._comparison_pair)
+        self.update_names(dest[self.source.currentIndex()])
+        if self.source.count() > 1:
+            self.cycle.setText(f" 下一份   {self.source.currentIndex()+1}/{self.source.count()}")
+            self.cycle.setShortcut("Ctrl+Tab")
+        if self.difference:
+            self.difference.reorder(dest)
+        for panel in (self.wavefield, self.diagnostic):
+            if panel is None or not panel.target.count():
+                continue
+            box = panel.target
+            selected = dest.get(box.currentData())
+            with QtCore.QSignalBlocker(box):
+                box.clear()
+                for i, name in enumerate(self.names):
+                    if i != self.source.currentIndex():
+                        box.addItem(style.source_icon(i), name, i)
+                box.setCurrentIndex(max(0, box.findData(selected)))
+                box.setToolTip(box.currentText())
+        if self.diagnostic:
+            self.diagnostic.previous = dest.get(self.diagnostic.previous)
+        if self.wavefield:
+            self.wavefield.reorder(dest)
+        if self.page == SPECTRUM and self.kind == BANDS and self.band_grid:
+            self.band_grid.bind()
+        if self.auto_signal and self.regions:
+            # Renumber the selected trace without resetting a manually picked lag.
+            self.regions = {dest[i]: region for i, region in self.regions.items()}
+        if self._spectra:
+            key, data = self._spectra
+            cols = key[4]
+            indices = sorted(range(len(cols)), key=lambda j: dest[cols[j]])
+            if key[0] == AMPLITUDE:
+                data = [(dest[cols[j]], *data[j][1:]) for j in indices]
+            elif key[0] != AUTO_CORR:
+                data = [data[j] for j in indices]
+            self._spectra = (*key[:4], tuple(dest[cols[j]] for j in indices), *key[5:]), data
+        self.readout.key = None
+        if interrupted or self._sampling != self._sampling_signature():
+            if self.parked:
+                self._resume_refresh = True
+            else:
+                self.configure()
+        elif self.page in (MEASURE, REGION, SPECTRUM) and not self.auto_signal:
+            # Render the reordered headers/legend from the cached numeric results.
+            if self.parked:
+                self._resume_refresh = True
+            elif self.page == REGION and self.result_current():
+                regions, skipped = self._regions_at(self._drawn)
+                self.refresh((regions, skipped, [self._stats_by_volume[id(self.host.datasets[i].vol)]
+                                                 for i in regions]))
+            else:
+                self.timer.start(0)
 
     def nativeEvent(self, event_type, message):
         # 在 Windows 创建最小化标题栏之前拦截标题栏按钮和系统菜单。
@@ -465,11 +615,21 @@ class AnalysisDialog(QtWidgets.QDialog):
         if self.parked:
             return
         self.parked = True
-        self._resume_refresh = self.timer.isActive() or self._scrubbing
+        self._resume_refresh = self.timer.isActive() or self._scrubbing or self._roi_pending
         self._stop_preview()
         self.timer.stop()
         if self.page == DIFFERENCE:
             label = self.diff_tab.text()
+        elif self.page == DIAGNOSTIC:
+            label = self.diagnostic.name + " · " + self.source.currentText()
+            if self.diagnostic.running is not None:
+                self.diagnostic.cancel()
+                self._resume_refresh = True
+        elif self.page == WAVEFIELD:
+            label = self.wavefield.name + " · " + self.source.currentText()
+            if self.wavefield.pending:
+                self.wavefield.cancel()
+                self._resume_refresh = True
         else:
             group = self.kinds if self.page == SPECTRUM else self.methods
             label = group.checkedButton().text() + " · " + self.source.currentText()
@@ -538,6 +698,7 @@ class AnalysisDialog(QtWidgets.QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._idle_panel.start()
         if self.parked and not self.isMinimized():
             self._resume_parked()
             return
@@ -548,16 +709,59 @@ class AnalysisDialog(QtWidgets.QDialog):
         self._fit_window()
         self.splitter.setSizes([self._left_percent*10, (100-self._left_percent)*10])
 
+    def _add_field(self):
+        from .wavefield_panel import WavefieldPanel
+        self.wavefield = WavefieldPanel(self)
+        self.memory.bind("field", self.wavefield,
+                         "curve attribute trajectory slow slope moveout vmin vmax floor depth lag")
+        self.wavefield.requested_lag = self.wavefield.lag.value()
+        self.wavefield.pair_controls.hide()
+        self.wavefield.tools.hide()
+        self.wavefield.parameters.hide()
+        self.output.addWidget(self.wavefield)
+
+    def _add_autocorrelation(self):
+        from .autocorrelation import AutoCorrelationPanel
+        self.autocorr = AutoCorrelationPanel(self)
+        self.memory.bind("autocorr", self.autocorr, "positive limit")
+        self.autocorr.requested_limit = self.autocorr.limit.value()
+        self.output.addWidget(self.autocorr)
+
+    def _prepare_panel(self):
+        """Build one hidden renderer per idle turn. Never bind or calculate here."""
+        if not self.isVisible() or self.isMinimized() or self.parked:
+            return
+        if (self.timer.isActive() or self._scrubbing or self._roi_pending
+                or QtWidgets.QApplication.mouseButtons() or QtWidgets.QApplication.activeModalWidget()
+                or self.host._timer.isActive() or (self.wavefield and self.wavefield.pending)):
+            self._idle_panel.start()
+        elif self.wavefield is None:
+            self._add_field()
+            self._idle_panel.start()
+        elif self.autocorr is None:
+            self._add_autocorrelation()
+            self._idle_panel.start()
+        elif self.has_difference and self.difference is None and self.page != DIFFERENCE:
+            self._add_difference()
+
     def _remember_split(self, *_):
         sizes = self.splitter.sizes()
         if sum(sizes):
             self._left_percent = round(100*sizes[0]/sum(sizes))
 
     def done(self, result):
+        if hasattr(self, "links"):
+            self.links.reset()
+        if self.band_grid is not None:
+            self.band_grid.release_images()
         if self.parked:
             self.host.set_analysis_parked()
         self.parked = self._resume_refresh = False
+        if self.diagnostic is not None:
+            self.diagnostic.cancel()
         self._stop_preview()
+        if self.wavefield is not None:
+            self.wavefield.cancel()
         prefs = self._preferred_size, self._left_percent
         if prefs != self.host._analysis_preferences:
             self.host._analysis_preferences = prefs
@@ -570,9 +774,52 @@ class AnalysisDialog(QtWidgets.QDialog):
 
     @property
     def page(self):
-        if self.diff_tab.isChecked():
+        category = self.pages.checkedId()
+        if category == QUALITY_TAB:
+            return DIAGNOSTIC
+        if category == SPECTRA_TAB:
+            return SPECTRUM
+        if category == TOOLS_TAB:
+            return self.methods.checkedId()
+        if category == COMPARE_TAB and self.diff_tab.isChecked():
             return DIFFERENCE
-        return self.methods.checkedId() if self.pages.checkedId() else SPECTRUM
+        return WAVEFIELD
+
+    def change_tool(self, *_):
+        # Paired views replace the complete splitter. Within the other tools
+        # leave the user's live section, crosshair and navigation uncovered.
+        whole = (self.compare_tab.isChecked() or self.body.currentWidget() is not self.splitter
+                 or (self.page == SPECTRUM and self.kind == BANDS))
+        area = self.body if whole else self.splitter.widget(1)
+        frame = Reveal.capture(area)
+        Reveal.cancel(self.body)
+        Reveal.cancel(self.splitter.widget(1))
+        self.configure()
+        self.layout().activate()
+        if self.page != DIFFERENCE:
+            self._enable_outputs(False)
+            # Debounce edits, never an explicit change of tool. Let Qt present
+            # the clicked tab before the next calculation begins.
+            self.timer.start(0)
+        Reveal.start(area, frame)
+
+    def _choose_tool(self, *_):
+        self.tools_tab.setChecked(True)
+        self.change_tool()
+
+    def _choose_comparison(self, *_):
+        # Use the same reference and target when switching between comparisons.
+        self.compare_tab.setChecked(True)
+        if self.correlation_tab.isChecked() and self.difference and self.difference.isVisible():
+            self._comparison_pair = self.difference.indices
+            with QtCore.QSignalBlocker(self.source):
+                self.source.setCurrentIndex(self._comparison_pair[0])
+        elif (self.diff_tab.isChecked() and self.wavefield is not None
+              and self.wavefield.pair_controls.isVisible()):
+            pair = self.source.currentIndex(), self.wavefield.target.currentData()
+            if all(i in self.host.render_slots() for i in pair):
+                self._comparison_pair = pair
+        self.change_tool()
 
     @property
     def kind(self):
@@ -580,43 +827,117 @@ class AnalysisDialog(QtWidgets.QDialog):
 
     @property
     def single(self):
-        return self.page == SPECTRUM and (self.kind == TIME_FREQ or
+        return self.page == SPECTRUM and (self.kind in (TIME_FREQ, AUTO_CORR) or
                                           (self.kind == AMPLITUDE and not self.scope.currentIndex()))
+
+    @property
+    def morlet_omega(self):
+        if self.page == SPECTRUM and self.kind == TIME_FREQ and self.tf_method.currentData() == "cwt":
+            return self.resolution.currentData()
+        return None
+
+    def _time_frequency_controls(self):
+        active = self.page == SPECTRUM and self.kind == TIME_FREQ
+        self.signal_parameter.setVisible(not active)
+        self.tf_method.setVisible(active)
+        self.length.setVisible(active and self.morlet_omega is None)
+        self.resolution.setVisible(active and self.morlet_omega is not None)
+
+    def _change_time_frequency(self, *_):
+        if self.page != SPECTRUM or self.kind != TIME_FREQ:
+            return
+        self._time_frequency_controls()
+        self._prepare_result()
+        self._cancel_region()
+        self._enable_outputs(False)
+        self.schedule()
+        self.timer.start(0)
+
+    @property
+    def auto_signal(self):
+        return self.page == SPECTRUM and self.kind == AUTO_CORR
+
+    @property
+    def section_drag(self):
+        if self.page == WAVEFIELD and self.wavefield is not None and self.wavefield.paired:
+            view = self.wavefield.pair_view
+            if view is not None and view.attached and view.other.drag is not None:
+                return view.other.drag
+        return self.section.drag
+
+    @property
+    def live_field_region(self):
+        drag = self.section_drag
+        return self.page == WAVEFIELD and drag is not None and drag[0] != "trace"
 
     def cycle_source(self):
         self.source.setCurrentIndex((self.source.currentIndex()+1) % self.source.count())
 
     def source_changed(self):
+        if (self.page == WAVEFIELD and self.wavefield is not None
+                and self.wavefield.paired and self._loaded is not None
+                and self.source.currentIndex() == self.wavefield.target.currentData()):
+            self._comparison_pair = self.source.currentIndex(), self._loaded[0]
         self.configure()
         if self.page == SPECTRUM:
             # Swap both panels in the same event, without the scrub debounce.
             self.refresh()
 
     def compatible(self, other):
-        return not grid_mismatch(self.vol, other) and (
-            self.page != SPECTRUM or
-            self.vol.meta.get("time_known", True) == other.meta.get("time_known", True))
+        return not grid_mismatch(self.vol, other)
+
+    def _sampling_signature(self):
+        # Other sources can affect the common dB reference, statistics or B
+        # of a comparison even when A and the local playhead never moved.
+        return tuple((id(ds.vol), ds.vol.sampling_key()) for ds in self.host.datasets)
+
+    def _check_sampling(self):
+        signature = self._sampling_signature()
+        if self._sampling == signature:
+            return False
+        self._sampling = signature
+        self._stop_preview()
+        self._enable_outputs(False)
+        self._ready_generation = -1
+        self._spectra = None
+        self.navigation.recalibrate(self.host.datasets)
+        if self.wavefield is not None:
+            self.wavefield.cancel()
+        return True
 
     def _sync_scope(self, *_):
-        scope = "这两份数据" if self.page == DIFFERENCE else "当前数据"
+        pair = self.compare_tab.isChecked() or (self.page == DIAGNOSTIC and self.diagnostic.paired)
+        scope = "这两份数据" if pair and len(self.host.datasets) > 1 else "当前数据"
         if self.host.chk_sync.isChecked():
             scope = "全部数据"
         self.navigation.set_scope(f"（{scope}）" if len(self.host.datasets) > 1 else "")
 
     def sync_display(self):
+        changed = self._check_sampling()
         self.sync_difference()
         if self.page != DIFFERENCE and self._loaded is not None:
             ds = self.host.datasets[self.source.currentIndex()]
-            if self.navigation.following and self._workspace_position(ds) != self._watch:
+            if changed or (self.navigation.following and self._workspace_position(ds) != self._watch):
                 self.configure()
-                self.timer.start(90)
+                if self.page == DIAGNOSTIC and not changed:
+                    self.diagnostic.preview_current()
+                self.timer.start(0 if changed else 90)
             else:
                 self._watch = self._workspace_position(ds)
                 self.navigation.update_reference(ds.pos[self.mode])
                 self._color_section()
+                if self.page == WAVEFIELD and self.wavefield.paired:
+                    self.wavefield.pair_view.recolor()
+
+    def _analysis_mode(self, mode):
+        if self.page == DIAGNOSTIC:
+            from .diagnostic_panel import SHOTS
+            if self.diagnostic.kind == SHOTS or mode == "time":
+                return "shot"
+        return "shot" if self.page in (SPECTRUM, WAVEFIELD) and mode == "time" else mode
 
     def _workspace_position(self, ds):
-        mode = "shot" if self.page == SPECTRUM and ds.mode == "time" else ds.mode
+        mode = self._analysis_mode(ds.mode)
         return self.navigation.key(ds.vol, mode), ds.pos[mode]
 
     def _navigate(self):
@@ -625,11 +946,16 @@ class AnalysisDialog(QtWidgets.QDialog):
         if self.page == DIFFERENCE:
             self._show_difference()
             self.difference.clear_probe()
+        elif (releasing and self.page == WAVEFIELD and self._drawn == self.index.value()
+              and self.wavefield.release_radon()):
+            return
         elif releasing and self._drawn == self.index.value() and self._ready_generation == self.generation:
             # A complete live frame already uses full-resolution data.
             return
         else:
             self.configure()
+            if self.page == DIAGNOSTIC and not releasing:
+                self.diagnostic.preview_current()
             self.timer.start(0 if releasing else 90)
 
     def _load_slice(self, position):
@@ -637,23 +963,36 @@ class AnalysisDialog(QtWidgets.QDialog):
             return
         if self._point_key is not None and self.points:
             self._measurements[self._point_key] = self.points
-        self._point_key = self._loaded, position
+        self._point_key = id(self.vol), self.mode, position
         self.points = self._measurements.pop(self._point_key, [])
+        self.links.invalidate()
         self._drawn = position
         self.face = self.vol.slice_view(self.mode, position)
         self.section.load(self.face, self.labels)
         self._image_key = self._image = None
 
     def _begin_preview(self):
+        self._cancel_region()
+        if self.page == WAVEFIELD:
+            self.wavefield.moving()
         if not self._scrubbing:
             self._scrubbing = True
             self.timer.stop()
             self.feedback_timer.stop()
+            self.open_folder.hide()
             self.feedback.clear()
             if self.page == DIFFERENCE:
                 self.difference.clear_probe()
+            elif self.page == WAVEFIELD:
+                self.wavefield.invalidate("正在预览…")
+            elif self.page == DIAGNOSTIC:
+                from .diagnostic_panel import SHOTS
+                if self.diagnostic.kind != SHOTS:
+                    self.diagnostic.cancel()
+                self._enable_outputs(False)
 
     def _stop_preview(self):
+        self._cancel_region()
         if self._scrubbing:
             self._scrubbing = False
             self.live.cancel()
@@ -675,7 +1014,23 @@ class AnalysisDialog(QtWidgets.QDialog):
         colors = settings.cmap, self.host._clim
         key = self._loaded, position, agc, settings.decimation
         calculate = None
-        if self.page != MEASURE:
+        field = self.page == WAVEFIELD
+        quality = self.page == DIAGNOSTIC
+        if field:
+            try:
+                calculate = self.wavefield.work_for(position, preview=True)
+            except ValueError as exc:
+                self.wavefield.error(str(exc))
+        elif quality:
+            try:
+                request = self.diagnostic.request(position)
+            except ValueError as exc:
+                # Even when the pair is incompatible, keep browsing the left section.
+                request = None
+                calculate = lambda check, error=exc: error
+            if request is not None:
+                calculate = lambda check: request.run(check, preview=True)
+        elif self.page != MEASURE:
             regions, skipped = self._regions_at(position)
             calculate = (statistics_work(regions, self.source.currentIndex())
                          if self.page == REGION else self._spectrum_work(regions))
@@ -689,7 +1044,13 @@ class AnalysisDialog(QtWidgets.QDialog):
                 check()
                 rgba = render.to_rgba(image, *colors)
             check()
-            return image, rgba, calculate(check) if calculate else None
+            try:
+                result = calculate(check) if calculate else None
+            except (ValueError, MemoryError) as exc:
+                if not field and not quality:
+                    raise
+                result = exc
+            return image, rgba, result
 
         def publish(frame):
             if isinstance(frame, Exception):
@@ -703,9 +1064,22 @@ class AnalysisDialog(QtWidgets.QDialog):
                 self._color_section()  # Honor workspace palette changes during calculation.
             self._mark_selection()
             self.generation += 1
-            self.refresh((regions, skipped, result) if calculate else None)
+            if field:
+                # Both panels commit the same slice in one event. A preview
+                # never marks the full result ready, even at the final index.
+                if result is not None:
+                    self.wavefield.display(result, preview=True)
+                elif self.wavefield.paired:
+                    self.wavefield.pair_view.show_target()
+            elif quality:
+                # Commit the section and its map as one frame. Do not start a
+                # second cancelable job after the section has already advanced.
+                self.diagnostic.publish_preview(request, result)
+            else:
+                self.refresh((regions, skipped, result) if calculate else None)
             # Label the completed frame if the playhead has already moved on.
-            self.feedback.setText(f"显示 {position}" if position != self.index.value() else "")
+            self.feedback.setText(f"预览 {position}" if field else
+                                  (f"显示 {position}" if position != self.index.value() else ""))
 
         self.live.submit(work, publish)
 
@@ -718,11 +1092,15 @@ class AnalysisDialog(QtWidgets.QDialog):
         else:
             slots = (self.source.currentIndex(),)
             mode = self.mode
+            if self.page == WAVEFIELD and self.wavefield.paired and self.wavefield.target.count():
+                slots += (self.wavefield.target.currentData(),)
+            if self.page == DIAGNOSTIC and self.diagnostic.paired and self.diagnostic.target.count():
+                slots += (self.diagnostic.target.currentData(),)
         if mode not in h.compare_plan().modes or h._import_busy or h._restoring:
             return
         position = self.index.value()
-        h._stop()
         h.tools.flush_seek()
+        h._stop()
         targets = range(len(h.datasets)) if h.chk_sync.isChecked() else slots
         for k in targets:
             ds = h.datasets[k]
@@ -738,6 +1116,18 @@ class AnalysisDialog(QtWidgets.QDialog):
         h._update_face_info()
         self.navigation.resume()
 
+    def _section_image(self, k, settings):
+        """Reuse the workspace slice for either side of an aligned comparison."""
+        host = self.host
+        ds = host.datasets[k]
+        if ds.mode == self.mode and ds.pos[self.mode] == self._drawn:
+            image, _ = host.pipeline.processed_image(k, host.datasets, settings)
+        else:
+            image = display_face(ds.vol, self.mode, self._drawn,
+                                 max_side=settings.decimation or 1500,
+                                 agc_window=settings.agc_window_for(self.mode))
+        return _bounded_image(image)
+
     def _color_section(self):
         """仅更新底图。测量、频谱与统计始终使用未处理的 self.face。"""
         if self.section.wave:
@@ -748,26 +1138,25 @@ class AnalysisDialog(QtWidgets.QDialog):
         key = self._loaded, self._drawn, agc, settings.decimation
         colors = settings.cmap, host._clim
         if key != self._image_key:
-            k = self.source.currentIndex()
-            ds = host.datasets[k]
-            if ds.mode == self.mode and ds.pos[ds.mode] == self._drawn:
-                image, _ = host.pipeline.processed_image(k, host.datasets, settings)
-            else:
-                image = display_face(self.vol, self.mode, self._drawn,
-                                     max_side=settings.decimation or 1500, agc_window=agc)
-            # Keep the analysis preview bounded even when thinning is disabled.
-            self._image = _bounded_image(image)
+            self._image = self._section_image(self.source.currentIndex(), settings)
             self._image_key = key
             self._colors = None
         if self._colors != colors:
             self.section.color_section(self._image, *colors)
             self._colors = colors
+            self.links.recolor()
+            if self.band_grid and self.body.currentWidget() is self.band_grid:
+                self.band_grid.recolor()
 
     def sync_difference(self, rebind=False):
         slots = self.host.render_slots()
-        available = len(slots) >= 2
-        self.diff_tab.setEnabled(available)
-        self.diff_tab.setVisible(available)
+        self.has_difference = len(slots) >= 2
+        self.diff_tab.setEnabled(self.has_difference)
+        self.diff_tab.setVisible(self.compare_tab.isChecked() and self.has_difference)
+        if rebind:
+            self._comparison_pair = None
+            if not self.compare_tab.isChecked() and self.has_difference and self.wavefield is None:
+                self.diff_tab.setChecked(True)
         if self.difference and (rebind or self.difference.slots != slots):
             for part in (self.difference.controls, self.difference.footer):
                 part.hide()
@@ -777,7 +1166,7 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.difference = None
         if self.page != DIFFERENCE:
             return
-        if not available:
+        if not self.has_difference:
             self.pages.button(0).setChecked(True)
         if not rebind:
             if self.difference:
@@ -785,19 +1174,26 @@ class AnalysisDialog(QtWidgets.QDialog):
             else:
                 self.configure()
 
+    def _add_difference(self):
+        # Build hidden controls without loading data or changing navigation.
+        panel = self.difference = DifferencePanel(self.host, self.host.render_slots(),
+                                                  self.navigation, prepare=True)
+        self.memory.bind("difference", panel, "preset")
+        panel.controls.hide()
+        panel.footer.hide()
+        self.body.addWidget(panel)
+        self.compare_row.addWidget(panel.controls)
+        self.bottom.insertWidget(1, panel.footer, 1)
+        panel.ready.connect(self._difference_ready)
+
     def _show_difference(self):
         self.timer.stop()
         self.generation += 1
+        pair = self._comparison_pair
+        self._comparison_pair = None
         if self.difference is None:
-            self.difference = DifferencePanel(self.host, self.host.render_slots(), self.navigation)
-            self._fit_toolbar()
-            self.body.addWidget(self.difference)
-            self.toolbar.addWidget(self.difference.controls, 1)
-            self.bottom.insertWidget(1, self.difference.footer, 1)
-            self.difference.ready.connect(self._difference_ready)
-        else:
-            self._fit_toolbar()
-            self.difference.sync(entering=True)
+            self._add_difference()
+        self.difference.sync(entering=True, indices=pair)
         self.body.setCurrentWidget(self.difference)
         self._difference_ready(self.difference.delta is not None)
         self._sync_scope()
@@ -808,47 +1204,118 @@ class AnalysisDialog(QtWidgets.QDialog):
         super().resizeEvent(event)
         if self.isVisible() and not self._sizing and self.windowState() == Qt.WindowNoState:
             self._preferred_size = event.size()
-        self._fit_toolbar()
 
-    def _fit_toolbar(self):
-        if getattr(self, "difference", None) is None or self.page != DIFFERENCE:
+    def _prepare_result(self):
+        """Clear incompatible renderers only on a real method change."""
+        key = (self.page, self.kind if self.page == SPECTRUM else None,
+               self.tf_method.currentData() if self.page == SPECTRUM and self.kind == TIME_FREQ else None)
+        if self._visible_tool == key:
             return
-        # Leave enough space to distinguish two filenames even at high DPI.
-        required = self.tabs.sizeHint().width() + self.difference.controls.minimumSizeHint().width()
-        wide = self.width() >= required + self.fontMetrics().horizontalAdvance("MMMMMMMMMMMM") + 48
-        self.toolbar.setDirection(QtWidgets.QBoxLayout.LeftToRight if wide else QtWidgets.QBoxLayout.TopToBottom)
-        self.toolbar.setSpacing(22 if wide else 8)
+        self._visible_tool = key
+        if self.page in (MEASURE, REGION, SPECTRUM):
+            self.output.setCurrentWidget(self.message)
+            self.message.setText("正在计算…")
+            for widget in (self.readout, self.summary, self.detail):
+                widget.hide()
+            self.info.clear()
+
+    def _arrange_readings(self):
+        """One stable footer for the current result, scale notes beside the input."""
+        field, quality = self.page == WAVEFIELD, self.page == DIAGNOSTIC
+        if self.wavefield:
+            self.wavefield.readout.setVisible(field)
+        if self.diagnostic:
+            self.diagnostic.reading.setVisible(quality)
+        if self.autocorr:
+            self.autocorr.reading.setVisible(self.auto_signal)
+        beside_input = (field or quality or self.auto_signal) and not self.compare_tab.isChecked()
+        if beside_input and self.column.indexOf(self.info) < 0:
+            self.info.setFixedHeight(20)
+            self.column.addWidget(self.info)
+        elif not beside_input and self.bottom.indexOf(self.info) < 0:
+            self.info.setFixedHeight(ROW_HEIGHT)
+            self.bottom.insertWidget(0, self.info, 1)
+        self.info.setVisible(not self.compare_tab.isChecked())
 
     def configure(self, *_):
         self._stop_preview()
+        self._check_sampling()
+        spectra = self.page == SPECTRUM
+        if self.band_grid is not None and not (spectra and self.kind == BANDS):
+            self.band_grid.release_images()
+        if not spectra:
+            self.links.bind(None)
+        # These groups share the same row even when their body is created lazily.
+        for btn in self.kinds.buttons():
+            btn.setVisible(spectra and btn.isEnabled())
+        for btn in self.methods.buttons():
+            btn.setVisible(self.tools_tab.isChecked())
+        quality = self.page == DIAGNOSTIC
+        if quality and self.diagnostic is None:
+            from .diagnostic_panel import DiagnosticPanel, COHERENCE
+            self.diagnostic = DiagnosticPanel(self)
+            self.output.addWidget(self.diagnostic)
+            if self.source.count() == 1 and self.diagnostic.paired:
+                self.diagnostic.tools.button(COHERENCE).setChecked(True)
+        if self.diagnostic is not None:
+            self.diagnostic.strip.setVisible(quality)
+            self.diagnostic.sources.setVisible(quality and self.diagnostic.paired)
+            if not quality:
+                self.diagnostic.cancel()
+        compare = self.compare_tab.isChecked()
+        if compare and not self.has_difference:
+            self.correlation_tab.setChecked(True)
         diff = self.page == DIFFERENCE
-        self.info.setVisible(not diff)
+        field = self.page == WAVEFIELD
+        paired = compare and not diff
+        unresolved = self.host.recovery.items
+        self.pending_label.setVisible(bool(unresolved) and (compare or self.page in (REGION, DIAGNOSTIC)))
+        if unresolved:
+            self.pending_label.setText(f"{len(unresolved)} 份待恢复，请核对基准")
+            self.pending_label.setToolTip("\n".join(m.entry.label() for m in unresolved))
+            self.pending_label.setStyleSheet(f"color:{style.WARN}")
+        self.diff_tab.setVisible(compare and self.has_difference)
+        self.correlation_tab.setVisible(compare)
+        if self.wavefield is not None and not paired:
+            if self.wavefield.pair_view is not None:
+                self.wavefield.pair_view.leave()
+            self.wavefield.pair_controls.hide()
+        if not field and self.wavefield is not None and self.output.currentWidget() is self.wavefield:
+            self.wavefield.cancel()
+            self.output.setCurrentWidget(self.message)
+        if self.wavefield is not None:
+            self.wavefield.tools.setVisible(self.transform_tab.isChecked())
+            self.wavefield.parameters.setVisible(field and not paired)
+        self._prepare_result()
+        self.range_bar.configure(self, measure=self.page == MEASURE, difference=diff, paired=paired,
+                                 bands=spectra and self.kind == BANDS)
         # 先腾出上一页的空间，再显示新工具栏，避免两个工具栏同时撑大窗口。
         if self.difference is not None and not diff:
             self.difference.footer.hide()
             self.difference.controls.hide()
-        self.source.setVisible(not diff and self.source.count() > 1)
-        self.single_name.setVisible(not diff and self.source.count() == 1)
+        self.source.setVisible(not diff and (paired or self.source.count() > 1))
+        self.single_name.setVisible(not compare and self.source.count() == 1)
         if self.source.count() == 1:
             self.single_name.setText(self.source_names[0])
-        self.source_label.setVisible(not diff and self.source.count() > 1)
-        self.source_label.setText("基准数据" if self.page == REGION else "当前数据")
+        self.source_label.setVisible(not compare and (self.source.count() > 1 or quality and self.diagnostic.paired))
+        self.source_label.setText("A 基准" if quality and self.diagnostic.paired else
+                                  "基准数据" if self.page == REGION or paired else "当前数据")
+        self.figure_button.setEnabled(False)
         if diff:
+            self._arrange_readings()
             self.cycle.hide()
             self._show_difference()
             return
-        self.toolbar.setDirection(QtWidgets.QBoxLayout.LeftToRight)
-        self.body.setCurrentIndex(0)
+        if not paired:
+            self.body.setCurrentIndex(0)
         i = self.source.currentIndex()
         ds = self.host.datasets[i]
         v = ds.vol
-        spectra = self.page == SPECTRUM
         switching = self._loaded is not None and i != self._loaded[0]
         aligned = (self._loaded is not None and self.compatible(v)
                    and (switching or not self.navigation.following))
         mode = self.mode if aligned else ds.mode
-        if spectra and mode == "time":
-            mode = "shot"
+        mode = self._analysis_mode(mode)
         self._watch = self._workspace_position(ds)
         position = self.navigation.bind(ds, mode, keep=switching and aligned,
                                         can_apply=mode in self.host.compare_plan().modes)
@@ -860,55 +1327,92 @@ class AnalysisDialog(QtWidgets.QDialog):
             if not preserve:
                 self.trace = ds.pos["shot" if mode == "recv" else "recv"]
                 rows, cols = v.slice_view(mode, position).shape
-                self.set_bounds((0, cols-1, 0, rows-1), (cols, rows))
+                self._windows = {}
+                self._full_box = (0, cols-1, 0, rows-1)
+                for j, widget in enumerate(self.bounds):
+                    with QtCore.QSignalBlocker(widget):
+                        widget.setRange(0, (cols, rows)[j//2]-1)
             self.source.setToolTip(ds.hint)
             self.labels = ("炮号" if mode == "recv" else "道号", "炮号" if mode == "time" else "采样点")
             self.yname.setText(self.labels[1])
             self._drawn = None
         self._load_slice(position)
+        self.section.time_axis(self.labels, v.dt if self._time_known() else None,
+                               in_seconds=spectra and self.kind == TIME_FREQ)
         self._color_section()
         wave = self.section.wave
-        if wave and self.kind == FK:
+        if wave and self.kind in (FK, FX, BANDS):
             self.kinds.button(AMPLITUDE).setChecked(True)
-        self.kinds.button(FK).setEnabled(not wave)
-        for btn in self.kinds.buttons():
-            btn.setVisible(spectra and btn.isEnabled())
-        measure = self.page == MEASURE
-        for btn in self.methods.buttons():
-            btn.setVisible(not spectra)
-        self.reset.setText("清除测点" if measure else "恢复全范围")
-        self.reset.setAccessibleName(self.reset.text())
+        self.box = self._windows.get(self._window_key(), self._full_box)
+        for method in (FX, FK, BANDS):
+            self.kinds.button(method).setEnabled(not wave)
+            self.kinds.button(method).setVisible(spectra and not wave)
+        self.links.bind(self.kind if spectra and not wave else None)
+        self.per_trace.setVisible(spectra and self.kind == FX)
+        if spectra and self.kind == BANDS:
+            if self.band_grid is None:
+                from .band_view import BandGrid
+                self.band_grid = BandGrid(self)
+                self.body.addWidget(self.band_grid)
+            self.band_grid.bind()
+            self.body.setCurrentWidget(self.band_grid)
         self.heading.setText("原始波形" if wave else "原始剖面")
         self.select.setChecked(False)
-        self.select.setVisible(spectra)
-        self.range_bar.setVisible(not measure)
+        self.heading.setVisible(self.source.count() == 1 and not (quality and self.diagnostic.paired))
         self.scope.setVisible(spectra and self.kind == AMPLITUDE and not wave)
-        self.length.setVisible(spectra and self.kind == TIME_FREQ)
-        self.db.setVisible(spectra and self.kind != AMPLITUDE)
-        multiple = spectra and self.source.count() > 1
+        self._time_frequency_controls()
+        self.db.setVisible(spectra and self.kind in (TIME_FREQ, FK, FX))
+        multiple = (spectra or (field and not paired) or (quality and not self.diagnostic.paired)) and self.source.count() > 1
         self.cycle.setVisible(multiple)
         if multiple:
             self.cycle.setText(f" 下一份   {i+1}/{self.source.count()}")
             # QAbstractButton.setText resets the shortcut when the counter changes.
             self.cycle.setShortcut("Ctrl+Tab")
-        self.overlay.setVisible(multiple and self.kind == AMPLITUDE)
-        self.shared.setVisible(multiple and self.kind != AMPLITUDE)
+        self.overlay.setVisible(spectra and multiple and self.kind == AMPLITUDE)
+        self.shared.setVisible(spectra and multiple and (self.kind in (TIME_FREQ, FK)
+                              or (self.kind == FX and not self.per_trace.isChecked())))
+        self.signal_options.setVisible(spectra and not self.auto_signal and not
+                                       (self.kind == AMPLITUDE and wave and not multiple))
+        self.signal_parameter.setText(("叠加显示" if wave else "分析范围") if self.kind == AMPLITUDE
+                                      else "时频方法" if self.kind == TIME_FREQ else "动态范围")
         self.xname.setText(self.labels[0])
         self.xname.setVisible(not wave)
         self.bounds[0].setVisible(not wave)
         for w in (self.xdash, self.bounds[1]):
             w.setVisible(not wave and not self.single)
-        self.section.navigation(spectra, self.single, self.page == REGION)
+        self.section.navigation(spectra, self.single, self.page in (REGION, WAVEFIELD, DIAGNOSTIC) and not paired,
+                                trace_pick=paired or (spectra and self.kind == FX))
+        if quality:
+            for widget in (self.readout, self.summary, self.detail):
+                widget.hide()
+            self.output.setCurrentWidget(self.diagnostic)
+            self.diagnostic.bind()
+        if field:
+            if self.wavefield is None:
+                self._add_field()
+            for widget in (self.readout, self.summary, self.detail):
+                widget.hide()
+            self.output.setCurrentWidget(self.wavefield)
+            self.wavefield.bind(self._comparison_pair[1] if self._comparison_pair else None)
+            self._comparison_pair = None
+        if self.auto_signal and self.autocorr is None:
+            self._add_autocorrelation()
+        self._arrange_readings()
         self.restore_fields()
         self.selection_mode()
         self.schedule()
 
-    def set_bounds(self, bounds, shape=None):
+    def _window_key(self):
+        # The active trace follows the user. Only a tool's own gate can trim it.
+        if self.page == SPECTRUM:
+            return SPECTRA_TAB, self.kind, self.single
+        return self.pages.checkedId(), self.page
+
+    def set_bounds(self, bounds):
         self.box = bounds
-        for i, (w, v) in enumerate(zip(self.bounds, bounds)):
+        self._windows[self._window_key()] = bounds
+        for w, v in zip(self.bounds, bounds):
             with QtCore.QSignalBlocker(w):
-                if shape:
-                    w.setRange(0, shape[i//2]-1)
                 w.setValue(v)
 
     def restore_fields(self):
@@ -931,9 +1435,16 @@ class AnalysisDialog(QtWidgets.QDialog):
 
     def selection_mode(self, *_):
         active = self.select.isChecked()
-        self.section.selecting = active
-        self.section.default_cursor = Qt.CrossCursor if active or self.page != SPECTRUM else Qt.ArrowCursor
-        self.section.viewport().setCursor(self.section.default_cursor)
+        sections = [self.section]
+        if self.page == WAVEFIELD and self.section.trace_pick and self.wavefield.pair_view is not None:
+            sections.append(self.wavefield.pair_view.other)
+        for section in sections:
+            section.selecting = active
+            section.default_cursor = (Qt.CrossCursor if active or self.page == MEASURE
+                                      else Qt.ArrowCursor)
+            section.viewport().setCursor(section.default_cursor)
+        if self.band_grid is not None:
+            self.band_grid.selecting(active)
         self.select.setText("框选中" if active else "框选")
         self._selection_hint()
 
@@ -955,12 +1466,24 @@ class AnalysisDialog(QtWidgets.QDialog):
                 msg = count if self.single else f"{x1-x0+1} {unit} × {count}"
                 if self.mode == "time":
                     msg = f"{x1-x0+1} 道 × {y1-y0+1} 炮"
-            elif self.page == REGION:
-                msg = "拖动框选范围"
+            elif self.page in (REGION, WAVEFIELD, DIAGNOSTIC):
+                msg = "全范围"
             elif self.kind == FK or self.section.wave or not self.single:
                 msg = "全范围"
             else:
                 msg = "拖动选道"
+            if self.mode != "time" and self._time_known():
+                scale = self.vol.dt*1000
+                duration = f"{y0*scale:g}–{y1*scale:g} ms"
+                if limited and not self.select.isChecked():
+                    msg += " · " + duration
+                for i, y in ((2, y0), (3, y1)):
+                    self.bounds[i].setToolTip(f"采样点 {y} · {y*scale:g} ms")
+            else:
+                for field in self.bounds[2:]:
+                    field.setToolTip("")
+        if self.page != MEASURE:
+            self.range_bar.update_range(self, limited, msg)
         if self.instructions.full_text() != msg:
             self.instructions.setText(msg)
 
@@ -977,7 +1500,9 @@ class AnalysisDialog(QtWidgets.QDialog):
                 self.points = []
             self.points.append(pos)
             self.schedule()
-        elif self.page == SPECTRUM and self.kind != FK:
+        elif self.page == SPECTRUM and self.kind == FX:
+            self.links.select_trace(pos[0])
+        elif self.page == SPECTRUM and self.kind not in (FK, BANDS):
             if self.trace == pos[0] and self.single:
                 return
             self.trace = pos[0]
@@ -998,13 +1523,30 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.set_bounds(bounds)
         self.schedule()
 
-    def select_region(self, bounds):
-        self.set_bounds(bounds)
+    def _draft_region(self, bounds):
+        if self.page not in (SPECTRUM, WAVEFIELD, DIAGNOSTIC):
+            return
+        self._set_region(bounds)
+        self.restore_fields()
+        self.schedule()
+
+    def _set_region(self, bounds):
         a, b, _, _ = bounds
         self.trace = (a+b)//2
         if self.page == SPECTRUM and self.kind == AMPLITUDE:
             with QtCore.QSignalBlocker(self.scope):
                 self.scope.setCurrentIndex(int(b > a))
+        self.set_bounds(bounds)
+
+    def select_region(self, bounds):
+        if self.live_field_region and self.wavefield.paired:
+            # The drag already updated both sections. Avoid rebinding the pair
+            # and losing a complete frame when the last mouse position matches.
+            self.select.setChecked(False)
+            if bounds != self.selection:
+                self._draft_region(bounds)
+            return
+        self._set_region(bounds)
         self.configure()
 
     def _mark_selection(self):
@@ -1016,8 +1558,9 @@ class AnalysisDialog(QtWidgets.QDialog):
         window = None if self.page == MEASURE else bounds
         if self.single and bounds[2:] == (0, self.section.rows-1):
             window = None
+        linked_trace = self.page == SPECTRUM and self.kind == FX
         self.section.mark(window,
-                          self.trace if self.single else None,
+                          self.trace if self.single or linked_trace else None,
                           self.points if self.page == MEASURE else [])
 
     def schedule(self, *_):
@@ -1026,73 +1569,248 @@ class AnalysisDialog(QtWidgets.QDialog):
             self._load_slice(self.index.value())
             self._color_section()
         self._mark_selection()
-        caption = "导出频谱" if self.page == SPECTRUM else "复制结果"
+        if self.section_drag is None:
+            self._cancel_region()
+        caption = {MEASURE: "导出测量", REGION: "导出统计"}.get(self.page, "导出频谱")
+        if self.page == SPECTRUM:
+            caption = ("导出频谱", "导出时频图", "导出 f-k 谱", "导出自相关", "导出 f-x 谱", "导出分频")[self.kind]
+        if self.page == WAVEFIELD:
+            self.wavefield.invalidate()
+            caption = ("导出时移" if self.wavefield.paired else
+                       "导出属性" if self.wavefield.attributes else "导出变换")
+        if self.morlet_omega is not None:
+            self._enable_outputs(False)
+        if self.page == DIAGNOSTIC:
+            from .diagnostic_panel import SHOTS
+            caption = "导出曲线" if self.diagnostic.kind == SHOTS else "导出分布图"
+            self._enable_outputs(False)
         if self.action.text() != caption:
             self.action.setText(caption)
         self.feedback_timer.stop()
-        self.feedback.clear()
+        self.open_folder.hide()
+        if self.section_drag is None:
+            self.feedback.clear()
         self.generation += 1
-        if not self.timer.isActive():
+        if self.live_field_region or (self.page in (SPECTRUM, DIAGNOSTIC) and self.section.drag is not None):
+            delay = 45 if self.transform_tab.isChecked() else 25
+            if not self.timer.isActive() or self.timer.remainingTime() > delay:
+                self.timer.start(delay)
+        elif self.page == WAVEFIELD or not self.timer.isActive():
             self.timer.start(90)
 
+    def _show_pending_region(self):
+        if self._roi_pending and self.section.drag is None:
+            self.feedback.setText("正在更新选区…")
+
+    def _cancel_region(self):
+        if self._roi_pending:
+            self._region_notice.stop()
+            self.feedback.clear()
+            self.roi_worker.cancel()
+            self._roi_pending = False
+
+    def _queue_region(self):
+        bounds, generation = self.selection, self.generation
+        regions, skipped = self._regions_at(self._drawn)
+        self._roi_pending = True
+        if self.section.drag is None:
+            self._enable_outputs(False)
+            self._region_notice.start()
+
+        def publish(result):
+            current = self.generation == generation
+            if current:
+                self._roi_pending = False
+                self._region_notice.stop()
+                if self.section.drag is None:
+                    self.feedback.clear()
+            if not current and self.section.drag is None:
+                return
+            if isinstance(result, Exception):
+                if current and self.section.drag is None:
+                    self.show_message(str(result) or "计算失败，请缩小选区。")
+                return
+            self.refresh((regions, skipped, result), drawn_bounds=bounds)
+            if not current or self.section.drag is not None:
+                self._ready_generation = -1
+                self.feedback.setText("预览" if current else "正在更新选区…")
+
+        self.roi_worker.submit(self._spectrum_work(regions), publish)
+
     def _finish_adjustment(self):
+        if self.page == DIAGNOSTIC:
+            self.refresh()
+            return
+        if self.page == WAVEFIELD:
+            self.timer.stop()
+            self._cancel_region()
+            if self.wavefield.paired and (self.wavefield.pending or self.wavefield.commit_gate()):
+                return
+            if not self.wavefield.release_radon() and self._ready_generation != self.generation:
+                self.wavefield.compute()
+            return
+        if self.page == SPECTRUM:
+            self.timer.stop()
+            self.feedback.clear()
+            self._cancel_region()
+            regions, _ = self._regions_at(self._drawn)
+            if (self._spectra and self._spectra[0][:4] == (self.kind, self.mode, self._drawn, self.selection)
+                    and tuple(regions) == self._spectra[0][4]):
+                self.refresh()
+            elif sum(a.size for a in regions.values()) >= 300_000:
+                self._queue_region()
+            else:
+                self.refresh()
+            return
         if self.timer.isActive() and self.page != DIFFERENCE:
             self.refresh()
 
     def _mark_ready(self):
+        if self.page == SPECTRUM and self.section.drag is not None:
+            self._ready_generation = -1
+            return
         self._ready_generation = self.generation
-        if not self.action.isEnabled():
-            self.action.setEnabled(True)
+        self._enable_outputs(True)
+
+    def _enable_outputs(self, ready):
+        self.action.setEnabled(ready)
+        # The studio edits seismic sections. Processed maps, curves and tables
+        # remain available on the adjacent export / copy button.
+        diff = self.page == DIFFERENCE
+        supported = diff or (not self.section.wave and self.source.currentIndex() in self.host.render_slots())
+        self.figure_button.setEnabled(ready and supported)
+        if not supported:
+            tip = "科研绘图需要二维剖面。当前波形的分析结果可直接导出。"
+        elif diff:
+            tip = "绘制两幅原始剖面和差值，沿用当前顺序、视野和色限。"
+        elif self.page == WAVEFIELD and self.wavefield.paired:
+            tip = "按共同选区绘制 A、B 两幅原始剖面。互相关图和逐道时移请用「导出时移」。"
+        else:
+            tip = "在科研绘图中排版当前切片的原始剖面，优先采用框选范围。分析结果可用右侧按钮保存。"
+        self.figure_button.setToolTip(tip)
+        self.figure_button.setAccessibleDescription(tip)
 
     def ensure_result(self):
         """Flush pending edits before using a result, even from the export menu."""
+        if self._sampling != self._sampling_signature():
+            self.sync_display()
+            return False
+        if self._roi_pending or self.section_drag is not None:
+            return False
         if self._scrubbing:
             self._navigate()
-        if self.page == DIFFERENCE:
-            return self.action.isEnabled() and self.difference.delta is not None
-        if self.timer.isActive():
+        if self.page != DIFFERENCE and self.timer.isActive():
             self.refresh()
-        return self.action.isEnabled() and self._ready_generation == self.generation
+        return self.result_current()
+
+    def result_current(self):
+        """Read-only guard shared by file, clipboard and studio exports."""
+        if (self._scrubbing or self._roi_pending or self.section_drag is not None
+                or self._sampling != self._sampling_signature() or not self.action.isEnabled()):
+            return False
+        if self.page == DIFFERENCE:
+            pair = self.difference
+            return (pair is not None and pair.delta is not None
+                    and pair.position == self.index.value() and pair._state == pair._signature())
+        if self.page == DIAGNOSTIC and self.diagnostic.previewing:
+            return False
+        return (self._ready_generation == self.generation and self._drawn == self.index.value()
+                and not self.timer.isActive())
+
+    def exported(self, path):
+        self._export_folder = path.parent
+        self.open_folder.setToolTip(str(path))
+        self.notify_success("已导出")
+        self.open_folder.show()
+        self.feedback_timer.start(5500)
+
+    def _show_export_folder(self):
+        url = QtCore.QUrl.fromLocalFile(str(self._export_folder))
+        if not QtGui.QDesktopServices.openUrl(url):
+            QtWidgets.QMessageBox.information(self, "导出位置", str(self._export_folder))
 
     def notify_success(self, message):
+        self.open_folder.hide()
         self.feedback.setText(message)
-        self.feedback_timer.start()
+        self.feedback_timer.start(1600)
 
     def _regions_at(self, position):
         a, b, c, d = self.selection
         i = self.source.currentIndex()
         regions = {i: self.vol.slice_view(self.mode, position)[c:d+1, a:b+1]}
-        skipped = []
+        skipped = {}
         compare = self.overlay if self.kind == AMPLITUDE else self.shared
-        if self.page == REGION or compare.isChecked():
+        if self.page == REGION or (not self.auto_signal and self.kind != BANDS
+                                  and not (self.kind == FX and self.per_trace.isChecked()) and compare.isChecked()):
             for j, other in enumerate(self.host.datasets):
                 if j == i:
                     continue
-                if not self.compatible(other.vol):
-                    skipped.append(str(j+1))
+                reason = grid_mismatch(self.vol, other.vol, operation="联合分析")
+                if reason:
+                    skipped[str(j+1)] = f"数据 {j+1} · {other.display_name}  {reason}"
                     continue
                 plane = other.vol.slice_view(self.mode, position)
                 regions[j] = plane[c:d+1, a:b+1]
-        if self.page == SPECTRUM:
+        if self.page in (SPECTRUM, REGION):
+            # The reference changes the comparison, never the source order.
             regions = dict(sorted(regions.items()))
         return regions, skipped
 
     def _time_known(self):
-        v = self.vol
-        return v.dt > 0 and np.isfinite(v.dt) and v.meta.get("time_known", True)
+        return calibration.step(self.vol, "time") is not None
 
     def _spectrum_work(self, regions):
+        if self.auto_signal:
+            trace = regions[self.source.currentIndex()][:, 0]
+            return lambda check: calc.autocorrelation(trace, check)
         return spectrum_work(regions, self.vol.dt if self._time_known() else 1.,
                              amplitude=self.kind == AMPLITUDE, time_frequency=self.kind == TIME_FREQ,
                              start=self.selection[2], length=self.length.currentData(),
-                             spacing=calc.spacing(self.vol, self.mode))
+                             morlet_omega=self.morlet_omega,
+                             fx_start=self.selection[0] if self.kind == FX else None,
+                             per_trace=self.per_trace.isChecked(),
+                             edges=self.band_grid.edges if self.kind == BANDS else None,
+                             spacing=calibration.axes(self.vol, self.mode)[0])
 
-    def refresh(self, prepared=None):
-        self.timer.stop()
+    def refresh(self, prepared=None, *, drawn_bounds=None):
+        if self._check_sampling():
+            self.configure()
+            prepared = drawn_bounds = None
+        if drawn_bounds is None:
+            self.timer.stop()
         if self.page == DIFFERENCE:
             self.difference.sync()
             return
-        if self.section.drag is not None:
+        if self.page == DIAGNOSTIC:
+            from .diagnostic_panel import SHOTS
+            if self.section_drag is not None:
+                if self.diagnostic.kind == SHOTS:
+                    self.feedback.setText("松开后逐炮计算")
+                else:
+                    self.diagnostic.preview_current()
+                return
+            self.feedback.clear()
+            self.diagnostic.compute()
+            return
+        if self.page == WAVEFIELD:
+            if self.live_field_region:
+                self.wavefield.preview_region()
+            else:
+                self.wavefield.compute()
+            return
+        if (prepared is None and self.page == SPECTRUM and
+                (self.morlet_omega is not None or self.kind in (FX, BANDS))):
+            # CWT work scales with output pixels, not just input sample count.
+            # Switching between already aligned sources can reuse the whole bank.
+            regions, _ = self._regions_at(self._drawn)
+            key = self._spectrum_key(self.selection, regions, calibration.axes(self.vol, self.mode)[0])
+            if self._spectra is None or self._spectra[0] != key:
+                self._queue_region()
+                return
+        if self.section.drag is not None and prepared is None:
+            if self.page == SPECTRUM:
+                self._queue_region()
+                return
             a, b, c, d = self.selection
             # Don't start a modal progress dialog while the plot owns the mouse.
             if (b-a+1)*(d-c+1)*len(self.host.datasets) >= 300_000:
@@ -1101,14 +1819,14 @@ class AnalysisDialog(QtWidgets.QDialog):
                 return
         if self.feedback.text() == "松开后更新结果":
             self.feedback.clear()
-        self.readout.setVisible(self.page == SPECTRUM)
+        self.readout.setVisible(self.page == SPECTRUM and not self.auto_signal)
         self.detail.setVisible(self.page != SPECTRUM)
-        self.summary.setVisible(self.page != SPECTRUM or self.kind != AMPLITUDE)
+        self.summary.setVisible(self.page != SPECTRUM or self.kind in (TIME_FREQ, FK, FX))
         self.summary.clear()
         self.detail.clear()
         self.info.clear()
         v = self.vol
-        spacing = calc.spacing(v, self.mode)
+        spacing = calibration.axes(v, self.mode)[0]
         known = self._time_known()
         self.dt = v.dt if known else 1.
         self.unit = "Hz" if known else "周/采样"
@@ -1116,7 +1834,7 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.info.setText(f"原始采样    ·    Δt {self.dt*1000:g} ms" if self.unit == "Hz" else "按采样索引")
             if not self.section.wave:
                 self.info.setText(self.info.text() +
-                                  (f"    ·    Δx {spacing[0]:g} m" if spacing else "    ·    空间按索引"))
+                                  (f"    ·    Δx {spacing:g} m" if spacing else "    ·    空间按索引"))
         else:
             self.info.setText("时间切片    ·    原始采样")
         self.info.setToolTip("物理量按主工作区标尺计算")
@@ -1124,7 +1842,8 @@ class AnalysisDialog(QtWidgets.QDialog):
             if self.page == MEASURE:
                 self.measure()
             else:
-                a, b, c, d = self.selection
+                self._displayed_bounds = drawn_bounds or self.selection
+                a, b, c, d = self._displayed_bounds
                 i = self.source.currentIndex()
                 if prepared is None:
                     self.regions, skipped = self._regions_at(self._drawn)
@@ -1133,6 +1852,7 @@ class AnalysisDialog(QtWidgets.QDialog):
                     self.regions, skipped, result = prepared
                 if skipped:
                     self.info.setText(self.info.text() + "    ·    网格不匹配，跳过数据 " + "、".join(skipped))
+                    self.info.setToolTip(self.info.toolTip() + "\n" + "\n".join(skipped.values()))
                 self.caption = (f"数据 {i+1}    {self.slice_label.text()} = {self._drawn}    "
                                 f"{self.labels[0]} {a}–{b}    {self.labels[1]} {c}–{d}")
                 if self.page == REGION:
@@ -1143,11 +1863,19 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.show_message(str(exc) or "计算已取消或内存不足，请缩小选区。")
 
     def show_message(self, msg):
+        if self.page == SPECTRUM:
+            self.links.invalidate()
+            if self.kind == BANDS and self.band_grid:
+                self.band_grid.notice(msg)
+        self.summary.clear()
+        self.detail.clear()
         self.readout.hide()
         self.readout.key = None
         self.output.setCurrentWidget(self.message)
+        if self.auto_signal and self.autocorr is not None:
+            self.autocorr.reading.clear()
         self.message.setText(msg)
-        self.action.setEnabled(False)
+        self._enable_outputs(False)
 
     def compute(self, work):
         if sum(v.size for v in self.regions.values()) < 300_000:
@@ -1159,11 +1887,19 @@ class AnalysisDialog(QtWidgets.QDialog):
             raise tasks.Cancelled()
         return result
 
+    def _spectrum_key(self, bounds, regions, spacing):
+        dt = self.vol.dt if self._time_known() else 1.
+        method = ("morlet", self.morlet_omega) if self.morlet_omega else self.length.currentData()
+        if self.kind == FX:
+            method = self.per_trace.isChecked()
+        elif self.kind == BANDS:
+            method = self.band_grid.edges
+        return self.kind, self.mode, self._drawn, bounds, tuple(regions), method, dt, spacing
+
     def spectral_result(self, spacing, prepared):
         # Keep just the current selection. Switching between aligned sources
         # reuses its transforms and their common reference.
-        key = (self.kind, self.mode, self._drawn, self.selection, tuple(self.regions),
-               self.length.currentData(), self.dt, spacing)
+        key = self._spectrum_key(self._displayed_bounds, self.regions, spacing)
         if prepared is not None:
             self._spectra = key, prepared
         elif self._spectra is None or self._spectra[0] != key:
@@ -1174,6 +1910,21 @@ class AnalysisDialog(QtWidgets.QDialog):
         dt, unit = self.dt, self.unit
         active = self.source.currentIndex()
         regions = self.regions
+        if self.kind == BANDS:
+            self.band_grid.display(self.spectral_result(spacing, prepared)[0])
+            self.caption = "频带分解 · " + self.caption
+            self._mark_ready()
+            return
+        if self.auto_signal:
+            result = self.spectral_result(spacing, prepared)
+            self.autocorr.display(result, section[:, 0], self._displayed_bounds[2],
+                                  self.dt*1000 if self._time_known() else None,
+                                  moving=self.section.drag is not None or self._scrubbing)
+            self.info.setText(self.info.text()+"    ·    去均值，零延迟归一化")
+            self.caption = "单道自相关    ·    "+self.caption
+            self.output.setCurrentWidget(self.autocorr)
+            self._mark_ready()
+            return
         if self.kind == AMPLITUDE:
             lines = self.spectral_result(spacing, prepared)
             self.spectrum.curves(lines, unit, self.short_names, active)
@@ -1192,9 +1943,20 @@ class AnalysisDialog(QtWidgets.QDialog):
             multi = len(specs) > 1
             if time_frequency:
                 axis = ("时间", "s") if unit == "Hz" else ("采样点", "")
-                name = "时频图"
-                summary = f"{self.labels[0]} {self.trace}    ·    {round(1/(dt*spec.freq[1]))} 点 Hann 窗"
-                detail = "逐窗去均值，横轴为窗中心"
+                name = "Morlet CWT" if self.morlet_omega else "STFT"
+                summary = f"{self.labels[0]} {self._displayed_bounds[0]}    ·    "
+                if self.morlet_omega:
+                    summary += (f"ω₀ {self.morlet_omega}    ·    {spec.freq[0]:.3g}–{spec.freq[-1]:.4g} {unit}"
+                                "    ·    留意边缘效应")
+                    detail = "选区去均值，复 Morlet 小波。距边界小于 √2 倍尺度的读数标记为边缘。"
+                else:
+                    summary += f"{round(1/(dt*spec.freq[1]))} 点 Hann 窗"
+                    detail = "逐窗去均值，横轴为窗中心"
+            elif self.kind == FX:
+                name = "f-x 谱"
+                axis = (self.labels[0], "")
+                summary = f"{len(spec.x)} 道  ·  " + ("逐道峰值 0 dB" if self.per_trace.isChecked() else "点击频谱定位道")
+                detail = "逐道去均值，Hann 窗，沿时间轴计算单边振幅谱"
             else:
                 name = "f-k 谱"
                 k_unit = "1/m" if spacing else ("周/炮" if self.mode == "recv" else "周/道")
@@ -1208,7 +1970,10 @@ class AnalysisDialog(QtWidgets.QDialog):
             names = [self.short_names[i] for i in regions]
             axes = f"频率 · {axis[0]}"
             self.spectrum.heat(specs, names, current, axis, unit, self.db.currentData())
-            if multi:
+            normalized = self.kind == FX and self.per_trace.isChecked()
+            if normalized:
+                detail += "    ·    逐道峰值归一化"
+            elif multi:
                 self.caption += "    ·    共同峰值 0 dB"
                 detail += "    ·    共同峰值 0 dB"
             else:
@@ -1222,9 +1987,11 @@ class AnalysisDialog(QtWidgets.QDialog):
         if self.kind == AMPLITUDE:
             self.info.setText(self.info.text() + f"    ·    Δf {1/(len(section)*dt):.4g} {unit}")
         else:
-            self.info.setText(self.info.text() + ("    ·    共同峰值 0 dB" if multi else "    ·    本图峰值 0 dB"))
+            self.info.setText(self.info.text() + ("    ·    逐道峰值 0 dB" if normalized else
+                                            "    ·    共同峰值 0 dB" if multi else "    ·    本图峰值 0 dB"))
         self.caption = name + "    " + self.caption
         self.output.setCurrentWidget(self.spectrum)
+        self.links.rendered()
         self._mark_ready()
 
     def measure(self):
@@ -1240,61 +2007,28 @@ class AnalysisDialog(QtWidgets.QDialog):
         self.show_table(["测量项", "结果"], [values])
         self.summary.hide()
         self.detail.setText("距离与时间取绝对差" if calc.spacing(self.vol, self.mode)
-                            else "标尺不完整，仅报告索引差。")
+                            else "按各轴可用单位显示差值")
 
     def statistics(self, results=None):
         regions = self.regions
         ref = self.source.currentIndex()
         if results is None:
             results = self.compute(statistics_work(regions, ref))
-        self.caption = self.caption.replace(f"数据 {ref+1}    ", "", 1)
-        self.show_table(["统计项"]+[self.names[k] for k in regions], results, list(regions))
+        self._stats_by_volume = {id(self.host.datasets[i].vol): row
+                                 for i, row in zip(regions, results)}
+        self.caption = "基准 · " + self.caption
+        headers = [("基准 · " if k == ref else "") + self.names[k] for k in regions]
+        self.show_table(["统计项"] + headers, results, list(regions), ref)
         self.summary.setText(self.caption)
         self.detail.hide()
 
-    def show_table(self, headers, data, indices=()):
+    def show_table(self, headers, data, indices=(), ref=None):
         self.output.setCurrentWidget(self.table)
-        keys = list(dict.fromkeys(k for column in data for k in column))
-        # Keep row selection and scroll position as the ROI moves.
-        if self.table.columnCount() != len(headers):
-            self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        self.table.horizontalHeader().setTextElideMode(Qt.ElideMiddle)
-        for col, name in enumerate(headers):
-            header = self.table.horizontalHeaderItem(col)
-            if col and not indices:
-                header.setForeground(QtGui.QColor(style.TEXT_DIM))
-                header.setToolTip("")
-            if col and indices:
-                index = indices[col-1]
-                header.setForeground(QtGui.QColor(style.SCREEN_LINES[index]))
-                header.setToolTip(self.host.datasets[index].hint)
-        if self.table.rowCount() != len(keys):
-            self.table.setRowCount(len(keys))
-        lines = [self.caption, "\t".join(headers)]
-        for row, key in enumerate(keys):
-            cells = [key]+[text(values.get(key)) for values in data]
-            for col, val in enumerate(cells):
-                item = self.table.item(row, col)
-                if item is None:
-                    item = QtWidgets.QTableWidgetItem()
-                    self.table.setItem(row, col, item)
-                if item.text() != val:
-                    item.setText(val)
-                if col == 0:
-                    item.setToolTip("")
-                    if key == "能量":
-                        item.setToolTip("有效采样的振幅平方和")
-                    elif key in ("相关系数", "相对误差"):
-                        item.setToolTip("以首列数据为基准，使用共同有效点计算" +
-                                        ("相对 L2 误差" if key == "相对误差" else "相关系数"))
-                if col:
-                    item.setTextAlignment((Qt.AlignRight if indices else Qt.AlignCenter) | Qt.AlignVCenter)
-                accent = key in ("RMS", "相关系数", "相对误差", "视速度") and val != "—"
-                item.setForeground(QtGui.QColor(style.ACCENT if accent else
-                                               style.TEXT if col and val != "—" else style.TEXT_DIM))
-            lines.append("\t".join(cells))
-        self.clipboard_text = "\n".join(lines)
+        self.table_headers = headers
+        hints = [self.host.datasets[k].hint for k in indices]
+        self.table.display(headers, data, indices, ref, hints)
+        rows = ["\t".join(headers), *("\t".join(row) for row in self.table.export_rows)]
+        self.clipboard_text = "\n".join([self.caption, *rows])
         self._mark_ready()
 
     def _difference_ready(self, ready):
@@ -1303,32 +2037,86 @@ class AnalysisDialog(QtWidgets.QDialog):
             self.feedback.clear()
             if self.action.text() != "导出差值":
                 self.action.setText("导出差值")
-            self.action.setEnabled(ready)
+            self._enable_outputs(ready)
 
     def _export_menu(self):
         from .analysis_export import save
+        from .analysis_png import png_option
         self.menu.clear()
-        if self.page == SPECTRUM:
-            data = ("振幅数据 · CSV", "csv") if self.kind == AMPLITUDE else ("频谱矩阵与坐标 · NPY + JSON", "npy")
-            choices = [("频谱图 · PNG", "png"), ("矢量图 · SVG", "svg"), data]
+        only = ("仅分析结果 · PNG", "result")
+        marked = ("带标记的组合图 · PNG", "marked")
+        if self.page == DIAGNOSTIC:
+            from .diagnostic_panel import SHOTS
+            if self.diagnostic.kind == SHOTS:
+                choices = [("误差与相关曲线 · PNG", "png"), ("逐炮指标 · CSV", "csv")]
+            else:
+                choices = [("剖面与分布图 · PNG", "png"), only, ("矩阵与坐标 · NPY + JSON", "npy")]
+        elif self.auto_signal:
+            choices = [("波形与自相关 · PNG", "png"), only, marked, ("自相关曲线 · CSV", "csv")]
+        elif self.page == SPECTRUM:
+            svg = ("矢量图 · SVG", "svg")
+            if self.kind == BANDS:
+                choices = [("四图分频对比 · PNG", "png"), ("低中高频分量 · NPY + JSON", "npy")]
+            elif self.kind == AMPLITUDE:
+                choices = [("振幅谱 · PNG", "png"), svg, ("振幅数据 · CSV", "csv"),
+                           ("原始数据与振幅谱 · PNG", "combined")]
+                if self.selection[0] != self.selection[1]:
+                    choices.append(marked)
+            else:
+                title = {TIME_FREQ: "波形与时频图", FK: "剖面与 f-k 谱", FX: "剖面与 f-x 谱"}[self.kind]
+                choices = [(title+" · PNG", "png"), only]
+                if self.kind in (FK, FX):
+                    choices.append(marked)
+                choices.extend([svg, ("频谱矩阵与坐标 · NPY + JSON", "npy")])
+            if self.links.component is not None:
+                choices += [("原始与筛选分量 · PNG", "component"), ("筛选分量 · NPY + JSON", "component_npy")]
         elif self.page == DIFFERENCE:
-            choices = [("保存当前差值图 · PNG", "png"), ("保存三图对比 · PNG", "triple"),
+            choices = [("三图对比 · PNG", "triple"), ("仅差值图 · PNG", "png"),
                        ("导出差值数据 · NPY + JSON", "npy")]
+        elif self.page == WAVEFIELD:
+            title = "三图对比" if self.wavefield.paired else "剖面与结果"
+            choices = [(title+" · PNG", "png"), only, marked]
+            if self.wavefield.attributes:
+                choices.append(("全部瞬时属性（2×2） · PNG", "attributes"))
+            choices.append(("矩阵与坐标 · NPY + JSON", "npy"))
+            if self.wavefield.paired:
+                choices.append(("逐道时移与增益 · CSV", "csv"))
         else:
-            choices = [("复制结果", "copy"), ("带测量线的剖面 · PNG", "png") if self.page == MEASURE
-                       else ("区域统计表 · CSV", "csv")]
+            title = "测量线与结果" if self.page == MEASURE else "区域统计表"
+            choices = [(title+" · PNG", "png"), ("复制结果", "copy")]
+            if self.page == REGION:
+                choices.append(("区域统计表 · CSV", "csv"))
         for label, kind in choices:
             self.menu.addAction(label).triggered.connect(
-                lambda _, k=kind: self.export() if k == "copy" else save(self, k))
-        if self.page == DIFFERENCE or self.source.currentIndex() in self.host.render_slots():
-            self.menu.addSeparator()
-            self.menu.addAction("进入科研绘图…").triggered.connect(self._figure)
+                lambda checked=False, k=kind: self._copy_result() if k == "copy" else save(self, k))
+        self.menu.addSeparator()
+        for key, name in (("bare", "PNG 仅保留图表"), ("theme", "PNG 背景跟随软件主题")):
+            item = self.menu.addAction(name)
+            item.setCheckable(True)
+            item.setChecked(png_option(self, key))
+            item.toggled.connect(lambda enabled, k=key: self._set_png_option(k, enabled))
+
+    def _set_png_option(self, key, enabled):
+        setattr(self, "_png_"+key, enabled)
+        if self.host.tools.persist:
+            self.host._settings.setValue("analysis/png_"+key, enabled)
+
+    def _figure_bounds(self):
+        # Section samples are centered on integers, while the studio takes
+        # pixel edges. A single trace constrains time only, never a 1-column image.
+        x, y = ([v+.5 for v in axis] for axis in self.section.vb.viewRange())
+        a, b, c, e = self.selection
+        if self.single:
+            if (c, e) != (0, self.section.rows-1):
+                y = [c, e+1]
+        elif self.page != MEASURE and self.selection != self._full_box:
+            x, y = [a, b+1], [c, e+1]
+        return x, y
 
     def _figure(self):
-        if not self.ensure_result():
+        if not self.ensure_result() or not self.figure_button.isEnabled():
             return
         diff = self.page == DIFFERENCE
-        view = None
         if diff:
             pair = self.difference
             slots = pair.indices
@@ -1337,17 +2125,26 @@ class AnalysisDialog(QtWidgets.QDialog):
                         original=tuple(map(float, pair.original_levels)),
                         delta=tuple(map(float, pair.bar.levels)))
         else:
-            slots = (self.source.currentIndex(),) if self.page == MEASURE else tuple(self.regions)
+            i = self.source.currentIndex()
+            if self.page == WAVEFIELD and self.wavefield.paired:
+                slots = (i, self.wavefield.target.currentData())
+            elif self.page == DIAGNOSTIC and self.diagnostic.paired:
+                slots = (i, self.diagnostic.target.currentData())
+            elif self.page == REGION or (self.page == SPECTRUM and self.kind == AMPLITUDE):
+                slots = tuple(self.regions)
+            else:
+                slots = (i,)
             mode = self.mode
+            view = dict(bounds=self._figure_bounds(), cmap=self.host._display_settings().cmap,
+                        original=tuple(map(float, self.host._clim)))
         self.host.export_service.open_dialog(analysis=dict(
             slots=slots, position=self.index.value(), mode=mode, difference=diff, analysis_view=view))
 
-    def export(self):
-        if not self.ensure_result():
-            return
-        if self.page in (MEASURE, REGION):
+    def _copy_result(self):
+        if self.ensure_result():
             QtWidgets.QApplication.clipboard().setText(self.clipboard_text)
             self.notify_success("已复制")
-        else:
-            from .analysis_export import save
-            save(self, "png")
+
+    def export(self):
+        from .analysis_export import save
+        save(self, "triple" if self.page == DIFFERENCE else "png")

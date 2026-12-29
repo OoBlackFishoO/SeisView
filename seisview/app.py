@@ -140,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         win.show()
 
     def begin():
+        win.prepare_numerics()
         _LOG.info("工作区就绪 %.0f ms，独立窗口 %s", (time.perf_counter()-_START)*1000,
                   bool(router and router.secondary))
         if splash and not restoring:

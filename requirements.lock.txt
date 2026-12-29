@@ -1,4 +1,4 @@
-# 精确版本 —— 这套组合在 Windows / Python 3.10 上跑通了全部测试（157 用例）。
+# Windows / Python 3.10 测试和打包使用的运行时依赖。
 # 复现环境：pip install -r requirements.lock.txt
 # 升级时**先在这里改一个**，跑完测试再回来更新；不要直接改 requirements.txt 的下界。
 numpy==1.26.4

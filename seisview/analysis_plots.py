@@ -6,8 +6,59 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import render, style, view2d
+from .trace_cursor import TraceCursor, trace_pen
 
 Qt = QtCore.Qt
+
+
+class PlotKey(QtWidgets.QWidget):
+    """Small vector keys for the annotations visible in an analysis plot."""
+
+    def __init__(self, *, right=False):
+        super().__init__()
+        self.right = right
+        self.items = ()
+        font = self.font()
+        font.setPixelSize(12)
+        self.setFont(font)
+        self.setFixedHeight(max(20, self.fontMetrics().height()+2))
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+
+    def set_items(self, *items):
+        if items == self.items:
+            return
+        self.items = items
+        self.setAccessibleName("，".join(text for _, _, text in items))
+        self.update()
+
+    def paintEvent(self, event):
+        widths = [self.fontMetrics().horizontalAdvance(text)+21 for _, _, text in self.items]
+        gap = min(18, max(5, (self.width()-sum(widths))//max(1, len(widths)-1)))
+        x = max(0, self.width()-sum(widths)-gap*(len(widths)-1)) if self.right else 0
+        y = self.height()//2
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            for (symbol, color, text), width in zip(self.items, widths):
+                if x + width > self.width():
+                    break
+                pen = QtGui.QPen(QtGui.QColor(color), 1.6)
+                if symbol == "dash":
+                    pen.setStyle(Qt.DashLine)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                if symbol == "box":
+                    p.drawRect(x+2, y-4, 11, 8)
+                elif symbol in ("point", "ring"):
+                    if symbol == "point":
+                        p.setBrush(pen.color())
+                    p.drawEllipse(QtCore.QPointF(x+7, y), 3.5, 3.5)
+                elif symbol == "trace":
+                    p.drawLine(x+7, y-6, x+7, y+6)
+                else:
+                    p.drawLine(x, y, x+15, y)
+                p.setPen(QtGui.QColor(style.TEXT_DIM))
+                p.drawText(QtCore.QRect(x+20, 0, width-19, self.height()), Qt.AlignVCenter, text)
+                x += width+gap
 
 
 class Plot(pg.PlotWidget):
@@ -35,6 +86,12 @@ class Plot(pg.PlotWidget):
         self.reset()
         self.fit_button.set_home(self.full)
 
+    def fit_image(self, x0, x1, y0, y1, dx, dy):
+        """Limit panning to the cell edges and zooming to a single cell."""
+        self.vb.setLimits(xMin=x0, xMax=x1, yMin=y0, yMax=y1,
+                          minXRange=min(dx, x1-x0), minYRange=min(dy, y1-y0))
+        self.fit(x0, x1, y0, y1)
+
     def reset(self):
         if hasattr(self, "full"):
             x, y = self.full
@@ -48,21 +105,73 @@ class Plot(pg.PlotWidget):
             super().mouseDoubleClickEvent(ev)
 
 
+class HeatmapPlot(Plot):
+    """Keep the view across frames on the same physical axes."""
+    hovered = QtCore.Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._grid = None
+        self.cursors = []
+        for angle in (90, 0):
+            line = pg.InfiniteLine(angle=angle, pen=pg.mkPen((255, 255, 255, 210), width=1))
+            line.setAcceptedMouseButtons(Qt.NoButton)
+            line.setZValue(10)
+            line.hide()
+            self.cursors.append(line)
+            self.addItem(line, ignoreBounds=True)
+
+    def bind_grid(self, key, x, y, dx, dy):
+        # Preview columns may be coarser than the final image. The navigation
+        # bounds always use the full-resolution bin edges.
+        bounds = x[0]-dx/2, x[-1]+dx/2, y[0]-dy/2, y[-1]+dy/2
+        grid = key, bounds, dx, dy
+        if grid != self._grid:
+            self.fit_image(*bounds, dx, dy)
+            self._grid = grid
+
+    def point(self, x, y):
+        for line, value in zip(self.cursors, (x, y)):
+            line.setValue(value)
+            line.show()
+
+    def clear_cursor(self):
+        for line in self.cursors:
+            line.hide()
+        self.hovered.emit(None)
+
+    def leaveEvent(self, ev):
+        self.clear_cursor()
+        super().leaveEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        super().mouseMoveEvent(ev)
+        pos = self.mapToScene(ev.position().toPoint())
+        if ev.buttons() or not self.vb.sceneBoundingRect().contains(pos):
+            self.clear_cursor()
+        else:
+            self.hovered.emit(self.vb.mapSceneToView(pos))
+
+
 class Section(Plot):
     picked = QtCore.Signal(tuple)
     selected = QtCore.Signal(tuple)
+    drafting = QtCore.Signal(tuple)
     adjusted = QtCore.Signal(tuple)
     dragFinished = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
         self.drag = None
+        self._last_drag = None
         self.selecting = False
         self.region = False
+        self.trace_pick = False
         self.locked = False
         self.default_cursor = Qt.ArrowCursor
         self.bounds = None
         self.scrub = False
+        self.trace_cursor = TraceCursor(self, lambda: self._section_grid[1][0])
         self.press = None
 
     def fit(self, x0, x1, y0, y1):
@@ -70,12 +179,23 @@ class Section(Plot):
                           minXRange=1, minYRange=None if self.wave else 1)
         super().fit(x0, x1, y0, y1)
 
-    def navigation(self, locked, scrub, region):
+    def navigation(self, locked, scrub, region, *, trace_pick=False):
         self.region = region
+        self.trace_pick = trace_pick
         if self.locked != locked:
             self.reset()
         self.locked, self.scrub = locked, scrub
         self.vb.setMouseEnabled(x=not locked, y=not locked)
+
+    def time_axis(self, labels, seconds, *, in_seconds=False):
+        """Scale ticks only. Picks, linked ranges and extraction stay in sample indices."""
+        timing = seconds is not None and labels[1] == "采样点"
+        factor = seconds * (1 if in_seconds else 1000) if timing else 1.
+        unit = "时间 (s)" if in_seconds else "时间 (ms)"
+        side = "bottom" if self.wave else "left"
+        self.getAxis("bottom").setScale(factor if self.wave else 1.)
+        self.getAxis("left").setScale(1. if self.wave else factor)
+        self.setLabel(side, unit if timing else labels[1], color=style.TEXT_DIM)
 
     def load(self, face, labels):
         # Keep zoom, selection handles and image items across matching slices.
@@ -105,8 +225,10 @@ class Section(Plot):
         self.box.setBrush(pg.mkBrush(255, 175, 65, 37))
         self.box.setAcceptedMouseButtons(Qt.NoButton)
         self.addItem(self.box, ignoreBounds=True)
-        self.line = pg.InfiniteLine(pen=pg.mkPen("#04A485", width=2))
+        self.line = self.trace_cursor.line
         self.addItem(self.line, ignoreBounds=True)
+        self.trace_gate = pg.PlotCurveItem(pen=trace_pen())
+        self.addItem(self.trace_gate, ignoreBounds=True)
         self.points = self.plot(pen=pg.mkPen("#FFAB38", width=2), symbol="o",
                                 symbolBrush="#FFAB38", symbolPen="#352311", symbolSize=10)
         self.grips = self.plot(pen=None, symbol="s", symbolSize=7,
@@ -124,6 +246,7 @@ class Section(Plot):
         self.box.hide()
         self.grips.setData([], [])
         self.line.hide()
+        self.trace_gate.hide()
         if trace is not None and not self.wave:
             self.line.setPos(trace)
             self.line.show()
@@ -178,17 +301,39 @@ class Section(Plot):
             ex = 0
         return ex, ey
 
+    def pointer_action(self, pos):
+        if self.selecting:
+            return "new"
+        handle = self.handle(pos)
+        # A trace clamped to the first/last column can overlap the corner grips.
+        if handle and handle[1] and (self.scrub or (self.trace_pick and handle[0])):
+            return handle
+        if not self.wave and self.trace_cursor.hit(pos):
+            return "trace"
+        return handle
+
     def update_drag(self, pos, final=False):
         action, (x, y), original = self.drag
-        u, v = self.cell(pos, True)
+        # Axis tick labels can resize the plot between a preview and release.
+        # Commit the previewed cell if the pointer hasn't actually moved.
+        if self._last_drag is None or self._last_drag[0] != pos:
+            self._last_drag = pos, self.cell(pos, True)
+        elif not final:
+            return
+        u, v = self._last_drag[1]
+        if ((action == "new" or self.trace_pick) and action != "trace" and not final
+                and (pos-self.press).manhattanLength() < QtWidgets.QApplication.startDragDistance()):
+            return
         if action == "new":
             bounds = (min(x, u), max(x, u), min(y, v), max(y, v))
             if final:
                 self.selected.emit(bounds)
             else:
                 self.highlight(bounds)
+                self.drafting.emit(bounds)
         elif action == "trace":
             self.picked.emit((u, v))
+            self.trace_cursor.indicate(True)
         else:
             ex, ey = action
             if self.wave:
@@ -211,16 +356,17 @@ class Section(Plot):
         if ev.button() == Qt.LeftButton:
             pos = ev.position().toPoint()
             self.press = pos
-            action = "new" if self.selecting else self.handle(pos)
+            action = self.pointer_action(pos)
             cell = self.cell(pos, clamp=isinstance(action, tuple))
             if cell is not None:
-                if action is None and self.region:
-                    action = "new"
                 if action is None and self.locked:
                     action = "trace"
                 if action is not None:
                     self.drag = action, cell, self.bounds
+                    self._last_drag = pos, cell
                     if action == "trace":
+                        if self.scrub or self.trace_pick:
+                            self.viewport().setCursor(Qt.SizeHorCursor)
                         self.picked.emit(cell)
                     ev.accept()
                     return
@@ -232,31 +378,40 @@ class Section(Plot):
             self.update_drag(pos)
             ev.accept()
             return
+        super().mouseMoveEvent(ev)
         if not ev.buttons():
-            h = self.handle(pos)
-            if h is not None:
+            h = self.pointer_action(pos)
+            self.trace_cursor.indicate(h == "trace")
+            if h == "trace":
+                cursor = Qt.SizeHorCursor
+            elif isinstance(h, tuple):
                 ex, ey = h
                 cursor = (Qt.SizeFDiagCursor if ex == ey else Qt.SizeBDiagCursor) if ex and ey else (
                     Qt.SizeHorCursor if ex else Qt.SizeVerCursor if ey else Qt.SizeAllCursor)
             else:
                 cursor = self.default_cursor
             self.viewport().setCursor(cursor)
-        super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev):
         pos = ev.position().toPoint()
         if self.drag is not None and ev.button() == Qt.LeftButton:
-            if (self.region and self.drag[0] == "new"
-                    and (pos-self.press).manhattanLength() < QtWidgets.QApplication.startDragDistance()):
+            short_click = (pos-self.press).manhattanLength() < QtWidgets.QApplication.startDragDistance()
+            action = self.drag[0]
+            if short_click and action == "new":
                 if self.bounds:
                     self.highlight(self.bounds)
                 else:
                     self.box.hide()
                     self.grips.setData([], [])
+            elif self.trace_pick and short_click and isinstance(action, tuple):
+                cell = self.cell(pos)
+                if cell is not None:
+                    self.picked.emit(cell)
             else:
                 self.update_drag(pos, True)
-            self.drag = self.press = None
+            self.drag = self.press = self._last_drag = None
             self.dragFinished.emit()
+            self.trace_cursor.indicate(self.pointer_action(pos) == "trace")
             ev.accept()
             return
         super().mouseReleaseEvent(ev)
@@ -367,13 +522,18 @@ class SpectrumPlot(Plot):
         self.bar.setLevels((-depth, 0))
         x, y = spec.x, spec.freq
         dx, dy = (x[1]-x[0])/2, (y[1]-y[0])/2
-        x0, x1, y0, y1 = x[0]-dx, x[-1]+dx, -dy, y[-1]+dy
+        x0, x1, y0, y1 = x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy
         grid = (x0, x1, y0, y1, xname, unit, spec.db.shape)
         if self._grid != grid:
+            keep = (self._grid and self._grid[4:6] == grid[4:6] and not self.fit_button.isHidden())
+            previous = self.vb.viewRange() if keep else None
             self._grid = grid
             self.image.setRect(QtCore.QRectF(x0, y0, x1-x0, y1-y0))
-            self.vb.setLimits(xMin=x0, xMax=x1, yMin=y0, yMax=y1, minXRange=2*dx, minYRange=2*dy)
-            self.fit(x0, x1, y0, y1)
+            self.fit_image(x0, x1, y0, y1, 2*dx, 2*dy)
+            if previous is not None:
+                span = [(max(lo, a), min(hi, b)) for (lo, hi), (a, b) in zip(previous, self.full)]
+                if all(b-a >= cell for (a, b), cell in zip(span, (2*dx, 2*dy))):
+                    self.setRange(xRange=span[0], yRange=span[1], padding=0)
 
     def _hide_cursor(self):
         for line in self.cursors:
@@ -393,7 +553,7 @@ class SpectrumPlot(Plot):
         data, unit, *label = self.sample_data
         if label:
             ix = round((p.x()-data.x[0])/(data.x[1]-data.x[0]))
-            iy = round(p.y()/data.freq[1])
+            iy = round((p.y()-data.freq[0])/(data.freq[1]-data.freq[0]))
             if not (0 <= ix < len(data.x) and 0 <= iy < len(data.freq)):
                 self._hide_cursor()
                 return
@@ -402,6 +562,8 @@ class SpectrumPlot(Plot):
                 line.show()
             name, suffix = label[0]
             x = f"{name}  {data.x[ix]:.5g} {suffix}".rstrip()
+            if data.edge is not None and min(data.x[ix]-data.x[0], data.x[-1]-data.x[ix]) < data.edge[iy]:
+                x += " · 边缘"
             levels = (spec.db[iy, ix] for spec in self.samples)
             values = tuple(f"{db:.2f} dB" if db > -120 else "≤ −120 dB" for db in levels)
             self.reading.emit(f"频率  {data.freq[iy]:.5g} {unit}", x, values)

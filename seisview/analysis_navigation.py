@@ -3,7 +3,55 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .widgets import PlayheadTrack, WheelSafeSpinBox
+from .motion import Menu
+from .widgets import ActionButton, PlayheadTrack, WheelSafeSpinBox, analysis_input
+
+
+class SliceTrack(PlayheadTrack):
+    """A local playhead with a stable return point for the workspace slice."""
+
+    resumeRequested = QtCore.Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._pressed_marker = None
+        self.reference_text = ""
+
+    def _on_marker(self, x):
+        return (self._reference is not None and self._reference != self._pos
+                and abs(x-self._x_of(self._reference, self.width())) <= 5)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self._on_marker(event.position().x()):
+            self._pressed_marker = event.position().x()
+            event.accept()
+            return
+        self._pressed_marker = None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed_marker is not None:
+            if abs(event.position().x()-self._pressed_marker) < QtWidgets.QApplication.startDragDistance():
+                return
+            self._pressed_marker = None
+            self._dragging = True
+            self._hover = -1
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pressed_marker is not None and event.button() == QtCore.Qt.LeftButton:
+            self._pressed_marker = None
+            if self._on_marker(event.position().x()):
+                self.resumeRequested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.ToolTip and self._on_marker(event.pos().x()):
+            QtWidgets.QToolTip.showText(event.globalPos(), self.reference_text, self)
+            return True
+        return super().event(event)
 
 
 class AnalysisNavigation(QtWidgets.QFrame):
@@ -26,26 +74,23 @@ class AnalysisNavigation(QtWidgets.QFrame):
         row.setContentsMargins(10, 4, 10, 4)
         row.setSpacing(7)
         self.label = QtWidgets.QLabel()
-        self.index = WheelSafeSpinBox()
-        self.index.setKeyboardTracking(False)
-        self.track = PlayheadTrack()
+        self.index = analysis_input(WheelSafeSpinBox())
+        self.index.setToolTip("直接输入切片编号，按 Enter 跳转。可用 ↑ ↓ 或左右按钮逐张切换。")
+        self.track = SliceTrack()
+        self.track.resumeRequested.connect(self.resume)
+        self.track.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.track.customContextMenuRequested.connect(self._track_menu)
         self.track.setMinimumWidth(80)
         self.prev = self._step_button("‹", "上一切片", "PgUp", -1)
         self.next = self._step_button("›", "下一切片", "PgDown", 1)
-        self.workspace = QtWidgets.QToolButton()
-        self.workspace.setObjectName("Recent")
-        self.workspace.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        self.workspace.setCursor(QtCore.Qt.PointingHandCursor)
-        self.menu = QtWidgets.QMenu(self.workspace)
-        self.workspace.setMenu(self.menu)
+        self.menu = Menu(self.track)
         self.return_action = self.menu.addAction("返回主界面位置")
         self.send_action = self.menu.addAction("在主界面查看")
         self.return_action.triggered.connect(self.resume)
         self.send_action.triggered.connect(self.applyRequested)
-        self.workspace.hide()
         self._scope = ""
         self._reference = None
-        for widget in (self.label, self.index, self.prev, self.track, self.next, self.workspace):
+        for widget in (self.label, self.index, self.prev, self.track, self.next):
             row.addWidget(widget, int(widget is self.track))
 
         self._local = {}
@@ -58,7 +103,7 @@ class AnalysisNavigation(QtWidgets.QFrame):
         self.hide()
 
     def _step_button(self, text, name, key, delta):
-        button = QtWidgets.QPushButton(text)
+        button = ActionButton(text)
         button.setAccessibleName(name)
         button.setObjectName("Ghost")
         button.setAutoDefault(False)
@@ -73,7 +118,26 @@ class AnalysisNavigation(QtWidgets.QFrame):
     def key(vol, mode):
         # Unknown geometry must never propagate a position to another source.
         unique = id(vol) if vol.meta.get("geometry_known") is False else None
-        return mode, tuple(vol.shape), vol.dt, vol.dx, vol.ds, vol.meta.get("time_known", True), unique
+        return (mode, *vol.sampling_key(), unique)
+
+    def recalibrate(self, datasets):
+        """Keep the independent slice on its own source after a scale edit."""
+        if self._key is None:
+            return
+        mode = self._key[0]
+        current = next((ds for ds in datasets if id(ds.vol) == self._owner), None)
+        if current is None:
+            return
+        new = self.key(current.vol, mode)
+        if new != self._key:
+            if self.following:
+                self._local.pop(new, None)
+            else:
+                self._local[new] = self.index.value()
+            self._key = new
+        # Retain positions for other sources still using the old grid.
+        grids = {self.key(ds.vol, axis) for ds in datasets for axis in ds.pos}
+        self._local = {k: v for k, v in self._local.items() if k in grids}
 
     def position(self, ds, mode):
         return self._local.get(self.key(ds.vol, mode), ds.pos[mode])
@@ -86,10 +150,10 @@ class AnalysisNavigation(QtWidgets.QFrame):
         self._motion.stop()
         self._key = None
         self.track.set_reference(None)
-        self.workspace.hide()
         self.hide()
 
     def bind(self, ds, mode, *, keep=False, can_apply=True):
+        self._owner = id(ds.vol)
         key = self.key(ds.vol, mode)
         if keep and self._key == key and (self.index.value() != ds.pos[mode] or mode != ds.mode):
             self._local[key] = self.index.value()
@@ -134,8 +198,11 @@ class AnalysisNavigation(QtWidgets.QFrame):
             self._reference = reference
             self._sync_workspace()
 
+    def _track_menu(self, point):
+        if self._key is not None and not self.following and not self.track._dragging:
+            self.menu.popup(self.track.mapToGlobal(point))
+
     def _sync_workspace(self):
-        # Showing a button during a drag would move the track under the pointer.
         self.track.set_reference(self._reference)
         if self.track._dragging:
             return
@@ -143,20 +210,21 @@ class AnalysisNavigation(QtWidgets.QFrame):
         if value == self._reference:
             self._local.pop(self._key, None)
         if self.following:
-            self.workspace.hide()
+            self.track.setToolTip("拖动查看其他切片，点击标记回到主工作区位置。")
+            self.menu.hide()
             return
         unit = {"shot": "炮", "recv": "道", "time": "个时间切片"}[self._key[0]]
-        self.workspace.setText(f"主界面 {self._reference}")
+        self.track.reference_text = f"主工作区 · 第 {self._reference} {unit}，单击返回，右键查看同步操作"
+        self.track.setToolTip(self.track.reference_text)
+        self.track.setAccessibleDescription(self.track.reference_text)
         self.return_action.setText(f"返回主界面的第 {self._reference} {unit}")
         self.send_action.setText(f"在主界面查看第 {value} {unit}{self._scope}")
-        self.workspace.show()
 
     def resume(self):
         if self._key is None:
             return
         self._motion.stop()
         self._local.pop(self._key, None)
-        self.workspace.hide()
         self.changed.emit()
 
     def _seek(self, value):

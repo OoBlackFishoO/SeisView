@@ -155,21 +155,21 @@ def group(name: str, size: int = 16, ink=None) -> QtGui.QPixmap:
 
 # ============================================================== 面板类型图标
 def kind(name: str, size: int = 22, ink=None, band=None,
-         on: bool = True) -> QtGui.QPixmap:
+         on: bool = True, *, disabled: bool = False) -> QtGui.QPixmap:
     """右侧悬浮胶囊上的面板图标：左侧停靠条（亮 = 打开，细线 = 已收起）+ 类型图形。"""
     ink = style.TEXT_DIM if ink is None else ink
     band = style.ACCENT if band is None else band
     pm, p = _begin(size)
-    _frame(p, _pen(ink if on else _col(ink, 0.5), 1.4))
+    mark = _col(ink, .48) if disabled else ink
+    _frame(p, _pen(mark, 1.4))
     p.setPen(QtCore.Qt.PenStyle.NoPen)
     if on:
         p.setBrush(QtGui.QColor(band))
         p.drawRoundedRect(_band_rect("left", _BAND_W), 1.1, 1.1)
     else:
-        p.setBrush(_col(band, 0.45))
+        p.setBrush(mark if disabled else _col(band, .72))
         p.drawRoundedRect(_band_rect("left", _BAND_THIN), 0.7, 0.7)
 
-    mark = ink if on else _col(ink, 0.45)
     p.setPen(_pen(mark, 1.2))
     p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
     if name == "trace":                     # 1 维：一条道
@@ -266,6 +266,18 @@ def gear(size: int = 18, ink=None) -> QtGui.QPixmap:
                                   cy + math.sin(ang) * (r_out + size * 0.10)))
     p.drawEllipse(QtCore.QPointF(cx, cy), r_out * 0.86, r_out * 0.86)
     p.drawEllipse(QtCore.QPointF(cx, cy), r_in, r_in)
+    return _end(p, pm)
+
+
+def four_layout(single_row: bool) -> QtGui.QPixmap:
+    """Current arrangement of the four sections in the workspace capsule."""
+    pm, p = _begin(18)
+    _frame(p, _pen(style.TEXT_DIM, 1.35))
+    p.setPen(_pen(style.ACCENT, 1.25))
+    for x in ((5.3, 9., 12.7) if single_row else (9.,)):
+        p.drawLine(QtCore.QPointF(x, 3.3), QtCore.QPointF(x, 14.7))
+    if not single_row:
+        p.drawLine(QtCore.QPointF(2.3, 9.), QtCore.QPointF(15.7, 9.))
     return _end(p, pm)
 
 

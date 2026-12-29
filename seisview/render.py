@@ -21,7 +21,10 @@ def missing_rgba() -> tuple[int, int, int, int]:
 
 # ==================================================================== colormap
 # 用锚点插值定义，避免依赖 matplotlib。
+PHASE_COLORS = ("#444390", "#226eaa", "#1dab9e", "#f4da60", "#ea7c45", "#a23e6f", "#444390")
+
 _ANCHORS: dict[str, list[tuple[float, tuple[float, float, float]]]] = {
+    "phase": [(i/6, tuple(v/255 for v in bytes.fromhex(c[1:]))) for i, c in enumerate(PHASE_COLORS)],
     "gray": [(0.0, (0, 0, 0)), (1.0, (1, 1, 1))],
     "seismic": [
         (0.00, (0.0, 0.0, 0.30)),
@@ -122,13 +125,18 @@ def to_rgba(arr: np.ndarray, cmap: str, clim: tuple[float, float],
     lo, hi = float(clim[0]), float(clim[1])
     if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
         hi = lo + 1e-12
-    x = (a - lo) / (hi - lo)
+    # One private, row-major buffer, even for transposed SEG-Y/NumPy views.
+    x = np.subtract(a, lo, order="C")
+    x /= hi - lo
     if gamma != 1.0:
         np.clip(x, 0.0, 1.0, out=x)
-        x = np.power(x, gamma)
+        np.power(x, gamma, out=x)
     with np.errstate(invalid="ignore"):          # NaN 位置下面会被盖掉，别刷警告
-        idx = np.clip(x * 255.0, 0, 255).astype(np.uint8)
-    out = lut(cmap)[idx]
+        x *= 255.
+        idx = np.clip(x, 0, 255, out=x).astype(np.uint8)
+    # Fetch all four bytes with one indexed read. No byte-order conversion.
+    packed = lut(cmap).view(np.uint32).ravel()
+    out = packed[idx].view(np.uint8).reshape(*idx.shape, 4)
     missing = ~np.isfinite(a)
     if missing.any():
         out[missing] = missing_rgba() if missing_color is None else missing_color

@@ -21,6 +21,34 @@ def _volume(ns=5, nr=9, nt=37, scale=1.0, seed=7) -> SeisVolume:
 
 
 class FacePipelineTest(unittest.TestCase):
+    def test_agc_preserves_faint_arrivals_and_excludes_missing_samples(self):
+        traces = np.full((1024, 5), 1e-3, dtype=np.float32)
+        traces[:100] = 1
+        traces[502:512, 1] = np.nan
+        traces[0, 2] = 1e30
+        traces[101:, 2] = -1e-30
+        traces[:, 3] = np.inf
+        traces[:, 4] = 0
+        for window in (11, 51, 101, 201):
+            result = agc(traces, window)
+            np.testing.assert_array_equal(result[512], [1, 1, -1, np.nan, 0])
+            np.testing.assert_array_equal(np.isnan(result), ~np.isfinite(traces))
+        traces[:100] = 1e-3
+        self.assertEqual(agc(traces, 0)[512, 1], 1.)
+
+    def test_agc_matches_independent_direct_rms_at_edges_and_between_blocks(self):
+        data = np.random.default_rng(42).normal(size=(67, 5)).astype("f4")
+        data[::7, 1] = np.nan
+        data[-1, 0] = -np.inf
+        cleaned = np.where(np.isfinite(data), data, np.nan).astype("f8")
+        for width in (3, 11, 51, 101):
+            pad = width // 2
+            padded = np.pad(cleaned, ((pad, pad), (0, 0)), mode="edge")
+            windows = np.lib.stride_tricks.sliding_window_view(padded, width, axis=0)
+            expected = cleaned/np.sqrt(np.nanmean(windows**2, axis=-1))
+            for result in (agc(data, width), agc(data.T, width, 1).T):
+                np.testing.assert_allclose(result, expected, rtol=1e-6, equal_nan=True)
+
     def test_agc_uses_original_time_samples(self):
         vol = _volume()
         expected = decimate(agc(vol.take_slice("shot", 1), 7, axis=0),

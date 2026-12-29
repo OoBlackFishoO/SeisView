@@ -19,7 +19,9 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MAX_RECENT = 8
+from .calibration import valid_sources
+
+MAX_RECENT = 30  # distinct files, with the member history of each file
 SLICE_MODES = ("shot", "recv", "time")
 
 
@@ -46,6 +48,8 @@ class Entry:
     scales: tuple = ()
     fingerprint: str = ""
     alias: str = ""
+    scale_sources: tuple = ()
+    scale_roles: tuple = ()
 
     def label(self) -> str:
         """菜单里显示的名字：文件名 + 变量名（同一文件多个变量时才加）。"""
@@ -88,15 +92,21 @@ def _entry_from_dict(raw) -> Entry | None:
     if not (isinstance(scales, list) and len(scales) == 3 and all(
             type(v) in (int, float) and 0 < v <= 1e9 for v in scales)):
         scales = []
+    roles = raw.get("scale_roles")
+    if not (isinstance(roles, list) and 1 <= len(roles) <= 3 and all(r in SLICE_MODES for r in roles)):
+        roles = []
     return Entry(path=path, key=key or "", name=name or "", scales=tuple(scales),
+                 scale_roles=tuple(roles),
                  alias=raw["alias"].strip()[:48] if isinstance(raw.get("alias"), str) else "",
                  fingerprint=str(raw.get("fingerprint", "")),
+                 scale_sources=valid_sources(raw.get("scale_sources")) if scales else (),
                  mode=mode, pos=_clip_pos(raw.get("pos")))
 
 
 def _entry_to_dict(entry: Entry) -> dict:
     return {"path": entry.path, "key": entry.key, "alias": entry.alias, "name": entry.name,
             "mode": entry.mode, "pos": _clip_pos(entry.pos),
+            "scale_sources": list(entry.scale_sources), "scale_roles": list(entry.scale_roles),
             "scales": list(entry.scales), "fingerprint": entry.fingerprint}
 
 
@@ -143,16 +153,25 @@ def recent_id(path: str, key: str) -> tuple[str, str]:
     return os.path.normcase(os.path.normpath(path)), key
 
 
+def recent_groups(items):
+    groups = {}
+    for item in items:
+        groups.setdefault(recent_id(item.path, "")[0], []).append(item)
+    return list(groups.values())
+
+
 def _unique_recent(items, limit=MAX_RECENT):
     # 记录按新到旧排列。先合并旧版本留下的重复项，再截断。
     seen = set()
+    files = set()
     result = []
     for item in items:
-        if len(result) >= limit:
-            break
         if item is None or not item.path:
             continue
         identity = recent_id(item.path, item.key)
+        if identity[0] not in files and len(files) >= limit:
+            continue
+        files.add(identity[0])
         if identity not in seen:
             seen.add(identity)
             result.append(item)

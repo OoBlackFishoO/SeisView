@@ -1,4 +1,6 @@
 """One transient surface for pickup, destination feedback and landing."""
+import math
+
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, QPointF, QRectF
 
@@ -14,6 +16,95 @@ def tint(color, alpha):
 
 def tween(a, b, t):
     return QRectF(a.topLeft()*(1-t) + b.topLeft()*t, a.size()*(1-t) + b.size()*t)
+
+
+class RowOverlay(QtWidgets.QWidget):
+    """Reorder all data rows, including trace-only sources. Keep hit areas fixed."""
+    def __init__(self, host, source):
+        super().__init__(host.sources)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setGeometry(host.sources.rect())
+        self.rects = [QRectF(b.geometry()) for b in host.tools.source_buttons[:len(host.datasets)]]
+        self.frame = host.sources.grab()
+        self.source = source
+        self.origin = self.rects[source]
+        self.home = tuple(range(len(self.rects)))
+        self.order = self.home
+        self._tops = [r.top() for r in self.rects]
+        self._start = self._tops.copy()
+        self.landing = False
+        self.shift = QtCore.QVariantAnimation(self)
+        self.shift.setStartValue(0.)
+        self.shift.setEndValue(1.)
+        self.shift.setDuration(style.MOTION["fast"])
+        self.shift.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.shift.valueChanged.connect(self._slide)
+        self.finish = QtCore.QVariantAnimation(self)
+        self.finish.setStartValue(0.)
+        self.finish.setEndValue(1.)
+        self.finish.setDuration(165)
+        self.finish.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        self.finish.valueChanged.connect(self._slide)
+        self.finish.finished.connect(self.discard)
+        self.show()
+        self.raise_()
+
+    def track(self, point):
+        self._tops[self.source] = max(0., min(self.height()-self.origin.height(),
+                                              point.y()-self.origin.height()/2))
+        next_order = self.home
+        if self.rect().adjusted(-6, -4, 6, 4).contains(point):
+            order = [i for i in self.home if i != self.source]
+            # The exact pixel at a row's centre counts as reaching it from either side.
+            index = sum(point.y() >= self.rects[i].toRect().center().y() + (i < self.source)
+                        for i in order)
+            order.insert(index, self.source)
+            next_order = tuple(order)
+        if next_order != self.order:
+            self.shift.stop()
+            self.order = next_order
+            self._start = self._tops.copy()
+            if style.reduce_motion:
+                self._slide(1.)
+            else:
+                self.shift.start()
+        self.update()
+        return self.order if self.order != self.home else None
+
+    def _slide(self, t):
+        for dest, i in enumerate(self.order):
+            if self.landing or i != self.source:
+                self._tops[i] = self._start[i]*(1-t) + self.rects[dest].top()*t
+        self.update()
+
+    def land(self, order=None):
+        self.shift.stop()
+        self._start = self._tops.copy()
+        self.landing = True
+        self.order = order or self.home
+        self.finish.start()
+
+    def discard(self):
+        self.shift.stop()
+        self.finish.stop()
+        self.hide()
+        self.deleteLater()
+
+    def paintEvent(self, event):
+        t = float(self.finish.currentValue() or 0.)
+        scale = self.frame.devicePixelRatio()
+        with QtGui.QPainter(self) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            p.setOpacity(min(1., (1.-t)*4))
+            p.fillRect(self.rect(), QtGui.QColor(style.PANEL))
+            for i in (*[k for k in self.home if k != self.source], self.source):
+                src = self.rects[i]
+                r = QRectF(self.rects[self.order.index(i)])
+                r.moveTop(self._tops[i])
+                p.drawPixmap(r, self.frame, QRectF(src.topLeft()*scale, src.size()*scale))
+                if i == self.source:
+                    p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT), 1.5))
+                    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 5, 5)
 
 
 class DragOverlay(QtWidgets.QWidget):
@@ -36,7 +127,7 @@ class DragOverlay(QtWidgets.QWidget):
         self.aim = self.prev = self.goal = QRectF()
         self.pointer = QPointF()
         self.picked = self.strength = self.progress = 0.
-        self.offsets = {k: 0. for k in rects}
+        self.offsets = {k: QPointF() for k in rects}
         self.landing = False
         self.pickup = self._animation(self._lift)
         self.motion = self._animation(self._retarget)
@@ -67,7 +158,9 @@ class DragOverlay(QtWidgets.QWidget):
 
     def _thumbnail(self):
         width = min(198, max(128, self.width()//3))
-        height = min(110, max(54, int(width*self.origin.height()/max(1, self.origin.width()))))
+        image = self.origin.adjusted(1, min(33., self.origin.height()*.25), -1, -1)
+        size = image.size().scaled(width-2, min(174, self.height()*.30), Qt.KeepAspectRatio)
+        height = max(38, round(size.height()))
         pm = QtGui.QPixmap(round(width*self.dpr), round((height+33)*self.dpr))
         pm.setDevicePixelRatio(self.dpr)
         pm.fill(Qt.transparent)
@@ -94,8 +187,9 @@ class DragOverlay(QtWidgets.QWidget):
             for x in (width-16, width-12):
                 for y in (12, 16, 20):
                     p.drawEllipse(QPointF(x, y), 1., 1.)
-            image = self.origin.adjusted(1, min(33., self.origin.height()*.25), -1, -1)
-            p.drawPixmap(QRectF(1, 32, width-2, height), self.frame, self._source_pixels(image))
+            image_rect = QRectF(QPointF(), size)
+            image_rect.moveCenter(QPointF(width/2, 32+height/2))
+            p.drawPixmap(image_rect, self.frame, self._source_pixels(image))
             p.setClipping(False)
             p.setBrush(Qt.NoBrush)
             p.setPen(QtGui.QPen(tint(self.color, .88), 1.25))
@@ -123,14 +217,19 @@ class DragOverlay(QtWidgets.QWidget):
         self.motion.stop()
         self.plan = plan
         self.old_offsets = self.offsets.copy()
-        self.new_offsets = dict.fromkeys(self.rects, 0.)
+        self.new_offsets = dict.fromkeys(self.rects, QPointF())
         if plan and plan.line is not None:
             for slot, r in self.rects.items():
                 if slot != self.source:
                     if abs(r.left()-plan.line) < 8:
-                        self.new_offsets[slot] = 5.
+                        self.new_offsets[slot] = QPointF(8, 0)
                     elif abs(r.right()-plan.line) < 8:
-                        self.new_offsets[slot] = -5.
+                        self.new_offsets[slot] = QPointF(-8, 0)
+        elif plan and isinstance(self.source, int):
+            for key, rect in self.rects.items():
+                if key != self.source and rect != plan.rects[key]:
+                    delta = self.origin.center()-QRectF(rect).center()
+                    self.new_offsets[key] = delta*(7/max(1., math.hypot(delta.x(), delta.y())))
         self.start_strength = self.strength
         self.goal = QRectF(plan.rects[self.source]) if plan else self.aim
         self.prev = self.aim if self.strength > .01 else self.goal
@@ -149,10 +248,18 @@ class DragOverlay(QtWidgets.QWidget):
         self.motion.stop()
         self.destinations = destinations
         self.landing = True
+        self.bend = QPointF()
+        duration = style.MOTION["target"]
+        if destinations:
+            delta = QRectF(destinations[self.source]).center()-self.origin.center()
+            distance = math.hypot(delta.x(), delta.y())
+            duration = round(240+60*min(1., distance/max(1., self.width()*.7)))
+            if isinstance(self.source, int) and abs(delta.x()) > 10 and abs(delta.y()) > 10:
+                self.bend = QPointF(-delta.y(), delta.x())*(min(38., distance*.065)/distance)
         if style.reduce_motion:
             self.discard()
         else:
-            self._play(self.finish, style.MOTION["base" if destinations else "target"])
+            self._play(self.finish, duration)
 
     def _settle(self, value):
         self.progress = value
@@ -205,6 +312,19 @@ class DragOverlay(QtWidgets.QWidget):
             p.drawText(pill, Qt.AlignCenter, self.plan.action)
         p.restore()
 
+    def _paint_lifted(self, painter, lift, opacity=1.):
+        # Remove the full-size image before drawing the inset copy. Even a
+        # faint remnant doubles fine axes, text and closely spaced events.
+        painter.save()
+        painter.fillRect(self.origin, QtGui.QColor(style.BG))
+        size = self.origin.size()
+        shrink = min(.03, 12 / max(1., size.width(), size.height())) * lift
+        inset = QRectF(QPointF(), size * (1.-shrink))
+        inset.moveCenter(self.origin.center())
+        painter.setOpacity(opacity * (1.-.44*lift))
+        painter.drawPixmap(inset, self.frame, self._source_pixels(self.origin))
+        painter.restore()
+
     def paintEvent(self, event):
         t = self.progress
         with QtGui.QPainter(self) as p:
@@ -212,13 +332,13 @@ class DragOverlay(QtWidgets.QWidget):
             if not self.landing or not self.destinations:
                 p.drawPixmap(0, 0, self.frame)
                 for key, offset in self.offsets.items():
-                    if abs(offset) < .5:
+                    if offset.manhattanLength() < .5:
                         continue
                     r = QRectF(self.rects[key])
                     p.save()
                     p.setClipRect(r)
                     p.fillRect(r, QtGui.QColor(style.BG))
-                    p.drawPixmap(r.translated(offset*(1-t), 0), self.frame, self._source_pixels(r))
+                    p.drawPixmap(r.translated(offset*(1-t)), self.frame, self._source_pixels(r))
                     p.restore()
             else:
                 # Clear the old footprints before the images cross paths.
@@ -229,28 +349,35 @@ class DragOverlay(QtWidgets.QWidget):
                     p.fillRect(rect, QtGui.QColor(style.BG))
                 # Let the shaded source disappear gradually under the incoming pane.
                 if t < .55:
-                    p.save()
-                    p.setOpacity((1-t/.55)*(.54+.46*(1-self.picked)))
-                    p.drawPixmap(self.origin, self.frame, self._source_pixels(self.origin))
-                    p.restore()
+                    self._paint_lifted(p, self.picked, 1-t/.55)
                 for key, rect in self.rects.items():
                     if key != self.source:
-                        start = QRectF(rect).translated(self.offsets[key], 0)
+                        start = QRectF(rect).translated(self.offsets[key])
                         dest = tween(start, QRectF(self.destinations[key]), t)
+                        if self.destinations[key] != rect:
+                            dest.translate(-self.bend*math.sin(math.pi*t))
                         p.drawPixmap(dest, self.frame, self._source_pixels(rect))
                 p.restore()
             card = self._card_rect()
             if self.landing:
                 dest = QRectF(self.destinations[self.source]) if self.destinations else self.origin
-                card = tween(card, dest, t)
+                # Switch from the compact card to the original panel as it
+                # settles. Scale the seismic image uniformly during the flight.
+                card = tween(card, dest, t).translated(self.bend*math.sin(math.pi*t))
                 if self.destinations:
                     p.setOpacity(min(1., (1-t)*5))
-                    p.drawPixmap(card, self.frame, self._source_pixels(self.origin))
+                    flown = QRectF(QPointF(), self.origin.size().scaled(card.size(), Qt.KeepAspectRatio))
+                    flown.moveCenter(card.center())
+                    p.drawPixmap(tween(flown, card, t*t), self.frame, self._source_pixels(self.origin))
                     p.setOpacity(1.)
             if not self.landing or not self.destinations:
-                p.fillRect(self.origin, tint(style.BG, .46*self.picked*(1-t)))
+                self._paint_lifted(p, self.picked*(1-t))
             self._hint(p)
             p.setOpacity(self.picked*max(0., 1-2*t))
+            if self.landing:
+                center = card.center()
+                card.setSize(self.card.deviceIndependentSize().scaled(card.size(), Qt.KeepAspectRatio))
+                card.moveCenter(center)
             p.setPen(Qt.NoPen)
             for pad in (8, 5, 3, 1):
                 p.setBrush(tint("#030a15", .09))

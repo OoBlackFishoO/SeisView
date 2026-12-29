@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 from PySide6 import QtCore, QtTest
 
-from golden_utils import ensure_app, make_window, synthetic_volume
+from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
 from seisview.analysis_dialog import FK, MEASURE, REGION, TIME_FREQ
 
 wait = QtTest.QTest.qWait
@@ -32,16 +32,63 @@ class AnalysisNavigationTests(unittest.TestCase):
         self.d = w._analysis
         self.nav = self.d.navigation
         self.d.activateWindow()
-        wait(200)
+        self.wait_for_frame(self.d.result_current)
 
     def wait_for_frame(self, ready):
-        # QTest.qWait can hold the Python GIL; run the actual Qt event loop.
-        limit = QtCore.QDeadlineTimer(2500)
-        while not ready() and not limit.hasExpired():
-            loop = QtCore.QEventLoop()
-            QtCore.QTimer.singleShot(10, loop.quit)
-            loop.exec()
-        self.assertTrue(ready(), self.d.feedback.text())
+        wait_until(ready, message=self.d.feedback.text)
+
+    def test_calibration_updates_local_spectrum_and_export_without_moving_roi(self):
+        from seisview import analysis_export
+        self.open(1, shape=(9, 32, 200))
+        w, d = self.w, self.d
+        d.kinds.button(FK).click()
+        d.select_region((2, 29, 10, 169))
+        d.index.setValue(6)
+        d.refresh()
+        self.assertTrue(d.result_current())
+        spec = d.spectrum.sample_data[0]
+        w.spin_dt.setValue(w.vol.dt * 2)
+        w.spin_dx.setValue(w.vol.dx * 2)
+        w.spin_dt.editingFinished.emit()
+        self.assertFalse(d.action.isEnabled() or d.figure_button.isEnabled())
+        with self.assertRaises(ValueError):
+            analysis_export.matrix(d)
+        self.wait_for_frame(d.result_current)
+        self.assertEqual((d._drawn, d.index.value()), (6, 6))
+        self.assertEqual(d.selection, (2, 29, 10, 169))
+        self.assertFalse(d.navigation.following)
+        _, meta = analysis_export.matrix(d)
+        self.assertEqual((meta["dt"], meta["dx"]), (w.vol.dt, w.vol.dx))
+        np.testing.assert_allclose(meta["frequency"], spec.freq/2)
+        np.testing.assert_allclose(meta["x"], spec.x/2)
+        self.assertEqual(w.pos["shot"], 4)
+
+    def test_nonreference_calibration_rechecks_all_shared_spectra(self):
+        from seisview import analysis_export
+        self.open()
+        w, d = self.w, self.d
+        w._on_active_changed(1)
+        d.source.setCurrentIndex(0)
+        d.kinds.button(FK).click()
+        d.shared.setChecked(True)
+        d.refresh()
+        self.assertEqual(len(d.spectrum.samples), 2)
+        w.spin_dt.setValue(w.vol.dt * 2)
+        w.spin_dt.editingFinished.emit()
+        self.wait_for_frame(d.result_current)
+        self.assertEqual(len(d.spectrum.samples), 1)
+        self.assertEqual(analysis_export.matrix(d)[1]["sources"], [d.names[0]])
+        self.assertIn("跳过数据 2", d.info.text())
+        self.assertIn("dt 不同", d.info.toolTip())
+        self.assertIn(w.datasets[1].display_name, d.info.toolTip())
+        w.datasets[1].vol.dt = w.datasets[0].vol.dt
+        # Even without a UI notification the old matrix is no longer valid.
+        with self.assertRaises(ValueError):
+            analysis_export.matrix(d)
+        self.assertFalse(d.ensure_result())
+        self.wait_for_frame(d.result_current)
+        self.assertEqual(len(d.spectrum.samples), 2)
+        self.assertNotIn("dt 不同", d.info.toolTip())
 
     def test_live_difference_retains_limits_zoom_and_matching_arrays(self):
         self.open()
@@ -192,23 +239,25 @@ class AnalysisNavigationTests(unittest.TestCase):
         self.open()
         w, d, n = self.w, self.d, self.nav
         self.assertTrue(n.following)
-        self.assertFalse(n.workspace.isVisible())
+        track_width = n.track.width()
         w._on_slice_index(2)
         self.assertEqual(d._drawn, 2)
         d.index.setValue(7)
         w._on_slice_index(5)
         self.assertEqual(d._drawn, 7)
-        self.assertTrue(n.workspace.isVisible())
+        self.assertFalse(n.following)
+        self.assertEqual(n.track.width(), track_width)
         self.assertEqual(n.track._reference, 5)
         self.assertIn("5", n.return_action.text())
         self.assertIn("7", n.send_action.text())
-        n.return_action.trigger()
+        marker = QtCore.QPoint(round(n.track._x_of(5, n.track.width())), n.track.height()//2)
+        QtTest.QTest.mouseClick(n.track, QtCore.Qt.LeftButton, pos=marker)
         self.assertEqual(d._drawn, 5)
-        self.assertFalse(n.workspace.isVisible())
+        self.assertEqual(n.track.width(), track_width)
         d.index.setValue(3)
         d.index.setValue(5)
         self.assertTrue(n.following)
-        self.assertFalse(n.workspace.isVisible())
+        self.assertEqual(n.track.width(), track_width)
         d.index.setValue(6)
         n.send_action.trigger()
         self.assertEqual([ds.pos["shot"] for ds in w.datasets], [6, 6])

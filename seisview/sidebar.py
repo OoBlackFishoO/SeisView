@@ -7,7 +7,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import icons, style
+from . import calibration, icons, style
 from .models import MAX_DATASETS
 from .layout_config import KEY_PAIR, PANEL_ORDER
 from .volume import SLICE_LABELS
@@ -81,7 +81,7 @@ class SidebarController:
         if changed:
             for card in h.cards.values():
                 gap = 7 if compact else 11
-                card.layout().setContentsMargins(12, gap, 12, gap)
+                card.layout().setContentsMargins(9, gap, 9, gap)
                 card.layout().setSpacing(4 if compact else 8)
             if h._region_shown["left"]:
                 self._sync_left_min_width()
@@ -105,7 +105,17 @@ class SidebarController:
             h._size_mode = dlg.window_mode.currentData()
             if h._size_mode != previous_mode:
                 h._user_size = None
+            coordinates = dlg.coordinates()
+            if coordinates != h.coordinates:
+                h.coordinates = coordinates
+                if h.datasets:
+                    h._scale_undo = None
+                    calibration.share_missing((d.vol for d in h.datasets), coordinates)
+                    h._refresh_all()
+                    h._update_face_info()
+                    h._remember_session()
             if _PERSIST_UI:
+                coordinates.save(h._settings)
                 h._settings.setValue("startup/animate", dlg.animate.isChecked())
                 h._settings.setValue("startup/always_new", dlg.repeat.currentData())
                 h._settings.setValue("session/restore", dlg.restore.isChecked())
@@ -120,7 +130,10 @@ class SidebarController:
                 h._on_restore_builtin_defaults()
             else:
                 h._show_3d_on_open = dlg.defaults.show_3d.isChecked()
-                if dlg.defaults.choices() != dlg.initial_layout:
+                four = dlg.defaults.four_layout.currentData()
+                changed = four != h._four_layout_default
+                h._four_layout_default = four
+                if changed or dlg.defaults.choices() != dlg.initial_layout:
                     h.apply_layout_defaults(dlg.defaults.choices())
                 else:
                     h._save_ui_state()
@@ -463,8 +476,10 @@ class SidebarController:
             wave += " · 归一化"
         put("wave", wave)
         cnt = len(self.host.datasets)
-        put("compare", "" if cnt < 2 else f"{cnt}/{MAX_DATASETS}" + (
-            " · 已同步" if cnt > 1 and self.host.chk_sync.isChecked() else ""))
+        reached = sum(bool(self.host._limit_note(ds)) for ds in self.host.datasets) if cnt > 1 else 0
+        status = (f"{reached} 份已到末尾" if reached else
+                  "索引同步" if self.host.chk_sync.isChecked() else "")
+        put("compare", "" if cnt < 2 else f"{cnt}/{MAX_DATASETS}" + (" · " + status if status else ""))
 
     def _load_ui_state(self) -> None:
         """恢复上次的左栏状态；读不到或格式不对就退回默认。
@@ -472,6 +487,7 @@ class SidebarController:
         ``SEISVIEW_NO_PERSIST=1`` 时**读写都不做**（只挡保存不够：测试里会被上次
         留下的状态污染，跑不出"全新启动"的行为）。
         """
+        self.host.coordinates = calibration.Coordinates()
         if not _PERSIST_UI:
             self.host._group_expanded = dict(self.host.GROUP_DEFAULT)
             self.host._rail_keys = list(self.host.GROUP_ORDER)
@@ -482,6 +498,7 @@ class SidebarController:
             self.host._reset_layout_defaults()
             return
         s = self.host._settings
+        self.host.coordinates = calibration.Coordinates.read(s)
         self.host._group_expanded = dict(self.host.GROUP_DEFAULT)
         self.host._region_shown["left"] = bool(s.value("ui/left_visible", True, type=bool))
         raw = str(s.value("ui/groups", "", type=str))
@@ -506,8 +523,12 @@ class SidebarController:
         # 窗口大小是否跟随右侧排版自动调整（默认开）
         fallback = "smart" if s.value("ui/follow_layout", True, type=bool) else "fixed"
         self.host._size_mode = s.value("ui/window_mode", fallback, type=str)
+        self.host._four_layout = s.value("ui/four_layout")
         # 默认布局，旧配置曾用三视图预设的存在与否控制导入行为。
         self.host._reset_layout_defaults()
+        four = s.value("ui/four_layout_default", "last", type=str)
+        if four in ("1x4", "2x2"):
+            self.host._four_layout_default = four
         raw = str(s.value("ui/default3", "", type=str))
         if raw in THREE_KEYS:
             self.host._default3_key = raw
@@ -527,6 +548,7 @@ class SidebarController:
     def _reset_layout_defaults(self) -> None:
         """把"默认布局"清成内置的那一套（启动 / 无持久化时用）。"""
         self.host._show_3d_on_open = False
+        self.host._four_layout_default = "last"
         self.host._default3_key = ""
         self.host._default3_order = ()
         self.host._pair_defaults = {}
@@ -556,6 +578,8 @@ class SidebarController:
         s.setValue("ui/rail_keys", ",".join(k for k in self.host.GROUP_ORDER
                                             if k in self.host._rail_keys))
         s.setValue("ui/window_mode", self.host._size_mode)
+        s.setValue("ui/four_layout", {"mode": self.host.section_grid.mode})
+        s.setValue("ui/four_layout_default", self.host._four_layout_default)
         s.setValue("ui/show_3d_on_open", self.host._show_3d_on_open)
         s.setValue("ui/default3", self.host._default3_key)
         s.setValue("ui/default3_order", ",".join(self.host._default3_order))
@@ -713,6 +737,11 @@ class SidebarController:
 
         # 侧边栏收起不是“空间不足”，不该让工作区去吸收它让出的宽度：
         # 总窗口等量反向变化，右侧各块维持原来的像素尺寸。
+        duration = style.MOTION["sidebar"]
+        if reversing:
+            saved = self.host._region_sizes.get("left")
+            full = max(1, (saved[0] if saved else self.host._left_min_w) - self.host.LEFT_RAIL_W)
+            duration = style.travel_ms(duration, abs(new_left - old_left)/full)
         can_resize_window = self.host._follow_layout and not (self.host.isFullScreen() or self.host.isMaximized())
         if can_resize_window:
             avail = (self.host.screen() or QtGui.QGuiApplication.primaryScreen())
@@ -728,7 +757,7 @@ class SidebarController:
             if animate and abs(new_win - old_win) > 1:
                 self._animate_left_toggle(
                     old_left, new_left, float(old_win), float(new_win),
-                    chrome, on_done=_finished)
+                    chrome, duration, on_done=_finished)
                 self.host._save_ui_state()
                 return
             if abs(new_win - old_win) > 1:
@@ -743,7 +772,7 @@ class SidebarController:
             right_w = max(1, total - new_left)
 
         self.host._apply_sizes(self.host.body_split, [new_left, right_w],
-                               animate, duration=style.MOTION["sidebar"], on_done=_finished)
+                               animate, duration=duration, on_done=_finished)
         self.host._save_ui_state()
 
     def _stop_left_anim(self) -> None:
@@ -768,12 +797,11 @@ class SidebarController:
 
     def _animate_left_toggle(self, old_left: int, new_left: int,
                              old_win: float, new_win: float, chrome: int,
-                             on_done) -> None:
+                             duration: int, on_done) -> None:
         """窗口宽度与 splitter 比例同一条进度：两边一起滑，不再先跳后补。"""
         self._stop_left_anim()
         anchor = self.host._frame_anchor()
         off = self.host._client_offset()
-        duration = style.MOTION["sidebar"]
         # When the right pane can retain its width, let Qt assign all width changes
         # to the left pane. Avoid resizing every plot twice per native window resize.
         split = self.host.body_split
@@ -786,7 +814,7 @@ class SidebarController:
         anim.setDuration(duration)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutSine)
         self.host._left_animating = True
         self.host._auto_resize_depth += 1
 
@@ -815,9 +843,10 @@ class SidebarController:
         anim.valueChanged.connect(frame)
         anim.finished.connect(done)
         self._left_anim = anim
-        if not fixed_right:
-            from .workspace import ResizePreview
-            ResizePreview.attach(self.host, anim)
+        # Even with a fixed workspace width, a native resize causes repeated
+        # repaints of the moving plots. Reuse the frame until the sidebar settles.
+        from .workspace import ResizePreview
+        ResizePreview.attach(self.host, anim)
         anim.start(QtCore.QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def _pin_left_rail(self) -> None:

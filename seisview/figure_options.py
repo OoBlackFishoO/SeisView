@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from . import calibration
+
 LINE_COLORS = [
     ("黑", "#111827"), ("红", "#D62828"), ("蓝", "#1D4ED8"),
     ("绿", "#15803D"), ("橙", "#C2410C"), ("紫", "#7E22CE"),
@@ -96,16 +98,23 @@ class ExportFigureOptions:
     def section_axes(self, vol, mode, shot):
         """Return the labeling and matching half-cell boundaries for this section."""
         x0, x1, y0, y1 = vol.extent_of(mode)
-        x, y, bar = figure_labels(mode, self.language, self.offset_axis)
-        if mode == "shot":
+        dx, dy = calibration.axes(vol, mode)
+        offset = self.offset_axis and dx and calibration.step(vol, "shot")
+        x, y, bar = figure_labels(mode, self.language, bool(offset))
+        zh = self.language == "zh"
+        if not dx:
+            x = ("炮号" if zh else "Source index") if mode == "recv" else ("道号" if zh else "Trace index")
+        if not dy and mode == "time":
+            y = "炮号" if zh else "Source index"
+        if mode == "shot" and dx:
             shift = 0.
             if self.centered_axis:
                 shift = (x0+x1)/2
                 x = "横向距离 (m)" if self.language == "zh" else "Lateral distance (m)"
-            elif self.offset_axis:
+            elif offset:
                 shift = vol.ds * shot
             x0, x1 = x0-shift, x1-shift
-        if self.sample_axis and mode in ("shot", "recv"):
+        if (self.sample_axis or not dy) and mode in ("shot", "recv"):
             y0, y1 = -.5, vol.nt-.5
             y = "时间采样点序号" if self.language == "zh" else "Time sample number"
         return (x0, x1, y0, y1), x, y, bar

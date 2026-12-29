@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 
-from . import loaders, tasks
+from . import calibration, loaders, style, tasks
 from .display_pipeline import DisplayPipeline
 from .loaders import LoadCancelled, LoadError
 from .models import MAX_DATASETS, Dataset
@@ -51,9 +51,10 @@ def read_samples(path, key, roles, scales, extra, ctx, report, clim=("auto", 1.0
     return vol
 
 
-def restore_sources(saved, defaults, ctx):
+def restore_sources(saved, defaults, ctx, failures=None):
     """Read the whole group before touching the workspace. Cancellation discards the group."""
     result = []
+    failures = {} if failures is None else failures
     entries = saved.entries[:MAX_DATASETS]
     for i, entry in enumerate(entries):
         ctx.check()
@@ -69,27 +70,38 @@ def restore_sources(saved, defaults, ctx):
 
         report(0., "正在检查文件…")
         try:
-            if not entry.exists() or (entry.fingerprint and entry.fingerprint != loaders.source_version(path)):
+            if not entry.exists():
+                failures[i] = "未找到"
+                continue
+            if entry.fingerprint and entry.fingerprint != loaders.source_version(path):
+                failures[i] = "已变更"
                 continue
             infos = loaders.list_variables(path)
             ctx.check()
             info = next((v for v in infos if v.key == entry.key), None)
             if not info or info.ndim > 3:
+                failures[i] = "变量缺失" if not info else "维度变化"
                 continue
             roles = info.roles or (["time"] if info.ndim < 2 else
                                    loaders.get_axis_memory(f"{loaders.file_fingerprint(path)}:{entry.key}"))
             if not roles or len(roles) != max(1, info.ndim):
+                failures[i] = "核对轴序"
+                continue
+            if entry.scale_roles and tuple(roles) != entry.scale_roles:
+                failures[i] = "轴序变化"
                 continue
             extra = loaders.load_meta(path, entry.key)
             scales = entry.scales or tuple(extra.get(name) or fallback
                                            for name, fallback in zip(("dt", "dx", "ds"), defaults))
             mode = saved.display.get("clim_combo", "auto")
             vol = read_samples(path, entry.key, roles, scales, extra, ctx, report, (mode, 1.))
+            calibration.describe(vol, saved=entry.scale_sources)
             result.append((i, entry, infos, vol))
             ctx.report(.95 * (i + 1) / len(entries), f"{label}　已读取 {Path(path).name}")
         except (LoadCancelled, tasks.Cancelled):
             raise tasks.Cancelled() from None
         except Exception:
+            failures[i] = "读取失败"
             _LOG.warning("跳过不能恢复的数据 %s", Path(path).name, exc_info=True)
     ctx.check()
     return result
@@ -185,7 +197,10 @@ class DatasetService:
         idx = host.active if index is None else index
         if not 0 <= idx < len(host.datasets):
             return
+        host.recovery.removed_live(idx)
         removed = host.datasets.pop(idx)
+        if host.recovery.items:
+            host.recovery.sync_rows()
         host.pipeline.pop_base_clim(idx)
         host.active = min(host.active - int(idx < host.active), len(host.datasets) - 1)
         if removed.path and not any(d.path == removed.path for d in host.datasets):
@@ -235,6 +250,9 @@ class DatasetService:
         # 这样一次导入只读一次盘，不会出现"先读了第一个、又换一个重读"。
         host.tools.remember_source(path, infos)
         info = self.pick_variable(path, infos)
+        if isinstance(info, list):
+            self._restore_source(snap)
+            return host._import_paths([path], variables=(infos, info))
         if info is None:
             host.status.setText("已取消载入。")
             self._restore_source(snap)
@@ -249,8 +267,8 @@ class DatasetService:
             self._restore_source(snap)
         return ok
 
-    def pick_variable(self, path: str, infos: list):
-        """一个文件里有多个变量时，先让用户选一个；只有一个就直接用它。
+    def pick_variable(self, path: str, infos: list, *, replace=False):
+        """多变量文件支持一次选择多项，替换当前数据时仅选一项。
 
         返回 ``None`` 表示用户取消。**只有一个变量时不弹框** —— 弹一个"只有一个选项"
         的模态框只是多一次点击。
@@ -260,15 +278,70 @@ class DatasetService:
         if len(infos) == 1:
             return infos[0]
         dlg = VariableChoiceDialog(Path(path).name, infos, self.host)
+        if hasattr(dlg, "configure_source"):
+            dlg.configure_source(path, replace)
         self.pause_progress()
-        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            return None
-        return dlg.selected()
+        try:
+            return dlg.selected() if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted else None
+        finally:
+            if hasattr(dlg, "deleteLater"):
+                dlg.deleteLater()
+
+    def variable_index(self, path, key):
+        from .session import recent_id
+        uid = recent_id(path, key)
+        return next((i for i, d in enumerate(self.host.datasets)
+                     if d.path and recent_id(d.path, d.key) == uid), None)
+
+    def locate(self, index):
+        h = self.host
+        h._on_active_changed(index)
+        h.status.notify(f"已定位到数据 {index+1} · {h.datasets[index].key}")
+        return True
+
+    def prepare_variables(self, path, infos, items, *, separate=False):
+        """Resolve a file's selections once, without loading any of its members."""
+        from .batch_import import Selection
+        host = self.host
+        shared = {}
+        choices = []
+        for item in items:
+            if min(item.shape, default=1) < 1 or item.ndim > 3:
+                host._error("无法载入", f"{item.key} 需要非空且不超过三维的数组。")
+                return []
+            if item.ndim <= 1 or item.roles:
+                roles, remember = list(item.roles or ("time",)), False
+            else:
+                # Explicit per-variable memory wins over this import's shared answer.
+                remembered = self.resolve_roles(path, item, silent=True)
+                answer = remembered or shared.get(item.shape) or self.resolve_roles(path, item)
+                if not answer:
+                    return []
+                roles, remember = answer
+                if not separate and not remembered:
+                    shared[item.shape] = answer
+            extra = loaders.load_meta(path, item.key)
+            scales = tuple(float(extra.get(k) or spin.value()) for k, spin in
+                           zip(calibration.FIELDS, (host.spin_dt, host.spin_dx, host.spin_ds)))
+            choices.append(Selection(infos, item, roles, scales, remember))
+        return choices
+
+    def use_selected(self, replace=False):
+        h = self.host
+        info = h.table.current_info()
+        if info is None or not h.src_path or h._import_busy:
+            return False
+        existing = self.variable_index(h.src_path, info.key)
+        if existing is not None:
+            return self.locate(existing)
+        if not replace and len(h.datasets) + len(h.recovery.items) >= MAX_DATASETS:
+            h.status.notify("已达 4 份，可替换当前数据或在新窗口打开。")
+            return False
+        return h._import_paths([h.src_path], variables=(h.table.infos(), [info]),
+                               replace_current=replace)
 
     def load_selected_variable(self) -> None:
-        info = self.host.table.current_info()
-        if info is not None:
-            self.load_variable(info.key)
+        self.use_selected(replace=True)
 
     def load_variable(self, key: str, target: str | None = None) -> bool:
         """载入 ``key`` 变量。
@@ -336,10 +409,12 @@ class DatasetService:
         extra = loaders.load_meta(path, key)
         dt = float(extra.get("dt") or host.spin_dt.value())
         data = arr.reshape(1, 1, -1).astype(np.float32, copy=False)
-        return SeisVolume(name=f"{Path(path).stem}·{key}", data=data, dt=dt,
+        vol = SeisVolume(name=f"{Path(path).stem}·{key}", data=data, dt=dt,
                           dx=float(host.spin_dx.value()),
                           ds=float(host.spin_ds.value()),
                           meta={**extra.get("meta", {}), "source_roles": ["time"]})
+        calibration.describe(vol, "inherited" if host.datasets else "default")
+        return vol
 
     def read_volume(self, path: str, key: str, roles, dt: float, dx: float,
                     ds: float, extra: dict) -> SeisVolume:
@@ -451,6 +526,7 @@ class DatasetService:
             host._error("载入失败", f"{type(exc).__name__}: {exc}")
             return None
 
+        calibration.describe(vol, "inherited" if host.datasets else "default")
         if remember:
             loaders.set_axis_memory(f"{loaders.file_fingerprint(path)}:{key}", roles)
         return vol
@@ -543,6 +619,8 @@ class DatasetService:
                                     "含 0 长度维度，无法载入。")
             return False
         first_load = not host.datasets
+        if first_load and not host._restoring:
+            host._archive_unavailable()
         if path:
             vol.meta["file_version"] = loaders.source_version(path)
         ds = Dataset(vol=vol, path=path, key=key)
@@ -577,12 +655,14 @@ class DatasetService:
             return False
         if not host.datasets:
             return self.install_primary(vol, path, key)
-        if len(host.datasets) >= MAX_DATASETS:
-            host._error("已达上限", f"最多同时对比 {MAX_DATASETS} 份数据。")
+        reserved = 0 if host._restoring else len(host.recovery.items)
+        if len(host.datasets) + reserved >= MAX_DATASETS:
+            host._error("已达上限", f"最多同时对比 {MAX_DATASETS} 份数据。" +
+                        ("请先恢复或移除待恢复记录。" if reserved else ""))
             return False
         vols = [d.vol for d in host.datasets] + [vol]
         plan = compare_plan(vols)
-        if not plan.ok:
+        if not plan.ok and not self.defer_refresh:
             host._error("无法对比", compare_refusal(vols))
             return False
         if path:
@@ -656,6 +736,12 @@ class DatasetService:
         host.tools.seek_timer.stop()
         host._stop_layout_anim()
         host._stop_all_size_anims()
+        from .motion import Reveal
+        host._scale_undo = None
+        calibration.share_missing((ds.vol for ds in host.datasets), host.coordinates)
+        Reveal.cancel(host.body_split)
+        # Capture before disabling paint, which can produce an empty frame.
+        intro = Reveal.capture(host.welcome_content) if host.slice_empty.isVisible() else None
         host._window_target = None
         host._suppress_window_resize = True
         host.setUpdatesEnabled(False)
@@ -693,6 +779,10 @@ class DatasetService:
             host.trace_view.clear()
             if host._content_shown.get("right"):
                 host._ensure_view3d()          # 三维数据/面板要显示时才建 GL 控件
+            elif (host._gl_async and host.view3d is None and host._primed_view is None
+                  and "right" in host._available_panels()
+                  and (not host._gl_ready or host.section_grid.quad)):
+                host._gl_warmup.start(200)
             if host.view3d is not None:
                 host.view3d.set_volume(host.reference_vol)   # 三维永远跟最高维那份
             # 单道视图的读数靠左，避开右上角浮动按钮。
@@ -705,9 +795,8 @@ class DatasetService:
             if host.section_grid.quad:
                 host.sync_viewports(0)
             host._update_face_info()
-            summary = host.vol.meta.get("summary")     # SEG-Y/SU 带自己的载入摘要
-            if summary:
-                host.src_info.setText(summary)
+            if host.vol.meta.get("summary"):
+                host.src_info.setText(calibration.summary(host.vol))
             # Only now are the pane count, saved view, controls and size hints final.
             host._relayout_content(animate=False)
             if not animate_layout and host._window_target is not None:
@@ -716,6 +805,8 @@ class DatasetService:
         finally:
             host._suppress_window_resize = False
             host.setUpdatesEnabled(True)
+        if intro is not None:
+            Reveal.start(host.body_split, intro, center=True, duration=style.MOTION["home"])
         if animate_layout:
             host._animate_layout_change()
         host.update()

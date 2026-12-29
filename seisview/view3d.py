@@ -34,7 +34,7 @@ import pyqtgraph.opengl as gl
 from PySide6 import QtCore, QtGui
 from shiboken6 import isValid
 
-from . import render, style
+from . import style
 from .volume import SeisVolume
 
 
@@ -212,23 +212,14 @@ class VolumeView3D(gl.GLViewWidget):
         self.update()
 
     # ------------------------------------------------------------ 刷新
-    def update_faces(self, s: int, r: int, t: int,
-                     faces: dict[str, tuple[np.ndarray, tuple[float, float]]],
-                     cmap: str) -> None:
-        """只上传本轮发生变化的切片，未提供的面保留原贴图和变换。
-
-        ``faces[mode] = (二维显示数组, 色标)``，数组由 ``volume.display_face``
-        产出，与二维剖面**完全相同**（含同一套抽稀、AGC 与色标）。这里只负责
-        摆方向、上色，不再自己算 AGC / 抽稀 / 色标 —— 否则三维与二维会再次分叉。
-        """
+    def update_faces(self, s: int, r: int, t: int, textures: dict[str, np.ndarray]) -> None:
+        """Apply prepared RGBA planes together on the GUI thread."""
         if self._vol is None:
             return
         self._s, self._r, self._t = s, r, t
 
-        if "shot" in faces:
-            shot_img = render.face_texture(
-                render.face_orientation(faces["shot"][0], "shot"),
-                cmap, faces["shot"][1])
+        if "shot" in textures:
+            shot_img = textures["shot"]
             item = self._faces["shot"]
             item.setData(shot_img)
             item.resetTransform()
@@ -237,10 +228,8 @@ class VolumeView3D(gl.GLViewWidget):
             item.rotate(90, 1, 0, 0)                 # 局部 y → 世界 Z
             item.translate(0, self._disp(1, s), 0)
 
-        if "recv" in faces:
-            recv_img = render.face_texture(
-                render.face_orientation(faces["recv"][0], "recv"),
-                cmap, faces["recv"][1])
+        if "recv" in textures:
+            recv_img = textures["recv"]
             item = self._faces["recv"]
             item.setData(recv_img)
             item.resetTransform()
@@ -249,10 +238,8 @@ class VolumeView3D(gl.GLViewWidget):
             item.rotate(120, 1, 1, 1)
             item.translate(self._disp(0, r), 0, 0)
 
-        if "time" in faces:
-            time_img = render.face_texture(
-                render.face_orientation(faces["time"][0], "time"),
-                cmap, faces["time"][1])
+        if "time" in textures:
+            time_img = textures["time"]
             item = self._faces["time"]
             item.setData(time_img)
             item.resetTransform()

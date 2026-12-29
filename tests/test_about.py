@@ -46,16 +46,14 @@ class AboutTests(unittest.TestCase):
     def test_local_history(self):
         d = self.dialog
         self.assertIsNone(d.manager)
-        self.assertEqual(list(history())[:4], ["v0.8.11", "v0.7.8", "v0.6.10", "v0.5.0"])
-        self.assertEqual(len(history()), 9)
-        self.assertIn("v0.7.8", d.previous.text())
-        self.assertIn("四图对比", d.details.toPlainText())
-        d.versions.setCurrentIndex(1)
-        self.assertIn("v0.6.10", d.previous.text())
-        self.assertIn("f-k", d.details.toPlainText())
-        d.versions.setCurrentIndex(2)
-        self.assertIn("v0.5.0", d.previous.text())
-        self.assertIn("Ctrl+N", d.details.toPlainText())
+        self.assertEqual(list(history())[:4], ["v0.9.13", "v0.8.11", "v0.7.8", "v0.6.10"])
+        for i, (previous, feature) in enumerate((
+            ("v0.8.11", "质量分析"), ("v0.7.8", "四图对比"),
+            ("v0.6.10", "f-k"), ("v0.5.0", "Ctrl+N"),
+        )):
+            d.versions.setCurrentIndex(i)
+            self.assertIn(previous, d.previous.text())
+            self.assertIn(feature, d.details.toPlainText())
         self.assertIsNone(d.manager)
         self.assertIn("MIT License", (ROOT / "LICENSE").read_text(encoding="utf8"))
 

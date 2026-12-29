@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from .volume import SLICE_LABELS
-from .widgets import (ColormapCombo, DisclosureButton, DisclosurePanel, FoldCard, MarkedCheckBox,
+from .widgets import (ActionButton, ColormapCombo, DisclosureButton, DisclosurePanel, FoldCard, MarkedCheckBox,
+                      ScaleSpinBox,
                       SegmentedControl, SliderRow, VariableTable,
                       WheelSafeComboBox, WheelSafeDoubleSpinBox,
                       WheelSafeSpinBox)
@@ -18,6 +19,27 @@ CLIM_MODES = [("自动", "auto"), ("P95", "p95"), ("P98", "p98"),
 AGC_WINDOWS = [("整道", 0), ("11 点", 11), ("21 点", 21), ("51 点", 51),
                ("101 点", 101), ("201 点", 201), ("301 点", 301),
                ("501 点", 501), ("1001 点", 1001)]
+
+
+def confirm_scale_overrides(parent, changes):
+    """Ask once before replacing any differing file intervals in a batch."""
+    lines = []
+    for number, header, old, new, axes in changes:
+        parts = []
+        for i in axes:
+            if header[i] is None or new[i] in (old[i], header[i]):
+                continue
+            factor, unit = (1000, "ms") if i == 0 else (1, "m")
+            parts.append(f"{('dt', 'dx', 'ds')[i]} {old[i]*factor:g} → {new[i]*factor:g} {unit}")
+        if parts:
+            lines.append(f"数据 {number}    " + "，".join(parts))
+    if not lines:
+        return True
+    box = QtWidgets.QMessageBox
+    return box.question(parent, "覆盖文件标尺？",
+                        "以下间隔与文件记录不同，仅修改工作区，不重采样。\n\n"
+                        + "\n".join(lines) + "\n\n确定继续应用？",
+                        box.Yes | box.Cancel, box.Cancel) == box.Yes
 
 
 class SettingsCards:
@@ -36,19 +58,26 @@ class SettingsCards:
         self.host.source_rows.setSpacing(4)
         self.host.sources.hide()
         lay.addWidget(self.host.sources)
-        self.host.table = VariableTable()
+        self.host.table = VariableTable(compact=True)
         self.host.table.setMinimumHeight(86)
         self.host.table.hide()
         self.host.table.itemSelectionChanged.connect(self.host._on_variable_selected)
-        self.host.table.itemDoubleClicked.connect(lambda _i: self.host._load_selected_variable())
+        self.host.table.itemDoubleClicked.connect(lambda _i: self.host.dataset_service.use_selected())
         lay.addWidget(self.host.table)
 
-        self.host.btn_load = QtWidgets.QPushButton("载入所选变量")
-        self.host.btn_load.setObjectName("Primary")
+        self.host.btn_load = QtWidgets.QPushButton("替换当前")
+        self.host.btn_load.setObjectName("Ghost")
         self.host.btn_load.setEnabled(False)
-        self.host.btn_load.clicked.connect(self.host._load_selected_variable)
+        self.host.btn_load.clicked.connect(lambda: self.host.dataset_service.use_selected(replace=True))
         self.host.btn_load.hide()
-        lay.addWidget(self.host.btn_load)
+        actions = QtWidgets.QHBoxLayout()
+        self.host.btn_variable_compare = QtWidgets.QPushButton("＋ 对比")
+        self.host.btn_variable_compare.setObjectName("Primary")
+        self.host.btn_variable_compare.clicked.connect(lambda: self.host.dataset_service.use_selected())
+        self.host.btn_variable_compare.hide()
+        actions.addWidget(self.host.btn_load, 1)
+        actions.addWidget(self.host.btn_variable_compare, 1)
+        lay.addLayout(actions)
 
         self.host.src_info = QtWidgets.QLabel("尚未载入数据")
         self.host.src_info.setObjectName("Hint")
@@ -70,29 +99,61 @@ class SettingsCards:
         scales = QtWidgets.QWidget()
         grid = QtWidgets.QGridLayout(scales)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(8)
+        grid.setHorizontalSpacing(4)
         grid.setVerticalSpacing(5)
         section.addWidget(DisclosurePanel(self.host.btn_scales, scales))
-        self.host.spin_dt = self.host._spin(0.000001, 1.0, 0.001, 6, " s")
-        self.host.spin_dx = self.host._spin(0.01, 10000.0, 12.5, 3, " m")
-        self.host.spin_ds = self.host._spin(0.01, 10000.0, 25.0, 3, " m")
-        for i, (name, w) in enumerate([("采样间隔 dt", self.host.spin_dt),
-                                       ("检波器间距 dx", self.host.spin_dx),
-                                       ("炮点间距 ds", self.host.spin_ds)]):
+        self.host.spin_dt = self.host._spin(0.000001, 1.0, 0.001, 6, " s", scale=True)
+        self.host.spin_dx = self.host._spin(0.01, 10000.0, 12.5, 3, " m", scale=True)
+        self.host.spin_ds = self.host._spin(0.01, 10000.0, 25.0, 3, " m", scale=True)
+        self.host.scale_actions = []
+        self.host.scale_labels = []
+        for i, (name, w) in enumerate([("时间 dt", self.host.spin_dt),
+                                       ("道距 dx", self.host.spin_dx),
+                                       ("炮距 ds", self.host.spin_ds)]):
             lab = QtWidgets.QLabel(name)
             lab.setObjectName("Hint")
             grid.addWidget(lab, i, 0)
             grid.addWidget(w, i, 1)
+            action = QtWidgets.QPushButton()
+            action.setObjectName("ScaleOrigin")
+            # Keep the spin boxes still when a preset becomes a manual override.
+            action.setIconSize(QtCore.QSize(15, 15))
+            action.setMinimumWidth(action.fontMetrics().horizontalAdvance("手动") + 34)
+            action.clicked.connect(lambda checked=False, k=i: self.host._choose_scale(k))
+            grid.addWidget(action, i, 2)
+            self.host.scale_actions.append(action)
+            self.host.scale_labels.append(lab)
         # 改完立刻生效（原先改了要重新载入才看得出差别），并同步三视图的标尺
         for w in (self.host.spin_dt, self.host.spin_dx, self.host.spin_ds):
             w.editingFinished.connect(self.host._apply_scales)
+            w.stepped.connect(self.host._apply_scales)
+        tools = QtWidgets.QHBoxLayout()
+        tools.setSpacing(4)
+        grid.addLayout(tools, 3, 0, 1, 3)
+        self.host.confirm_scales = ActionButton("启用参考值")
+        self.host.confirm_scales.setToolTip("将当前数据未设置的标尺按参考值手动设定")
+        self.host.confirm_scales.clicked.connect(self.host._confirm_scales)
+        self.host.apply_all_scales = ActionButton("应用到全部")
+        self.host.apply_all_scales.setToolTip("仅复制已启用轴的标尺。保留原始文件和采样值。")
+        self.host.apply_all_scales.clicked.connect(self.host._apply_all_scales)
+        self.host.undo_scales = ActionButton("撤销")
+        self.host.undo_scales.setToolTip("恢复上次批量应用之前的各份标尺")
+        self.host.undo_scales.clicked.connect(self.host._undo_scales)
+        for button in (self.host.confirm_scales, self.host.apply_all_scales, self.host.undo_scales):
+            button.setObjectName("Ghost")
+            button.setStyleSheet("QPushButton { padding: 4px 5px; }")
+            tools.addWidget(button)
+        self.host._scale_undo = None
 
     @staticmethod
     def _spin(lo: float, hi: float, val: float, decimals: int,
-              suffix: str) -> QtWidgets.QDoubleSpinBox:
-        box = WheelSafeDoubleSpinBox()          # 滚轮不改值，见 widgets._NoWheelMixin
-        box.setRange(lo, hi)
+              suffix: str, *, scale=False) -> QtWidgets.QDoubleSpinBox:
+        box = ScaleSpinBox() if scale else WheelSafeDoubleSpinBox()
         box.setDecimals(decimals)
+        box.setRange(lo, hi)
+        if scale:
+            box.setKeyboardTracking(False)
+            box.setToolTip("按末位非零数字增减。可直接输入数值，按 Enter 生效。")
         box.setValue(val)
         box.setSuffix(suffix)
         box.setSingleStep(10 ** (-decimals))
@@ -113,6 +174,11 @@ class SettingsCards:
         self.host.chk_sync.setChecked(True)
         self.host.chk_sync.toggled.connect(self.host._on_sync_toggle)
         lay.addWidget(self.host.chk_sync)
+        shared = self.host.chk_common = MarkedCheckBox("仅播放共同范围")
+        shared.setToolTip("按切片索引限制到最短的可滚动记录，固定切片保持不动。")
+        shared.hide()
+        shared.toggled.connect(self.host._common_changed)
+        lay.addWidget(shared)
 
         self.host.btn_add = QtWidgets.QPushButton("＋ 添加数据")
         self.host.btn_add.clicked.connect(self.host.add_compare_file)

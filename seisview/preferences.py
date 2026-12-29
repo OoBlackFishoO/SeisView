@@ -2,7 +2,8 @@
 import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import style
+from . import calibration, style
+from .settings_cards import SettingsCards
 from .about import show_about
 from .figure_assistant import AI_LABEL, endpoint
 from .widgets import MarkedCheckBox, SplitDefaultsDialog, WheelSafeComboBox
@@ -115,7 +116,8 @@ class PreferencesDialog(QtWidgets.QDialog):
         layout.addWidget(reset, 0, QtCore.Qt.AlignLeft)
         layout.addStretch()
         self.defaults = SplitDefaultsDialog(parent.layout_default_groups(), self,
-                                            show_3d=parent._show_3d_on_open)
+                                            show_3d=parent._show_3d_on_open,
+                                            four_layout=parent._four_layout_default)
         self.initial_layout = self.defaults.choices()
         self.tabs.addTab(self.defaults, "默认布局")
         startup = QtWidgets.QWidget()
@@ -160,6 +162,7 @@ class PreferencesDialog(QtWidgets.QDialog):
         hint.setObjectName("Hint")
         actions.addWidget(hint)
         actions.addStretch()
+        self._coordinate_tab(parent.coordinates)
         self.ai = QtWidgets.QWidget()
         self.tabs.addTab(self.ai, "实验性功能")
         api = QtWidgets.QFormLayout(self.ai)
@@ -204,6 +207,56 @@ class PreferencesDialog(QtWidgets.QDialog):
         for b in self.findChildren(QtWidgets.QPushButton):
             b.setAutoDefault(False)
         self.resize(700, self.sizeHint().height())
+
+    def _coordinate_tab(self, current):
+        page = QtWidgets.QWidget()
+        self.tabs.addTab(page, "坐标与标尺")
+        column = QtWidgets.QVBoxLayout(page)
+        column.setContentsMargins(20, 22, 20, 18)
+        column.setSpacing(16)
+        form = QtWidgets.QFormLayout()
+        column.addLayout(form)
+        self.coordinate_mode = WheelSafeComboBox()
+        for name, key in (("自动", "auto"), ("索引坐标", "index"), ("物理坐标 · 缺失时使用预设", "physical")):
+            self.coordinate_mode.addItem(name, key)
+        self.coordinate_mode.setCurrentIndex(self.coordinate_mode.findData(current.mode))
+        form.addRow("默认坐标", self.coordinate_mode)
+        description = QtWidgets.QLabel()
+        description.setWordWrap(True)
+        description.setObjectName("Hint")
+        column.addWidget(description)
+        fields = QtWidgets.QWidget()
+        form = QtWidgets.QFormLayout(fields)
+        form.setContentsMargins(0, 8, 0, 4)
+        form.setVerticalSpacing(12)
+        dt, dx, ds = current.preset
+        self.presets = (
+            SettingsCards._spin(.001, 1000, dt*1000, 3, " ms", scale=True),
+            SettingsCards._spin(.01, 10000, dx, 3, " m", scale=True),
+            SettingsCards._spin(.01, 10000, ds, 3, " m", scale=True))
+        for label, box in zip(("时间采样间隔 dt", "检波点间距 dx", "炮点间距 ds"), self.presets):
+            form.addRow(label, box)
+        column.addWidget(fields)
+        note = QtWidgets.QLabel("仅改变坐标和分析单位。保留文件标尺与手动设置，不修改原始采样。")
+        note.setWordWrap(True)
+        note.setObjectName("Hint")
+        column.addStretch()
+        column.addWidget(note)
+
+        def update_mode():
+            mode = self.coordinate_mode.currentData()
+            fields.setEnabled(mode == "physical")
+            description.setText({
+                "auto": "各轴独立使用已有标尺。没有间隔信息时直接显示采样点、道号或炮号。",
+                "index": "剖面和波形使用索引，频率按周/采样显示。切回自动后恢复已有的物理单位。",
+                "physical": "为缺少标尺的轴设置常用间隔，来源显示为「预设」。同形数据标尺冲突时，缺失的轴仍按索引显示。",
+            }[mode])
+        self.coordinate_mode.currentIndexChanged.connect(update_mode)
+        update_mode()
+
+    def coordinates(self):
+        dt, dx, ds = (box.value() for box in self.presets)
+        return calibration.Coordinates(self.coordinate_mode.currentData(), (dt/1000, dx, ds))
 
     def pick(self, key):
         if not key:

@@ -22,6 +22,54 @@ def run(win, folder, splash=None):
         QtCore.QTimer.singleShot(ms, loop.quit)
         loop.exec()
 
+    def check_png(name, kind="png"):
+        from .analysis_export import write
+        target = folder / f"export-{name}.png"
+        write(inspector, target, kind)
+        exported = QtGui.QImage(str(target))
+        assert not exported.isNull() and max(exported.width(), exported.height()) >= 2400
+        assert exported.pixelColor(0, 0) == QtGui.QColor("#ffffff")
+        log("HD PNG", name, exported.size())
+
+    def check_preview():
+        from .analysis_png import save_image
+        from .analysis_preview import PngPreview
+        path = folder / "preview-output.png"
+        generation = inspector.generation
+
+        def save(parent, image):
+            save_image(inspector, path, image, generation, parent=parent)
+            return True
+
+        def wait_ready():
+            deadline = perf_counter()+8
+            while not preview.save.isEnabled() and perf_counter() < deadline:
+                settle(40)
+            assert preview.isVisible() and preview.save.isEnabled(), preview.view.message
+
+        preview = PngPreview(inspector, "marked", save)
+        try:
+            preview.open()
+            wait_ready()
+            preview.grab().save(str(folder / "analysis-png-preview.png"))
+            preview.bare.click()
+            preview.theme.click()
+            wait_ready()
+            assert not path.exists()
+            preview.zoom.click()
+            assert preview.view.zoomed
+            preview.grab().save(str(folder / "analysis-png-zoom.png"))
+            preview.bare.click()
+            preview.theme.click()
+            wait_ready()
+            preview.save.click()
+            assert preview.result() == QtWidgets.QDialog.Accepted
+            assert QtGui.QImage(str(path)) == preview.view.image
+            log("PNG preview, theme, chart-only, 1:1 and exact full-size save passed")
+        finally:
+            preview.close()
+            preview.deleteLater()
+
     def capture(name):
         image = win.grab()
         if win.view3d is not None and win.view3d.isVisible():
@@ -34,9 +82,16 @@ def run(win, folder, splash=None):
         image.save(str(folder / f"{name}.png"))
 
     def verify_gl(name):
+        deadline = perf_counter() + 5
+        while (not win._view3d_failed and perf_counter() < deadline
+               and (win.view3d is None or not win.view3d.isVisible() or not win.view3d.isValid()
+                    or len(win.view3d.face_keys) < 3 or win._volume_faces.busy)):
+            settle(25)
         view = win.view3d
-        assert view is not None and view.isValid() and view.isVisible(), win.status.text()
-        assert len(view._faces) == 3
+        assert view is not None and view.isValid() and view.isVisible(), (
+            win.status.text(), win._content_shown, win.work_tree.sizes(), win._gl_loading,
+            view and (view.isVisible(), view.isValid(), view.size()))
+        assert len(view._faces) == len(view.face_keys) == 3 and not win._volume_faces.busy
         img = view.grabFramebuffer()
         assert not img.isNull()
         pixels = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(-1, 4)
@@ -145,18 +200,19 @@ def run(win, folder, splash=None):
         about = AboutDialog(win)
         about.show()
         settle(120)
-        from . import __version__
+        from . import __version__, style
         from .about import history
         assert any(label.text() == "v" + __version__ for label in about.findChildren(QtWidgets.QLabel))
-        assert about.versions.currentText() == next(iter(history()))
-        assert "v0.7.8" in about.previous.text() and "四图对比" in about.details.toPlainText()
-        about.versions.setCurrentIndex(1)
-        assert "v0.6.10" in about.previous.text() and "f-k" in about.details.toPlainText()
+        versions = list(history())
+        assert about.versions.currentText() == versions[0]
+        for version, feature in (("v0.9.13", "质量分析"), ("v0.8.11", "四图对比"),
+                                 ("v0.7.8", "f-k"), ("v0.6.10", "Ctrl+N")):
+            index = versions.index(version)
+            about.versions.setCurrentIndex(index)
+            assert versions[index+1] in about.previous.text() and feature in about.details.toPlainText()
         assert about.manager is None and (ROOT / "LICENSE").read_text(encoding="utf8").startswith("MIT")
         about.versions.setCurrentIndex(0)
         about.grab().save(str(folder / "about.png"))
-        about.versions.setCurrentIndex(2)
-        assert "v0.5.0" in about.previous.text() and "Ctrl+N" in about.details.toPlainText()
         about.close()
         about.deleteLater()
         log("offline about, stable history and bundled license passed")
@@ -192,11 +248,24 @@ def run(win, folder, splash=None):
         rect = view._tag.sceneBoundingRect()
         assert rect.right() < point.x() and view.getViewBox().sceneBoundingRect().contains(rect)
         capture("line-hover")
+        chosen = [dict(ds.pos) for ds in win.datasets]
+        target = view.viewport()
+        for kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease,
+                     QtCore.QEvent.MouseButtonDblClick, QtCore.QEvent.MouseButtonRelease):
+            left = QtCore.Qt.LeftButton
+            app.sendEvent(target, QtGui.QMouseEvent(
+                kind, QtCore.QPointF(point), QtCore.QPointF(target.mapToGlobal(point)), left,
+                QtCore.Qt.NoButton if kind == QtCore.QEvent.MouseButtonRelease else left, QtCore.Qt.NoModifier))
+        settle(60)
+        assert [dict(ds.pos) for ds in win.datasets] == chosen
+        assert all(sum(isinstance(item, type(p.view._line)) and item.isVisible()
+                       for item in p.view.scene().items()) == 1 for p in win.panels)
+        log("reference double-click kept the picked trace and one visible marker per section")
         move_mouse(view, view.image_rect().center())
         assert not view._tag.isVisible()
         win._on_pick(1, 36, 175)
         log("reference hover and edge alignment passed")
-        from .analysis_dialog import TIME_FREQ, FK, REGION, MEASURE
+        from .analysis_dialog import AMPLITUDE, TIME_FREQ, FK, AUTO_CORR, REGION, MEASURE, FX, BANDS
         assert win.btn_analysis.isVisible()
         # Idle preparation yields between groups and can pause during interaction.
         deadline = perf_counter() + 4
@@ -228,7 +297,7 @@ def run(win, folder, splash=None):
         nav = inspector.navigation
         original = inspector.index.value()
         track = inspector.playhead
-        assert nav.isVisible() and track.width() > 120 and not nav.workspace.isVisible()
+        assert nav.isVisible() and track.width() > 120 and nav.following
         track_width = track.width()
         for event, pos in ((QtCore.QEvent.MouseButtonPress, 1), (QtCore.QEvent.MouseMove, 6),
                            (QtCore.QEvent.MouseButtonRelease, 7)):
@@ -241,11 +310,11 @@ def run(win, folder, splash=None):
             settle(160 if event == QtCore.QEvent.MouseMove else 60)
             if event == QtCore.QEvent.MouseMove:
                 assert inspector._drawn == inspector._spectra[0][2] == 6
-                assert not nav.workspace.isVisible() and track.width() == track_width
+                assert track.width() == track_width
                 assert inspector.action.isEnabled() and win.pos["shot"] == original
         settle(200)
         assert track.position() == inspector._drawn == 7 and win.pos["shot"] == original
-        assert inspector.action.isEnabled() and not nav.following and nav.workspace.isVisible()
+        assert inspector.action.isEnabled() and not nav.following and track.width() == track_width
         inspector.grab().save(str(folder / "analysis-navigation.png"))
         analysis_geometry = inspector.geometry()
         inspector.diff_tab.click()
@@ -266,14 +335,14 @@ def run(win, folder, splash=None):
         assert not inspector.difference.details.isVisible()
         inspector.grab().save(str(folder / "difference-navigation.png"))
         nav.return_action.trigger()
-        assert not nav.workspace.isVisible() and inspector.difference.position == original
+        assert nav.following and inspector.difference.position == original
         inspector.pages.button(0).click()
         settle(200)
         assert inspector.geometry() == analysis_geometry
         assert inspector.index.value() == original
         log("analysis local seek, shared difference position and follow passed")
 
-        def drag_section(start, end):
+        def drag_section(start, end, verify_live=False):
             section = inspector.section
             target = section.viewport()
             for kind, xy in ((QtCore.QEvent.MouseButtonPress, start),
@@ -285,6 +354,19 @@ def run(win, folder, splash=None):
                     kind, QtCore.QPointF(p), QtCore.QPointF(target.mapToGlobal(p)),
                     none if kind == QtCore.QEvent.MouseMove else left,
                     none if kind == QtCore.QEvent.MouseButtonRelease else left, QtCore.Qt.NoModifier))
+                if verify_live and kind == QtCore.QEvent.MouseMove:
+                    def current():
+                        if inspector.live_field_region:
+                            field = inspector.wavefield
+                            return (field.previewing and field.result is not None
+                                    and tuple(field.x[[0, -1]]) == inspector.selection[:2])
+                        return inspector._spectra[0][3] == inspector.selection
+
+                    deadline = perf_counter()+4
+                    while not current() and perf_counter() < deadline:
+                        settle(25)
+                    assert section.drag is not None and current()
+                    assert not inspector.ensure_result()
             settle(180)
 
         drag_section((30, 80), (53, 290))
@@ -331,7 +413,80 @@ def run(win, folder, splash=None):
             assert values == [field.text() for _, field in inspector.readout.fields if field.isVisible()]
             plot.reset()
             plot.save_png(folder / (name + "-plot.png"), inspector.caption)
+            check_png(name)
             log(name, "single map, synchronized switch, shared dB, zoom, cursor and PNG passed")
+            if kind == TIME_FREQ:
+                from .analysis_export import matrix
+                assert inspector.tf_method.currentData() == "stft"
+                inspector.tf_method.setCurrentIndex(inspector.tf_method.findData("cwt"))
+                deadline = perf_counter()+8
+                while not inspector.result_current() and perf_counter() < deadline:
+                    settle(30)
+                assert inspector.result_current(), inspector.message.text()
+                values, meta = matrix(inspector)
+                assert meta["kind"] == "cwt" and meta["omega0"] == 6
+                assert values.shape[1] == window[3]-window[2]+1
+                assert inspector.selection == window and inspector.geometry() == analysis_geometry
+                np.testing.assert_allclose([s.db.max() for s in plot.samples], [-6.0206, 0.], atol=.001)
+                inspector.grab().save(str(folder / "morlet-cwt.png"))
+                check_png("morlet-cwt")
+                inspector.tf_method.setCurrentIndex(0)
+                settle(160)
+                assert matrix(inspector)[1]["kind"] == "stft"
+                log("STFT and Morlet CWT switching, shared scale, gate and export passed")
+        for kind in (AMPLITUDE, FK):
+            inspector.kinds.button(kind).click()
+            settle(180)
+            inspector.select.click()
+            drag_section((4, 22), (48, 445), verify_live=True)
+            drag_section((24, 194), (30, 237), verify_live=True)
+            assert inspector.action.isEnabled()
+        inspector.links.direction.setCurrentIndex(1)
+        deadline = perf_counter()+6
+        while inspector.links.component is None and perf_counter() < deadline:
+            settle(20)
+        assert inspector.links.component is not None, inspector.links.label.text()
+        check_png("direction", "component")
+        inspector.links.clear.click()
+        for kind, name in ((FX, "fx"), (BANDS, "frequency_bands")):
+            inspector.kinds.button(kind).click()
+            deadline = perf_counter()+6
+            while not inspector.result_current() and perf_counter() < deadline:
+                settle(20)
+            assert inspector.result_current(), inspector.message.text()
+            values, meta = matrix(inspector)
+            assert meta["kind"] == name and inspector.geometry() == analysis_geometry
+            if kind == FX:
+                np.testing.assert_allclose([s.db.max() for s in inspector.spectrum.samples], [-6.0206, 0.], atol=.001)
+            else:
+                grid = inspector.band_grid
+                assert len(grid.maps) == 4 and grid.isVisible()
+                np.testing.assert_allclose(values.sum(axis=0), grid.maps[0], atol=2.e-6)
+                settle(90)
+                for plot in grid.plots:
+                    x = plot.trace_cursor.line.value()
+                    y = sum(plot.viewRange()[1]) / 2
+                    point = plot.mapFromScene(plot.vb.mapViewToScene(QtCore.QPointF(x, y)))
+                    move_mouse(plot, point)
+                    assert plot.trace_cursor.tag.isVisible()
+                    assert plot.viewport().cursor().shape() == QtCore.Qt.SizeHorCursor
+                    app.sendEvent(plot.viewport(), QtCore.QEvent(QtCore.QEvent.Leave))
+                    assert not plot.trace_cursor.tag.isVisible()
+            settle(260)
+            inspector.grab().save(str(folder / (name + ".png")))
+            check_png(name)
+        log("f-x spectrum, directional filtering, linked band views and export passed")
+        inspector.kinds.button(AUTO_CORR).click()
+        settle()
+        auto = inspector.autocorr
+        assert auto.isVisible() and np.isclose(auto.data[0], 1.) and inspector.geometry() == analysis_geometry
+        auto.limit.setValue(140)
+        inspector.grab().save(str(folder / "analysis-autocorrelation.png"))
+        check_png("autocorrelation")
+        auto.positive.click()
+        assert auto.lags[0] == 0 and auto.lags[-1] == 140
+        inspector.clear_selection()
+        log("live spectrum selections, f-k and single-trace autocorrelation passed")
         inspector.pages.button(1).click()
         inspector.methods.button(MEASURE).click()
         inspector.pick((1, 35))
@@ -348,7 +503,8 @@ def run(win, folder, splash=None):
         np.testing.assert_allclose(vb.viewRange(), inspector.section.full)
         inspector.methods.button(REGION).click()
         settle()
-        assert not inspector.readout.isVisible() and not inspector.select.isVisible()
+        assert not inspector.readout.isVisible() and inspector.select.isVisible()
+        inspector.select.click()
         drag_section((8, 100), (55, 460))
         assert inspector.selection[:2] == (8, 55)
         drag_section((30, 300), (34, 333))
@@ -356,14 +512,189 @@ def run(win, folder, splash=None):
         assert all(ds.vol.name in inspector.clipboard_text for ds in win.datasets)
         assert "50.000%" in inspector.clipboard_text
         inspector.grab().save(str(folder / "statistics.png"))
+        check_png("statistics")
+        inspector._export_menu()
+        bare_png = next(a for a in inspector.menu.actions() if "仅保留图表" in a.text())
+        bare_png.trigger()
+        assert bare_png.isChecked()
+        check_png("statistics-bare")
+        bare_png.trigger()
         saved = inspector.selection
         inspector.methods.button(MEASURE).click()
         assert inspector.points == [(1, 35), (31, 98)]
         inspector.methods.button(REGION).click()
         assert inspector.selection == saved
+        inspector.transform_tab.click()
+        field = inspector.wavefield
+        for method, option, name in ((0, 0, "radon"), (0, 1, "parabolic"), (0, 2, "hyperbolic"),
+                                     (1, 0, "lag"), (2, 0, "envelope"), (2, 1, "phase"),
+                                     (2, 2, "frequency")):
+            if method == 0:
+                field.curve.button(option).click()
+            elif method == 2:
+                if not field.attributes:
+                    inspector.attributes_tab.click()
+                field.attribute.button(option).click()
+            else:
+                inspector.compare_tab.click()
+                inspector.correlation_tab.click()
+                other = field.pair_view.other
+                assert other.isVisible() and other.backdrop.image is not None
+                target_image = other.backdrop.image
+            if option == 0:
+                assert inspector.selection == (0, inspector.section.cols-1, 0, inspector.section.rows-1)
+                inspector.select_region(saved)
+            deadline = perf_counter() + 8
+            while not inspector.action.isEnabled() and perf_counter() < deadline:
+                settle(40)
+            assert field.result is not None, field.message.text()
+            assert inspector.geometry() == analysis_geometry
+            assert inspector.selection == saved and field.plot.isVisible()
+            if field.paired:
+                valid = field.result.best >= 0
+                assert valid.any() and np.all(field.result.lags[field.result.best[valid]] == 0)
+                assert np.nanmax(np.abs(field.result.refined)) == 0
+                pair_view = field.pair_view
+                assert pair_view.other.isVisible() and pair_view.other.bounds == saved
+                assert pair_view.other.backdrop.image is target_image
+                assert inspector.select.isVisible() and not inspector.select.isChecked()
+                field.select_trace(18)
+                geometry = inspector.body.geometry()
+                for trigger, popup, key in ((inspector.range_bar, inspector.range_bar.editor, "range"),
+                                            (pair_view.display_button, pair_view.settings, "legend"),
+                                            (pair_view.more, pair_view.details, "lag-details")):
+                    trigger.click()
+                    settle(75)
+                    assert popup.isVisible() and inspector.body.geometry() == geometry
+                    popup.grab().save(str(folder / f"analysis-{key}.png"))
+                    popup.close()
+                log("analysis editors and lag details preserved plot geometry")
+                x = saved[0] + 18
+                start = (x, 40)
+                section = inspector.section
+                move_mouse(section, section.mapFromScene(section.vb.mapViewToScene(QtCore.QPointF(*start))))
+                assert section.viewport().cursor().shape() == QtCore.Qt.SizeHorCursor
+                drag_section(start, (x+6, 40))
+                assert section.line.value() == pair_view.other.line.value() == x+6
+                assert pair_view.guide.value() == x+6
+                drag_section((x+6, 40), (saved[1]+4, 40))
+                assert section.line.value() == pair_view.other.line.value() == saved[1]
+                assert pair_view.pick[0] == saved[1]
+                drag_section((saved[1], 40), (x+6, 40))
+                assert inspector.selection == saved
+                log("correlation target on entry, linked trace and gate limits passed")
+                pair_view.expand.click()
+                pair_view.align.click()
+                settle(250)
+                assert inspector.geometry() == analysis_geometry
+                assert len(pair_view.traces[1].getData()[1]) == saved[3]-saved[2]+1
+                inspector.grab().save(str(folder / "analysis-aligned.png"))
+                check_png("aligned", "marked")
+                check_preview()
+                drag_section((20, 230), (24, 261), verify_live=True)
+                assert inspector.selection != saved and inspector.result_current()
+                assert pair_view.more.isEnabled()
+                assert pair_view.other.backdrop.image is target_image
+                assert pair_view.guide.value() == section.line.value() == pair_view.other.line.value()
+                log("live correlation gate, synchronized guide and completed result passed")
+                pair_view.expand.click()
+                settle(240)
+                assert pair_view.detail.isHidden()
+            else:
+                assert field.overlay.isVisible()
+                if field.attributes:
+                    assert field.result.kind == name and np.isfinite(field.result.values).any()
+                    if option == 0:
+                        assert field.attribute_pick is None
+                        check_png("attributes", "attributes")
+                        drag_section((24, 200), (22, 190), verify_live=True)
+                        assert inspector.selection != saved and not field.previewing
+                        inspector.select_region(saved)
+                        settle(250)
+                        assert field.result is not None and inspector.action.isEnabled()
+                        log("instantaneous attribute gate preview and release passed")
+                        field.select_attribute(36, 12)
+                else:
+                    assert field.radon == option and np.isfinite(field.result.stack).all()
+            settle(100)
+            inspector.grab().save(str(folder / f"analysis-{name}.png"))
+            vb = field.plot.vb
+            vb.scaleBy((.55, .55))
+            zoom = vb.viewRange()
+            pos = inspector.index.value()
+            nav._seek(pos+1)
+            deadline = perf_counter() + 5
+            while not field.previewing and perf_counter() < deadline:
+                settle(25)
+            assert field.previewing and inspector._drawn == pos+1
+            assert not inspector.action.isEnabled() and inspector.geometry() == analysis_geometry
+            np.testing.assert_allclose(vb.viewRange(), zoom)
+            if field.radon is not None:
+                assert field.result.stack.shape[1] == 41
+            nav._commit(pos)
+            deadline = perf_counter() + 8
+            while not inspector.action.isEnabled() and perf_counter() < deadline:
+                settle(30)
+            assert inspector.action.isEnabled() and not field.previewing and inspector._drawn == pos
+            np.testing.assert_allclose(vb.viewRange(), zoom)
+            vb.scaleBy((8, 8))
+            np.testing.assert_allclose(vb.viewRange(), field.plot.full)
+        log("all seven heatmaps passed zoom bounds, live preview and full-resolution release")
+        inspector.pages.button(1).click()
+        assert field.overlay is None and not inspector.section.line.isVisible()
+        log("linear, parabolic and hyperbolic Radon, fractional delay and instant attributes passed")
+        from .diagnostic_panel import NOISE, SIMILARITY, SHOTS, COHERENCE, DIP
+        inspector.quality_tab.click()
+        diagnostic = inspector.diagnostic
+        def check_analysis_list(combo, label):
+            combo.showPopup()
+            settle(90)
+            try:
+                view = combo.view()
+                assert view.verticalScrollBar().maximum() == 0, label
+                for i in range(combo.count()):
+                    rect = view.visualRect(view.model().index(i, 0))
+                    assert 0 <= rect.top() and rect.bottom() < view.viewport().height(), (label, rect)
+                view.window().grab().save(str(folder / (label + ".png")))
+            finally:
+                combo.hidePopup()
+
+        for tool in (NOISE, SIMILARITY, SHOTS, COHERENCE, DIP):
+            diagnostic.tools.button(tool).click()
+            if tool == SIMILARITY:
+                diagnostic.choices[tool].setCurrentIndex(1)
+            deadline = perf_counter()+8
+            while not inspector.result_current() and perf_counter() < deadline:
+                settle(40)
+            assert inspector.result_current(), (tool, diagnostic.notice.text())
+            assert inspector.geometry() == analysis_geometry
+            if tool == SHOTS:
+                assert len(diagnostic.curves) == inspector.vol.ns
+            else:
+                assert diagnostic.values.shape == inspector.face.shape
+            if tool == SIMILARITY:
+                check_analysis_list(diagnostic.choices[tool], "quality-metrics")
+                check_analysis_list(diagnostic.target, "quality-source")
+            pos = (inspector.index.value()+1) % inspector.vol.ns
+            nav._seek(pos)
+            deadline = perf_counter()+5
+            while inspector._drawn != pos and perf_counter() < deadline:
+                settle(20)
+            assert inspector._drawn == pos and not inspector.result_current()
+            if tool == SHOTS:
+                assert all(marker.value() == pos for _, _, marker in diagnostic.graphs)
+            else:
+                assert diagnostic.previewing
+            nav._commit(pos)
+            deadline = perf_counter()+6
+            while not inspector.result_current() and perf_counter() < deadline:
+                settle(30)
+            assert inspector.result_current() and not diagnostic.previewing
+            inspector.grab().save(str(folder / f"quality-{diagnostic.metric}.png"))
+        log("quality motion, full-resolution release, shot markers and popup rows passed")
         inspector.close()
         log("analysis passed: FFT, STFT, f-k PNG, measurement and regional comparison")
-        from .widgets import ExportDialog
+        from .export_dialog import ExportDialog
         from .figure_marks import Mark
         pair = ExportDialog([dict(label=ds.key, vol=ds.vol, pos=ds.pos) for ds in win.datasets],
                             win.active, folder, "pair", line_styles=win.line_styles, parent=win)
@@ -401,7 +732,7 @@ def run(win, folder, splash=None):
             assert win.welcome_content.graphicsEffect().opacity() < 1.
             settle(65)
             capture("home-transition")
-        settle()
+        settle(style.MOTION["home"] + 40)
         assert win.welcome_content.graphicsEffect() is None
         assert win._cleared and "最近文件" in win.status.text()
         capture("undo-clear")
@@ -545,13 +876,61 @@ def run(win, folder, splash=None):
         win._append_dataset(build_sample_volume(), "", "D")
         settle(450)
         grid = win.section_grid
-        assert grid.quad and not win._content_shown["right"]
-        assert abs(grid.sizes()[0] - grid.sizes()[1]) <= 2
+        assert grid.two_rows and win._content_shown == dict(slice=True, trace=False, right=False)
+        assert win.capsule.grid_btn.isVisible() and not win.capsule.swap_btn.isEnabled()
+        plots = [p.view.getViewBox() for p in win.panels]
+        assert np.ptp([p.height() for p in plots]) <= 3
         assert grid.rows[0].sizes() == grid.rows[1].sizes()
         win._on_pick(3, 21, 92)
         assert len({p.view._line.getXPos() for p in win.panels}) == 1
         assert all(np.allclose(p.view.viewRange(), views[0].viewRange()) for p in win.panels)
         capture("quad")
+        log("four grid plot sizes", [(round(p.width()), round(p.height())) for p in plots])
+        quad_geometry = win.geometry()
+        assert grid.contentsRect() == grid.rect()
+        assert all(row.width() == grid.width() for row in grid.rows)
+        zoom = views[0].viewRange()
+        btn = win.capsule.grid_btn
+
+        def switch_grid():
+            start = perf_counter()
+            btn.click()
+            prepared = perf_counter()
+            frames = []
+            if win._window_anim_running():
+                win._layout_anim.valueChanged.connect(lambda _: frames.append(perf_counter()))
+            settle(style.MOTION["grid"] + 90)
+            assert win.work_host.layout().isEnabled()
+            if len(frames) > 1:
+                intervals = np.diff(frames) * 1000
+                log("grid", grid.mode, "prepare ms", round((prepared-start)*1000, 1),
+                    "ticks", len(frames), "ms median/max",
+                    np.round([np.median(intervals), intervals.max()], 1))
+
+        switch_grid()
+        assert grid.mode == "1x4" and grid.rows[0].count() == 4 and grid.rows[1].isHidden()
+        assert win._content_shown == dict(slice=True, trace=True, right=False)
+        assert all(np.allclose(p.viewRange(), zoom) for p in plots)
+        assert np.ptp([p.width() for p in plots]) <= 4
+        assert all(p.view._line.isVisible() for p in win.panels)
+        log("four in a row plot sizes", [(round(p.width()), round(p.height())) for p in plots])
+        row_geometry = win.geometry()
+        capture("four-row")
+        grid.toggle(3)
+        settle(100)
+        assert win.panels[3].isVisible() and grid.detail == 3
+        grid.restore()
+        switch_grid()
+        assert grid.two_rows and not win._content_shown["trace"]
+        log("quad / row / quad window geometry", quad_geometry, row_geometry, win.geometry())
+        assert win.geometry().topLeft() == row_geometry.topLeft() == quad_geometry.topLeft()
+        assert win.height() == row_geometry.height() == quad_geometry.height()
+        assert win.width() <= row_geometry.width()
+        assert all(row.widget(0).x() == 0 and row.widget(1).geometry().right() == grid.width()-1
+                   for row in grid.rows)
+        capture("quad-return")
+        assert all(np.allclose(p.viewRange(), zoom) for p in plots)
+        log("four layouts, shared axes and switching from row detail passed")
         src, dst = win.panels[0], win.panels[3]
         win._begin_drag(src.header, src, src.header.mapToGlobal(src.header.rect().center()))
         win._move_drag(dst.mapToGlobal(dst.rect().center()))
@@ -569,6 +948,50 @@ def run(win, folder, splash=None):
         from . import analysis_export
         analysis_export.write(four, folder/"four.csv", "csv")
         analysis_export.write(four, folder/"four.svg", "svg")
+        four.methods.button(REGION).click()
+        four.source.setCurrentIndex(2)
+        settle(300)
+        assert four.table.columnCount() == 5
+        for i in range(4):
+            header = four.table.horizontalHeaderItem(i+1)
+            assert header.text().startswith(str(i+1)) and not header.icon().isNull()
+            assert ("基准" in header.text()) == (i == 2)
+            assert four.names[i] in header.toolTip()
+        four.grab().save(str(folder / "four-statistics.png"))
+        analysis_export.write(four, folder/"four-statistics.csv", "csv")
+        log("four statistics columns remained in source order with reference 3")
+        original_positions = [dict(ds.pos) for ds in win.datasets]
+        four.attributes_tab.click()
+        four.index.setValue(6)
+        crop = (8, 48, 45, 310)
+        four.select_region(crop)
+        deadline = perf_counter()+6
+        while not four.figure_button.isEnabled() and perf_counter() < deadline:
+            settle(40)
+        assert four.figure_button.isEnabled() and four.figure_button.isVisible()
+        inherited = []
+        deadline = perf_counter()+8
+
+        def inspect_figure():
+            dialog = app.activeModalWidget()
+            if isinstance(dialog, ExportDialog):
+                if dialog.studio.canvas.image.isNull() and perf_counter() < deadline:
+                    QtCore.QTimer.singleShot(100, four, inspect_figure)
+                    return
+                try:
+                    inherited.append((dialog.content(), dialog.sheet.single,
+                                      not dialog.studio.canvas.image.isNull()))
+                    dialog.grab().save(str(folder/"analysis-figure.png"))
+                finally:
+                    dialog.reject()
+            elif perf_counter() < deadline:
+                QtCore.QTimer.singleShot(100, four, inspect_figure)
+
+        QtCore.QTimer.singleShot(300, four, inspect_figure)
+        four.figure_button.click()
+        assert inherited == [("slice_image", (2, four.mode, 6, crop), True)], inherited
+        assert [ds.pos for ds in win.datasets] == original_positions
+        log("analysis figure inherited source 3, local slice and selection", inherited)
         four.close()
         paper = ExportDialog([dict(label=ds.key, vol=ds.vol, pos=ds.pos, display_name=ds.display_name)
                               for ds in win.datasets], win.active, folder, "sheet",
@@ -618,9 +1041,13 @@ def run(win, folder, splash=None):
         grid.cycle()
         assert win.active == 3 and grid.detail == 3
         grid.restore()
-        win._toggle_content("right")
-        settle(640)
+        original = win.geometry()
+        start = perf_counter()
+        win.capsule.buttons["side3d"].click()
+        click_ms = (perf_counter()-start)*1000
         verify_gl("quad-reopened")
+        assert win.geometry() == original
+        log("four 3D click / ready ms", round(click_ms, 1), round((perf_counter()-start)*1000, 1))
         win._toggle_content("right")
         settle()
         win.panels[3].remove_source.click()
@@ -1031,6 +1458,68 @@ def run(win, folder, splash=None):
         settle(80)
         assert panel.hover.isVisible() and rect.contains(panel.hover.geometry())
         capture("single-dense-2d")
+        win.clear_data()
+        from . import loaders
+        from .widgets import VariableChoiceDialog
+        from dataclasses import replace
+        from scipy.io import savemat
+        members = folder / "components.mat"
+        savemat(str(members), {"east": data, "north": data*2})
+        infos = [replace(i, roles=("shot", "recv", "time")) for i in loaders.list_variables(members)]
+        picker = VariableChoiceDialog(members.name, infos, win)
+        picker.show()
+        picker.table.selectAll()
+        settle(120)
+        assert picker.go.isEnabled() and len(picker.selected()) == 2
+        picker.grab().save(str(folder / "member-picker.png"))
+        picker.close()
+        assert win._import_paths([str(members)], variables=(infos, picker.selected()))
+        settle(420)
+        assert [ds.key for ds in win.datasets] == ["east", "north"]
+        win.table.select_key("east")
+        assert not win.btn_variable_compare.isEnabled() and win.btn_variable_compare.text() == "＋ 对比"
+        win.table.itemDoubleClicked.emit(win.table.item(win.table.currentRow(), 0))
+        assert win.active == 0 and len(win.datasets) == 2
+        assert win.table.horizontalScrollBar().maximum() == 0
+        assert win.table.columnWidth(0) >= win.table.fontMetrics().horizontalAdvance("2 · north") + 10
+        capture("mat-compare")
+        log("multi-variable MAT import and sidebar member location passed")
+        win.clear_data()
+        sections = folder / "sections.npz"
+        np.savez(sections, **{key: data[i] for i, key in enumerate("abcd")}, volume=data)
+        infos = [replace(info, roles=("shot", "recv", "time")[-info.ndim:])
+                 for info in loaders.list_variables(sections)]
+        first = next(i for i in infos if i.key == "a")
+        assert win._import_paths([str(sections)], variables=(infos, [first]))
+        settle(320)
+        chip = win.capsule.buttons["side3d"]
+        for key in "bcd":
+            win.table.select_key(key)
+            assert win.btn_variable_compare.isEnabled()
+            win.btn_variable_compare.click()
+            settle(350)
+            assert chip.isVisible() and not chip.isEnabled() and not chip.toolTip()
+        assert [ds.key for ds in win.datasets] == list("abcd")
+        assert win.capsule.grid_btn.isVisible()
+        win.capsule.grid_btn.click()
+        settle(700)
+        assert chip.isVisible() and not chip.isEnabled() and not chip.toolTip()
+        capture("npz-four-sections")
+        win._save_recent([Entry(str(sections), key) for key in "abcd"])
+        menu.popup(win.btn_recent.mapToGlobal(win.btn_recent.rect().bottomLeft()))
+        settle(120)
+        menu.groups[0].click()
+        settle(150)
+        assert len(menu.rows) == 6 and menu.rows[-1].browse
+        assert not menu.rows[-1].visibleRegion().isEmpty()
+        assert menu.actionGeometry(menu.block).height() >= menu.scroll.height()
+        menu.grab().save(str(folder / "recent-variables.png"))
+        menu.close()
+        win.table.select_key("volume")
+        win.btn_load.click()
+        settle(400)
+        assert chip.isVisible() and chip.isEnabled()
+        log("four NPZ sections, disabled volume control, recent tree and mixed ranks passed")
         log("PASS")
         app.exit(0)
     except BaseException:

@@ -37,7 +37,10 @@ def recommended_section_size(rows, cols, count):
         ratio = max(1., min(1.97, 1.14 + .72*shape))
         plot_height = round(413 + 75*detail - 56*max(0., shape))
         return max(478, round(plot_height*ratio)+_SECTION_PAD_W), plot_height+_SECTION_PAD_H
-    width, height = ((550, 500), (445, 515), (550, 305))[count-2]
+    if count == 4:
+        # Per cell before accounting for screen height and the transport strip.
+        return round(376 + 43*shape + 13*detail), round(419 - 25*shape + 39*detail)
+    width, height = ((550, 500), (445, 515))[count-2]
     return round(width*(1 + .14*shape + .09*detail)), round(height*(1 - .08*shape + .16*detail))
 
 
@@ -166,80 +169,49 @@ class LayoutEngine:
         谁在下"。被钉住的那块（B 的单道 / A 的三维）在树里的位置固定，所以
         "单道永远在底栏、三维永远在右列"是结构保证的，不靠分配器。
 
-        这里重建的是 **splitter 本身**；三块容器只是被插进新的槽位（``setParent(None)``
-        后立刻挂到新分割器上，中间没有任何一次事件循环，视图不会被重建）。
+        复用根分割器。只移动真正换槽的容器，避免弹出临时顶层窗口或重建 GL 表面。
         """
-        self.host._stop_all_size_anims()
-        leaves = {"slice": self.host.slice_holder, "trace": self.host.trace_holder,
-                  "right": self.host.right_holder}
-        self.host._sync_pair_order()
-        visit = self.host._layout_vis()
-        old_root = getattr(self.host, "work_tree", None)
-        for w in leaves.values():
-            w.setParent(None)              # 先摘出来，免得跟着旧树一起被删
-        if old_root is not None:
-            for sp in list(self.host._tree_splitters):
-                sp.setParent(None)
-                sp.deleteLater()
-        self.host._tree_splitters = []
+        h = self.host
+        h._stop_all_size_anims()
+        h._sync_pair_order()
+        slots = tuple(h._slots())
+        preset = h._layout_key()
+        leaves = {"slice": h.slice_holder, "trace": h.trace_holder, "right": h.right_holder}
+        root = getattr(h, "work_tree", None)
+        inner = (h._tree or {}).get("inner")
+        if root is None:
+            root = h.work_tree = QtWidgets.QSplitter()
+            root.setHandleWidth(4)
+            h._work_host_layout.addWidget(root)
 
-        def make(orient):
-            sp = QtWidgets.QSplitter(orient)
-            sp.setChildrenCollapsible(True)
-            sp.setHandleWidth(4)
-            self.host._tree_splitters.append(sp)
-            return sp
+        def arrange(splitter, horizontal, widgets):
+            splitter.setOrientation(QtCore.Qt.Horizontal if horizontal else QtCore.Qt.Vertical)
+            for i, w in enumerate(widgets):
+                if splitter.widget(i) is not w:
+                    splitter.insertWidget(i, w)
+                    w.show()
 
-        tree = {}
-        preset3 = self.host._layout_key() if len(visit) >= 3 else None
-        if preset3 in ("A", "AL"):
-            # 左列（或右列）两块上下叠放 + 三维一列；AL 是 A 的镜像（三维在左）。
-            f1, f2 = self.host._slots()[:2]         # 取**已换过序**的先后（⇄ / 拖动保序都靠它）
-            inner = make(QtCore.Qt.Orientation.Vertical)
-            inner.addWidget(leaves[f1])
-            inner.addWidget(leaves[f2])
-            root = make(QtCore.Qt.Orientation.Horizontal)
-            if preset3 == "A":
+        tree = dict(root=root, preset=preset, slots=slots, free=None)
+        if len(h._layout_vis()) == 3:
+            horizontal = preset in ("A", "AL")
+            if inner is None:
+                inner = QtWidgets.QSplitter()
+                inner.setHandleWidth(4)
                 root.addWidget(inner)
-                root.addWidget(leaves["right"])
-            else:
-                root.addWidget(leaves["right"])
-                root.addWidget(inner)
-            tree["inner"], tree["free"] = inner, (f1, f2)
-        elif preset3 in ("B", "BT"):
-            # 上排两块左右并排 + 单道通栏；BT 是 B 的镜像（单道在上）。
-            f1, f2 = self.host._slots()[:2]         # 取**已换过序**的先后（⇄ / 拖动保序都靠它）
-            top = make(QtCore.Qt.Orientation.Horizontal)
-            top.addWidget(leaves[f1])
-            top.addWidget(leaves[f2])
-            root = make(QtCore.Qt.Orientation.Vertical)
-            if preset3 == "B":
-                root.addWidget(top)
-                root.addWidget(leaves["trace"])
-            else:
-                root.addWidget(leaves["trace"])
-                root.addWidget(top)
-            tree["inner"], tree["free"] = top, (f1, f2)
+            arrange(inner, not horizontal, [leaves[k] for k in slots[:2]])
+            pair = [inner, leaves[slots[2]]]
+            arrange(root, horizontal, pair if preset in ("A", "B") else pair[::-1])
+            inner.show()
+            tree.update(inner=inner, free=slots[:2])
         else:
-            # 两块：方向由"哪两块"决定（就是需求里那三种两栏构图）；
-            # 一块：方向无所谓（反正只显示一块），多出来的两块留在树里占 0，
-            # 保证所有容器都有父控件。
-            slots = self.host._slots()
-            pair = tuple(slots[:2])
-            orient = pair_layout(tuple(sorted(pair)))[1] if len(pair) == 2 else "H"
-            root = make(QtCore.Qt.Orientation.Horizontal if orient == "H"
-                        else QtCore.Qt.Orientation.Vertical)
-            for k in slots:
-                root.addWidget(leaves[k])
-            tree["free"] = None
-        tree["preset"] = self.host._layout_key()
-        tree["slots"] = tuple(self.host._slots())
-        tree["root"] = root
-        self.host._tree = tree
-        self.host.work_tree = root
-        self.host._work_host_layout.addWidget(root)
-        # 新树默认是隐藏的，要等下一轮事件循环才被布局系统显示出来 —— 那之前如果
-        # 先画了一帧，看到的就是"工作区空着"再突然长出三块。这里当场显示，首帧即终态。
+            horizontal = pair_layout(tuple(sorted(slots[:2])))[1] == "H"
+            arrange(root, horizontal, [leaves[k] for k in slots])
+            if inner is not None:
+                inner.hide()
+                inner.setParent(h.work_host)
+                inner.deleteLater()
+        h._tree_splitters = [inner, root] if "inner" in tree else [root]
+        h._tree = tree
         root.show()
 
     def apply_drop(self, plan) -> None:
@@ -322,11 +294,12 @@ class LayoutEngine:
             self.host._suppress_window_resize = False
         self.host._animate_layout_change()
         self.host._refresh_faces()
+        self.host.section_grid.remember_panes()
         vis = self.host._shown_list()
         self.host.status.setText(
             f"摆法 {key}：现在显示 " + "、".join(PANEL_LABELS[k] for k in vis) + "。")
 
-    def _sync_layout_for_count(self, force_default: bool = True) -> None:
+    def _sync_layout_for_count(self, force_default: bool = True, *, keep_window=False) -> None:
         """块数一变就让摆法跟着走：三块落到**用户配置的默认三块构图**上，两块落到对应那一对。
 
         切换是**结构保证**的：B/BT 里单道固定在底/顶栏、A/AL 里三维固定在右/左列，所以块数
@@ -356,12 +329,13 @@ class LayoutEngine:
             self.host._suppress_window_resize = True
             try:
                 self.host._build_work_tree()
-                self.host._relayout_content(animate=False)
+                self.host._relayout_content(animate=False, keep_window=keep_window)
             finally:
                 self.host._suppress_window_resize = False
-            self.host._animate_layout_change()
+            if not keep_window:
+                self.host._animate_layout_change()
         else:
-            self.host._relayout_content(animate=True)
+            self.host._relayout_content(animate=True, keep_window=keep_window)
 
     def reset_panel_layout(self) -> None:
         """恢复当前数据类型的默认面板和顺序。"""
@@ -376,7 +350,8 @@ class LayoutEngine:
         if one_d:
             self.host._content_shown = {"slice": False, "trace": True, "right": False}
         if self.host.section_grid.many:
-            self.host.section_grid.apply_defaults()
+            self.host.section_grid.apply_defaults(reset=True)
+            self.host.section_grid.remember_panes()
         self.host._layout_preset = self.host._default3_key or "B"
         self.host._pair_order = list(self.host._free_pair())   # 三块用该构图的默认；二维只有两块时按那一对
         self.host._three_auto_closed = False
@@ -442,30 +417,46 @@ class LayoutEngine:
         if getattr(self.host, "capsule", None) is None:
             return
         avail = self._available_panels()
+        if not self.host._content_shown["right"]:
+            self.host._volume_faces.cancel()
         for kind, btn in self.host.capsule.buttons.items():
             key = CAPSULE_KEY[kind]
             on = self.host._content_shown[key]
             allowed = key in avail
             btn.setEnabled(allowed)
-            btn.setVisible(allowed)
-            btn.setIcon(QtGui.QIcon(icons.kind(
-                kind, 20, style.TEXT if on and allowed else style.TEXT_MUTE,
-                style.ACCENT, on and allowed)))
+            btn.setVisible(True)
+            ink = style.TEXT if on else style.TEXT_DIM
+            pixmap = icons.kind(kind, 20, ink if allowed else style.TEXT_MUTE,
+                                style.ACCENT if allowed else style.TEXT_MUTE,
+                                on and allowed, disabled=not allowed)
+            icon = QtGui.QIcon(pixmap)
+            if not allowed:
+                icon.addPixmap(pixmap, QtGui.QIcon.Disabled)
+            btn.setIcon(icon)
+            btn.setAccessibleName(PANEL_LABELS[key])
             btn.setToolTip(self.host._capsule_tip(key, on, allowed))
         # 圆点表示"剖面区里有几块" —— 低维对比数据不占剖面区，不该算进去
         n = len(self.host.render_slots())
         self.host.capsule.set_slice_dots(n)
+        grid = self.host.capsule.grid_btn
+        grid.setVisible(n == 4)
+        if n == 4:
+            single_row = self.host.section_grid.mode == "1x4"
+            grid.setIcon(QtGui.QIcon(icons.four_layout(single_row)))
+            tip = "切换为四宫格（2 × 2）" if single_row else "切换为四图并排（1 × 4）"
+            grid.setToolTip(tip)
+            grid.setAccessibleName(tip)
         f1, f2 = (self.host._pair_order + ["", ""])[:2]
         can_swap = bool(f2) and f1 in avail and f2 in avail
         dim = style.TEXT_DIM
         self.host.capsule.swap_btn.setIcon(QtGui.QIcon(
             icons.swap(18, dim if can_swap else style.TEXT_MUTE)))
         self.host.capsule.swap_btn.setEnabled(can_swap)
-        self.host.capsule.swap_btn.setVisible(can_swap)
+        self.host.capsule.swap_btn.setVisible(can_swap or n == 4)
         self.host.workspace.place_capsule()
         self.host.capsule.swap_btn.setToolTip(
             f"交换：「{PANEL_LABELS[f1]}」↔「{PANEL_LABELS[f2]}」" if can_swap
-            else "交换先后")
+            else "至少显示两个面板才能交换位置")
         self.host._sync_reset_entry()
 
     def _reset_icon(self, angle: float = 70.0) -> QtGui.QIcon:
@@ -540,7 +531,7 @@ class LayoutEngine:
     def _capsule_tip(self, key: str, on: bool, allowed: bool = True) -> str:
         name = PANEL_LABELS[key]
         if not allowed:
-            return f"{name}　不可用"
+            return ""
         if on:
             return f"{name}　显示中"
         return f"{name}　已收起"
@@ -555,6 +546,14 @@ class LayoutEngine:
         """
         if key not in PANEL_ORDER:
             return
+        h = self.host
+        if (key == "trace" and h.section_grid.detail is None
+                and h._content_shown["slice"] and not h._content_shown["right"]
+                and "trace" in self._available_panels()
+                and not h._left_animating and not h._is_dragging_active()):
+            h.section_grid.toggle_trace()
+            return
+        self.host._stop_layout_anim()
         if key not in self._available_panels():
             name = PANEL_LABELS[key]
             self.host.status.setText(f"「{name}」不可用。")
@@ -574,7 +573,8 @@ class LayoutEngine:
             self.host._three_auto_closed = False
             if self.host._content_shown.get("right"):
                 self.host._ensure_view3d()
-        self.host._sync_layout_for_count()
+        self.host._sync_layout_for_count(keep_window=key == "right" and h.section_grid.quad)
+        self.host.section_grid.remember_panes()
         if key == "right" and self.host._content_shown["right"]:
             self.host._refresh_faces()
 
@@ -599,10 +599,11 @@ class LayoutEngine:
             self.host.status.setText(
                 f"「{PANEL_LABELS[key]}」在当前数据下不可用。")
             return
+        self.host._stop_layout_anim()
         self.host._content_shown = {k: (k == key) for k in PANEL_ORDER}
         self.host._three_auto_closed = False
         if key == "right":
-            self.host._ensure_view3d()
+            self.host._refresh_faces()
         self.host._relayout_content(animate=True)
         self.host.status.setText(
             f"已切到「{PANEL_LABELS[key]}」独看。")
@@ -661,7 +662,7 @@ class LayoutEngine:
         self.host.status.notify("已恢复内置默认布局。")
 
     def _relayout_content(self, animate: bool = True,
-                          duration: int = style.MOTION["base"]) -> None:
+                          duration: int = style.MOTION["base"], *, keep_window=False) -> None:
         """按当前摆法 + 三块面板的显隐重排右侧工作区。
 
         **总窗口大小也跟着走**：先按当前排版算一遍"自然尺寸"（见
@@ -678,10 +679,16 @@ class LayoutEngine:
                 or tuple(self.host._tree.get("slots", ())) != tuple(self.host._slots())):
             self.host._build_work_tree()
         shown = self.host._effective_shown()
+        self.host.renderer.reveal()
         # 记下改尺寸**之前**的外框左上角：期间可能因最小尺寸约束触发隐式 resize，
         # 结束（含动画结束）后按它把位置拉回来，auto-fit 就永远不会搬窗口。
         anchor = self.host._frame_anchor() if self.host.isVisible() else None
-        work_w, work_h = self.host._fit_window_to_layout(shown)
+        if keep_window:
+            # A four-panel rearrangement is local to the current viewport.
+            self.host._window_target = None
+            work_w, work_h = self.host.work_host.size().toTuple()
+        else:
+            work_w, work_h = self.host._fit_window_to_layout(shown)
 
         # 开始前放开最小尺寸约束，免得"收起到 0"被顶回来（结束时再设回来）
         self.host._relax_content_min()
@@ -716,10 +723,13 @@ class LayoutEngine:
         s_nat_w = max((w for w, _ in sizes), default=750)
         s_nat_h = max((h for _, h in sizes), default=460)
         nt = max((ds.vol.nt for ds in self.host.datasets), default=600)
-        quad = self.host.section_grid.quad
-        n_slice = 2 if quad else max(1, len(slots))
-        if quad:
+        grid = self.host.section_grid
+        n_slice = 2 if grid.two_rows else max(1, len(slots))
+        if grid.two_rows:
             s_nat_h = s_nat_h * 2 + self.host.section_grid.handleWidth()
+        elif grid.quad:
+            # A single row can use the space normally occupied by the second.
+            s_nat_h = round(1.20 * s_nat_h)
         gutter = (self.host.slice_split.handleWidth() * (n_slice - 1)
                   if getattr(self.host, "slice_split", None) is not None else 0)
         group_nat_w = s_nat_w * n_slice + gutter
@@ -732,7 +742,7 @@ class LayoutEngine:
         volume_min = min(286., max(260., round(s_nat_h*.5))) if single else 300.
         r_nat_w = min(560.0, max(volume_min, 0.42 * s_nat_w))
         return {
-            "slice": {"min_w": group_min_w, "min_h": 360.0 if quad else 180.0, "nat_w": group_nat_w,
+            "slice": {"min_w": group_min_w, "min_h": 360.0 if grid.two_rows else 180.0, "nat_w": group_nat_w,
                       "nat_h": s_nat_h, "prio": PANEL_PRIORITY["slice"]},
             "trace": {"min_w": 200.0, "min_h": 150.0, "nat_w": 520. if slots else 760.,
                       "nat_h": t_nat_h, "prio": PANEL_PRIORITY["trace"]},
@@ -968,6 +978,35 @@ class LayoutEngine:
         walk(self.host.work_tree)
         self.host._restore_anchor(anchor)
 
+    def _four_work_width(self, height, shown, metrics):
+        """Size the workspace to its data rectangles, leaving the grid edge to edge."""
+        grid = self.host.section_grid
+        if grid.two_rows:
+            # Section title, two panel headers, outer axes and splitter gaps.
+            # Each plot gets roughly one horizontal pixel per pixel of height.
+            trace = metrics["trace"]["min_h"] if shown.get("trace") else 0
+            plot_h = max(1., (height - trace - 170.) / 2)
+            width = 2 * (_SECTION_PAD_W + 1.02 * plot_h) + grid.handleWidth() + 18
+            return max(width, metrics["slice"]["min_w"], self.host.tools.single_row_width() + 2)
+        plot_h = max(1., height - metrics["trace"]["min_h"] - 90.)
+        return 4 * max(220., min(350., 44 + .46*plot_h)) + 3*grid.handleWidth()
+
+    def four_switch_width(self):
+        """Change only the right edge. Respect manual sizing and the monitor edge."""
+        h = self.host
+        if (not h._follow_layout or h.isFullScreen() or h.isMaximized()
+                or (h._size_mode == "smart" and h._user_size is not None)
+                or h._content_shown["right"]):
+            return h.width()
+        work = h.work_host
+        width = self._four_work_width(work.height(), h._content_shown, h._panel_metrics())
+        target = int(h.width() - work.width() + width)
+        screen = h.screen()
+        if screen:
+            room = screen.availableGeometry().right() - h.frameGeometry().right()
+            target = min(target, h.width() + max(0, room), int(screen.availableGeometry().width()*.96))
+        return max(h.minimumWidth(), target)
+
     def _fit_window_to_layout(self, shown: dict) -> tuple[int, int]:
         """**总窗口尺寸跟着当前排版走**；返回分配用的工作区尺寸 ``(W, H)``。
 
@@ -1012,9 +1051,21 @@ class LayoutEngine:
             cw = max(0.0, float(self.host.width() - self.host.work_host.width() - left_w))
         if self.host.work_host.height() > 1 and self.host.height() > self.host.work_host.height():
             ch = float(self.host.height() - self.host.work_host.height())
-        # 播放栏在窄窗口中换行。按目标宽度算高度，避免切换布局时带入旧行数。
+        screen = self.host.screen() or QtGui.QGuiApplication.primaryScreen()
         tools = self.host.tools
-        if tools.isVisible() and tools.height() <= self.host.workspace.height():
+        have_tools = tools.isVisible() and tools.height() <= self.host.workspace.height()
+        grid = self.host.section_grid
+        if screen and not anchor and shown.get("slice") and grid.quad and not shown.get("right"):
+            # Both arrangements share a height but need different widths.
+            available_h = screen.availableGeometry().height() * .94 - ch
+            if have_tools:
+                available_h += tools.height() - tools.height_at_width(tools.single_row_width())
+            cell_h = ((m["slice"]["nat_h"] - grid.handleWidth()) / 2 if grid.two_rows
+                      else m["slice"]["nat_h"] / 1.20)
+            want_h = max(520., 2*cell_h + grid.handleWidth())
+            want_w = self._four_work_width(int(min(want_h, available_h)), shown, m)
+        # 播放栏在窄窗口中换行。按目标宽度算高度，避免切换布局时带入旧行数。
+        if have_tools:
             work_width = max(want_w, self.host.MIN_SIZE[0] - left_w - cw)
             if anchor:
                 work_width = anchor[0] - left_w - cw
@@ -1030,7 +1081,6 @@ class LayoutEngine:
             win_w = left_w + want_w + cw
             win_h = want_h + ch
 
-        screen = self.host.screen() or QtGui.QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
             frame = self.host.frameGeometry()
@@ -1090,13 +1140,13 @@ class LayoutEngine:
         if abs(tw - self.host.width()) < 8 and abs(th - self.host.height()) < 8:
             return
         self.host._stop_layout_anim()
+        anchor, off = self.host._frame_anchor(), self.host._client_offset()
         if style.reduce_motion:
-            self.host._resize_keeping_anchor(tw, th)
+            self.host._resize_keeping_anchor(tw, th, anchor)
             self.host._ensure_on_screen()
             return
         # 终值也用**外框锚点**算：不能用 self.host.x()/self.host.y()（客户区坐标）——
         # 尺寸一变 Qt 就重算外框偏移，拿客户区坐标当落点会让外框每轮挪一个边框宽度。
-        anchor, off = self.host._frame_anchor(), self.host._client_offset()
         anim = QtCore.QPropertyAnimation(self.host, b"geometry", self.host)
         anim.setDuration(self.host.LAYOUT_ANIM_MS)
         anim.setStartValue(self.host.geometry())
@@ -1126,7 +1176,7 @@ class LayoutEngine:
         h.repaint()
 
         anim = QtCore.QVariantAnimation(h)
-        anim.setDuration(style.MOTION["slow"])
+        anim.setDuration(style.MOTION["home"])
         anim.setStartValue(0.)
         anim.setEndValue(1.)
         anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutSine)
@@ -1240,7 +1290,7 @@ class LayoutEngine:
         anim.setDuration(duration)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
-        anim.setEasingCurve(style.ease_out())
+        anim.setEasingCurve(QtCore.QEasingCurve.InOutSine)
         anim.valueChanged.connect(_frame)
         anim.finished.connect(_finish)
         self.host._size_anims[id(splitter)] = anim
@@ -1277,6 +1327,7 @@ class LayoutEngine:
         前移，回调必须按当期下标取，而不是创建时捕获的那个。
 
         """
+        self.host.renderer.reset()
         self.host.section_grid.restore()
         while len(self.host.panels) > len(self.host.datasets):
             panel = self.host.panels.pop()
@@ -1317,6 +1368,11 @@ class LayoutEngine:
         self.host._sync_empty_hint()
         self.host._sync_panel_slots()
         if self.host.panels:
+            # An empty splitter caches a zero maximum height. Recalculate
+            # that limit before the first paint or title-bar hit test.
+            if self.host.section_grid.maximumHeight() == 0:
+                self.host.section_grid.refresh()
+                self.host.slice_wrap.layout().activate()
             self._equalize_slice_panels()
 
     def _sync_empty_hint(self) -> None:

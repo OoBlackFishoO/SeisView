@@ -90,7 +90,8 @@ class FileSafety(unittest.TestCase):
         self.assertEqual(b.display_name, "GPU / result.mat · shot")
         self.assertEqual(c.display_name, "GPU / result.mat · denoised")
         refresh_names([b, c])
-        self.assertEqual(c.display_name, "result.mat · denoised")
+        self.assertEqual(c.display_name, "denoised")
+        self.assertEqual(b.display_name, "shot")
         b.alias = "原始"
         self.assertEqual(b.display_name, "原始")
         self.assertIn("D:/GPU/output/result.mat", b.hint)

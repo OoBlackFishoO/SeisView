@@ -6,8 +6,9 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import icons, render, style
-from .widgets import ElidedLabel, WheelSafeComboBox
+from . import calibration, render, style
+from .analysis_controls import ROW_HEIGHT, SourcePicker, swap_button
+from .widgets import ActionButton, ElidedLabel, AnalysisComboBox
 from .display_pipeline import DisplayPipeline
 from .view2d import FitButton
 from .volume import SLICE_LABELS, face_shape, shared_clim
@@ -19,14 +20,23 @@ def mismatch(a, b):
     return grid_mismatch(a.vol, b.vol)
 
 
-def grid_mismatch(a, b):
+def grid_mismatch(a, b, *, operation="相减"):
     if a.shape != b.shape:
-        return "网格形状不同。可按索引并排查看，暂不能相减。"
-    for attr in ("dt", "dx", "ds"):
-        if getattr(a, attr) != getattr(b, attr):
-            return f"{attr} 不同。请核对原数据，必要时先在外部重采样。"
-    if any(d.meta.get("geometry_known") is False for d in (a, b)):
-        return "道头不足以确认网格，暂不能相减。"
+        return f"网格形状不同。可按索引并排查看，暂不能{operation}。"
+    for attr, needed, sa, sb in zip(calibration.FIELDS, calibration.relevant(a),
+                                    calibration.origins(a), calibration.origins(b)):
+        if sa in calibration.PENDING and sb in calibration.PENDING:
+            continue  # Placeholder values are not grid metadata.
+        left, right = getattr(a, attr), getattr(b, attr)
+        if needed and not math.isclose(left, right, rel_tol=1e-9):
+            factor, unit = (1000, "ms") if attr == "dt" else (1, "m")
+            return (f"{attr} 不同　A {left*factor:g} {unit}　B {right*factor:g} {unit}\n"
+                    "若仅标尺填写有误，可统一标尺。\n实际采样不同请先重采样。")
+    if any(d.meta.get("geometry_known") is False and not d.meta.get("ordered_traces")
+           for d in (a, b)):
+        return f"道头不足以确认网格，暂不能{operation}。"
+    if a.meta.get("time_known", True) != b.meta.get("time_known", True):
+        return f"时间标尺不一致，暂不能{operation}。"
     return ""
 
 
@@ -151,7 +161,7 @@ class DifferencePanel(QtWidgets.QFrame):
 
     ready = QtCore.Signal(bool)
 
-    def __init__(self, host, slots, navigation=None):
+    def __init__(self, host, slots, navigation=None, *, indices=None, prepare=False):
         super().__init__()
         self.setObjectName("Panel")
         self.resize(1080, 550)
@@ -159,7 +169,7 @@ class DifferencePanel(QtWidgets.QFrame):
         self.navigation = navigation
         self._state = None
         self.arrays = None
-        self.indices = self.slots[:2]
+        self.indices = indices or self.slots[:2]
         self.sources = {i: host.datasets[i] for i in slots}
         self.delta = None
         self._grid = None
@@ -169,57 +179,29 @@ class DifferencePanel(QtWidgets.QFrame):
         self.timer.timeout.connect(self._update_stats)
 
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(6)
         self.controls = QtWidgets.QFrame()
-        self.controls.setObjectName("DifferenceControls")
-        self.controls.setStyleSheet(f"QFrame#DifferenceControls {{background:{style.PANEL}; border-radius:6px;}}")
         top = QtWidgets.QHBoxLayout(self.controls)
-        top.setContentsMargins(8, 5, 8, 5)
+        top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(6)
+        top.addStretch()
         layout.addWidget(self.controls)
-        self.minuend, self.reference = WheelSafeComboBox(), WheelSafeComboBox()
-        for box, label in ((self.minuend, "被减数"), (self.reference, "参考数据")):
+        self.minuend, self.reference = SourcePicker(), SourcePicker()
+        self.selectable = navigation is not None or len(self.slots) > 2
+        for box, label in ((self.reference, "A 基准"), (self.minuend, "B 对比")):
             box.setAccessibleName(label)
-            box.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            box.setMinimumContentsLength(8)
             for i in self.slots:
                 box.addItem(style.source_icon(i), "", i)
-            top.addWidget(box, 1)
-            # 先加入布局。尚无父控件时 setVisible(True) 会短暂创建桌面窗口。
-            box.setVisible(len(self.slots) > 2)
-            if box is self.minuend:
-                minus = QtWidgets.QLabel("−")
-                minus.setObjectName("Title")
-                top.addWidget(minus)
-                minus.setVisible(len(self.slots) > 2)
         self.minuend.currentIndexChanged.connect(self._choose)
         self.reference.currentIndexChanged.connect(self._choose)
-        self.swap = QtWidgets.QPushButton()
-        self.swap.setObjectName("Ghost")
-        self.swap.setAccessibleName("交换相减顺序")
-        self.swap.setToolTip("交换相减顺序")
-        self.swap.setIcon(QtGui.QIcon(icons.swap(17, style.TEXT)))
-        self.swap.setFixedSize(34, 30)
-        self.swap.setAutoDefault(False)
-        self.swap.clicked.connect(self._swap)
-        self.heading = ElidedLabel(tip_if_elided=True)
-        self.heading.setTextFormat(QtCore.Qt.PlainText)
-        self.heading.setObjectName("SourceName")
-        self.heading.setAlignment(QtCore.Qt.AlignCenter)
-        top.addWidget(self.heading, 1)
-        self.heading.setVisible(len(self.slots) == 2)
-        top.addWidget(self.swap)
-        top.addSpacing(4)
-        divider = QtWidgets.QFrame()
-        divider.setFixedSize(1, 20)
-        divider.setStyleSheet(f"background:{style.LINE_HI}")
-        top.addWidget(divider)
-        top.addSpacing(4)
+        self.swap = swap_button("交换相减顺序", self._swap)
+        self.heading = ElidedLabel(parent=self)
+        self.heading.hide()
         field_name = QtWidgets.QLabel("差值色限")
         field_name.setObjectName("Hint")
         top.addWidget(field_name)
-        self.preset = WheelSafeComboBox()
+        self.preset = AnalysisComboBox()
         self.preset.setAccessibleName("差值色限模式")
         self.preset.addItems(["跟随主视图", "差值自适应", "P99", "P95", "自定义"])
         self.preset.setToolTip("按整幅差值的绝对振幅计算")
@@ -240,6 +222,11 @@ class DifferencePanel(QtWidgets.QFrame):
         top.addWidget(self.limit)
         self.preset.activated.connect(self._focus_custom)
 
+        # Keep selectors reachable even if a mismatched grid replaces the plots.
+        headers = QtWidgets.QHBoxLayout()
+        headers.setSpacing(12)
+        headers.addStrut(ROW_HEIGHT)
+        layout.addLayout(headers)
         self.pages = QtWidgets.QStackedWidget()
         self.pages.setObjectName("Comparison")
         layout.addWidget(self.pages, 1)
@@ -250,16 +237,25 @@ class DifferencePanel(QtWidgets.QFrame):
         row.setSpacing(12)
         self.views, self.images, self.labels = [], [], []
         self.plots, self.amplitudes = [], []
-        for _ in range(3):
+        for index in range(3):
             col = QtWidgets.QVBoxLayout()
             col.setSpacing(3)
             row.addLayout(col, 1)
             header = QtWidgets.QHBoxLayout()
-            col.addLayout(header)
-            label = ElidedLabel()
+            header.setSpacing(6)
+            headers.addLayout(header, 1)
+            label = QtWidgets.QLabel() if index < 2 and self.selectable else ElidedLabel()
             label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             label.setObjectName("SourceName")
             header.addWidget(label, 1)
+            if index < 2:
+                box = (self.reference, self.minuend)[index]
+                header.addWidget(box, 1)
+                box.setVisible(self.selectable)
+                if self.selectable:
+                    header.setStretch(0, 0)
+                if index == 0:
+                    header.addWidget(self.swap)
             value = QtWidgets.QLabel()
             value.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
             # Empty labels and numbers have different Qt size hints. Reserve
@@ -293,6 +289,7 @@ class DifferencePanel(QtWidgets.QFrame):
         self.fit_button = FitButton(self.plots[-1], self.reset)
         self.bar = DifferenceScale(self.plots[-1])
         row.addWidget(self.bar)
+        headers.addSpacing(self.bar.width()+row.spacing())
         self.bar.adjusted.connect(self._adjust)
         self.bar.reset.connect(lambda: self._choose_limit(0))
         self.repaint_timer = QtCore.QTimer(self, singleShot=True, interval=25)
@@ -307,7 +304,7 @@ class DifferencePanel(QtWidgets.QFrame):
         self.reason.setWordWrap(True)
         self.reason.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         center.addWidget(self.reason)
-        self.align = QtWidgets.QPushButton("同步并计算")
+        self.align = ActionButton("同步并计算")
         self.align.setObjectName("Primary")
         self.align.setAutoDefault(False)
         self.align.clicked.connect(self._align_pair)
@@ -325,7 +322,7 @@ class DifferencePanel(QtWidgets.QFrame):
         self.summary = QtWidgets.QLabel()
         self.summary.setObjectName("ResultValue")
         self.summary.setToolTip("按当前视窗统计原始差值，忽略非有限值")
-        self.detail = QtWidgets.QPushButton("统计详情")
+        self.detail = ActionButton("统计详情")
         self.detail.setObjectName("Toggle")
         self.detail.setCheckable(True)
         self.detail.setAutoDefault(False)
@@ -353,7 +350,8 @@ class DifferencePanel(QtWidgets.QFrame):
         layout.addWidget(self.footer)
         self.detail.toggled.connect(self._show_stats)
         self._show_stats(False)
-        self._select()
+        if not prepare:
+            self._select()
 
     def _show_stats(self, expanded):
         self.details.setVisible(expanded)
@@ -366,7 +364,11 @@ class DifferencePanel(QtWidgets.QFrame):
         for value in self.amplitudes:
             value.clear()
 
-    def sync(self, *, entering=False):
+    def sync(self, *, entering=False, indices=None):
+        if indices and indices != self.indices:
+            self.indices = indices
+            self._select()
+            return
         if self._state != self._signature():
             self._select()
             return
@@ -384,8 +386,8 @@ class DifferencePanel(QtWidgets.QFrame):
         self._sync_colors()
 
     def _signature(self):
-        return tuple((id(d.vol), d.mode, d.pos[d.mode], d.vol.dt, d.vol.dx, d.vol.ds,
-                      d.vol.meta.get("geometry_known"), d.display_name) for d in self.sources.values())
+        return tuple((id(d.vol), d.mode, d.pos[d.mode], d.vol.sampling_key(),
+                      d.display_name) for d in self.sources.values())
 
     def _swap(self):
         self.indices = self.indices[::-1]
@@ -408,6 +410,20 @@ class DifferencePanel(QtWidgets.QFrame):
                     box.setItemData(row, ds.hint, QtCore.Qt.ToolTipRole)
                 box.setCurrentIndex(box.findData(current))
                 box.setToolTip(self.sources[current].hint)
+
+    def reorder(self, destination):
+        """Relabel the same pair without resetting its view or recalculating B − A."""
+        valid = self._state == self._signature() and self.delta is not None
+        self.indices = tuple(destination[i] for i in self.indices)
+        self.slots = tuple(sorted(destination[i] for i in self.slots))
+        self.sources = {i: self.host.datasets[i] for i in self.slots}
+        for box in (self.reference, self.minuend):
+            with QtCore.QSignalBlocker(box):
+                for row, i in enumerate(self.slots):
+                    box.setItemData(row, i)
+                    box.setItemIcon(row, style.source_icon(i))
+        self._state = self._signature() if valid else None
+        self._describe_pair()
 
     def _focus_custom(self, index):
         if index == 4:
@@ -567,7 +583,10 @@ class DifferencePanel(QtWidgets.QFrame):
         x, y = math.floor(p.x()), math.floor(p.y())
         if not (0 <= y < self.delta.shape[0] and 0 <= x < self.delta.shape[1]):
             return
-        self.readout.setText(f"{self.axes[0]}  {x}     {self.axes[1]}  {y}")
+        ds = self.sources[self.indices[0]]
+        timing = (f" · {y*ds.vol.dt*1000:g} ms" if ds.mode != "time"
+                  and calibration.step(ds.vol, "time") else "")
+        self.readout.setText(f"{self.axes[0]}  {x}     {self.axes[1]}  {y}{timing}")
         for item, data in zip(self.amplitudes, self.arrays):
             value = data[y, x]
             item.setText(f"{value:.6g}" if np.isfinite(value) else "—")
@@ -580,8 +599,8 @@ class DifferencePanel(QtWidgets.QFrame):
         if (max(i, j) >= len(host.datasets) or host.datasets[i] is not a
                 or host.datasets[j] is not b or grid_mismatch(a.vol, b.vol)):
             return
-        host._stop()
         host.tools.flush_seek()
+        host._stop()
         b.mode = a.mode
         b.pos[a.mode] = a.pos[a.mode]
         if j == host.active:
@@ -591,21 +610,33 @@ class DifferencePanel(QtWidgets.QFrame):
         host._update_face_info()
         self.sync()
 
+    def _describe_pair(self):
+        self._pair_labels()
+        i, j = self.indices
+        a, b = self.sources[i], self.sources[j]
+        operation = f"数据 {j+1} − 数据 {i+1}"
+        formula = f"{j+1} · {b.display_name}  −  {i+1} · {a.display_name}"
+        self.heading.setText(f"A 基准  {i+1} · {a.display_name}     B 对比  {j+1} · {b.display_name}")
+        for label, value, slot, role in zip(self.labels, self.amplitudes, self.indices, ("A 基准", "B 对比")):
+            name = self.sources[slot].display_name
+            label.setText(role if self.selectable else f"{role}   {slot+1} · {name}")
+            label.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
+            value.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
+            label.setToolTip(self.sources[slot].hint)
+        self.labels[2].setText(f"B − A    {operation}")
+        self.labels[2].setToolTip(formula)
+        self.swap.setToolTip("交换相减顺序\n" + formula)
+
     def _select(self):
         self.timer.stop()
         self.repaint_timer.stop()
-        self._pair_labels()
+        self._describe_pair()
         self.clear_probe()
         self._state = self._signature()
         self.delta = None
         self.arrays = None
         i, j = self.indices
         a, b = self.sources[i], self.sources[j]
-        operation = f"数据 {j+1} − 数据 {i+1}"
-        formula = f"{j+1} · {b.display_name}  −  {i+1} · {a.display_name}"
-        self.heading.setText(formula)
-        self.labels[2].setToolTip(formula)
-        self.swap.setToolTip("交换相减顺序\n" + formula)
         reason = grid_mismatch(a.vol, b.vol)
         if not reason and math.prod(face_shape(a.vol, a.mode)) > 8_000_000:
             reason = "差值图限 800 万点以内，请先裁剪输入数据。"
@@ -645,24 +676,19 @@ class DifferencePanel(QtWidgets.QFrame):
         xlabel, ylabel = {"shot": ("检波点", "时间"), "recv": ("炮点", "时间"),
                           "time": ("检波点", "炮点")}[a.mode]
         self.axes = (xlabel, "采样点" if ylabel == "时间" else ylabel)
-        titles = (f"{i+1} · {a.display_name}", f"{j+1} · {b.display_name}",
-                  f"差值    {operation}")
         grid = (a.mode, a.vol.shape, a.vol.dt, a.vol.dx, a.vol.ds)
         self.pages.setCurrentIndex(0)
         self.fit_button.set_home(((0, cols), (0, rows)))
         self.detail.show()
         self._syncing = True
         try:
-            for label, name, plot in zip(self.labels, titles, self.plots):
-                label.setText(name)
+            for plot in self.plots:
                 vb = plot.getViewBox()
                 plot.setLabel("bottom", xlabel + "索引", color=style.TEXT_DIM)
-                plot.setLabel("left", ylabel + "索引", color=style.TEXT_DIM)
+                timed = a.mode != "time" and calibration.step(a.vol, "time")
+                plot.getAxis("left").setScale(a.vol.dt*1000 if timed else 1.)
+                plot.setLabel("left", "时间 (ms)" if timed else self.axes[1], color=style.TEXT_DIM)
                 vb.setLimits(xMin=0, xMax=cols, yMin=0, yMax=rows, minXRange=1, minYRange=1)
-            for label, value, slot in zip(self.labels, self.amplitudes, self.indices):
-                label.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
-                value.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
-                label.setToolTip(self.sources[slot].hint)
             self._sync_colors()
         finally:
             self._syncing = False

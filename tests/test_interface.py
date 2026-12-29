@@ -107,10 +107,12 @@ class InterfaceTest(unittest.TestCase):
             button.setDisabled(True)
             self.assertNotEqual(button.grab().toImage(), enabled, role)
 
-    def test_unavailable_workspace_controls_are_hidden(self):
+    def test_unavailable_view_is_disabled_and_transport_hidden(self):
         w = self.w
         w.dataset_service.install_primary(synthetic_volume((1, 40, 120)), "", "A", show_3d=False)
-        self.assertTrue(w.capsule.buttons["side3d"].isHidden())
+        self.assertFalse(w.capsule.buttons["side3d"].isHidden())
+        self.assertFalse(w.capsule.buttons["side3d"].isEnabled())
+        self.assertEqual(w.capsule.buttons["side3d"].toolTip(), "")
         self.assertTrue(all(b.isHidden() for b in w.tools.transport))
         w.dataset_service.install_primary(synthetic_volume(), "", "B", show_3d=False)
         self.assertFalse(w.capsule.buttons["side3d"].isHidden())
@@ -214,7 +216,9 @@ class InterfaceTest(unittest.TestCase):
         w.table.fill(items)
         w.tools.source_visibility()
         self.assertFalse(w.btn_load.isHidden())
-        self.assertEqual(w.btn_load.text(), "载入所选变量")
+        self.assertEqual(w.btn_load.text(), "替换当前")
+        w.table.select_key("other")
+        self.assertEqual(w.btn_variable_compare.text(), "＋ 对比")
 
     def test_source_hover_only_identifies_file_and_container_variable(self):
         from seisview.models import Dataset
@@ -531,6 +535,8 @@ class InterfaceTest(unittest.TestCase):
         a.dt.setValue(3.25)
         a.dx.setValue(8.)
         a.ds.setValue(10.)
+        self.assertEqual(d.selections()[1].scales, (.00325, 8., 10.))
+        b.dt.setValue(2.)
         self.assertNotEqual(a.dt.value(), b.dt.value())
         self.assertIn("标尺不同", d.note.text())
         d.share.click()

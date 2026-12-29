@@ -90,7 +90,7 @@ class SessionDataTest(unittest.TestCase):
             self.assertEqual(items[0].path, newer)
             self.assertEqual(items[0].pos["shot"], 0)
             self.assertEqual(items[1].key, "a")
-            self.assertEqual(items[-1].path, f"{session.MAX_RECENT-3}.npy")
+            self.assertEqual(items[-1].path, f"{session.MAX_RECENT-2}.npy")
             pushed = session.push_recent(items, session.Entry(older, key="A"))
             self.assertEqual([e.key for e in pushed[:3]], ["A", "a", ""])
             self.assertEqual(len(json.loads(session.dump_recent([items[0], *pushed]))), len(items))
@@ -251,6 +251,30 @@ class SessionRoundtripTest(unittest.TestCase):
             win.deleteLater()
             QtWidgets.QApplication.processEvents()
 
+    def test_recent_popup_resizes_and_reveals_last_variable_action(self):
+        win = self._window()
+        self.addCleanup(win.deleteLater)
+        self.addCleanup(win.close)
+        path = str(self._make_file())
+        items = [session.Entry(path, key) for key in ("a", "b", "c")]
+        menu = win.recent_menu
+        self.addCleanup(menu.close)
+        with patch.object(win, "_recent_entries", return_value=items):
+            menu.popup(QtCore.QPoint(5, 5))
+            QtWidgets.QApplication.processEvents()
+            collapsed = menu.height()
+            menu.groups[0].click()
+            QtWidgets.QApplication.processEvents()
+            self.assertGreater(menu.height(), collapsed)
+            self.assertGreaterEqual(menu.actionGeometry(menu.block).height(), menu.scroll.height())
+            self.assertEqual(len(menu.rows), 5)
+            browse = menu.rows[-1]
+            self.assertTrue(browse.browse)
+            self.assertFalse(browse.visibleRegion().isEmpty())
+            with patch.object(win, "_import_paths") as choose:
+                browse.click()
+                choose.assert_called_once_with([path])
+
     def test_recent_menu_shows_directory_and_missing_action(self) -> None:
         win = self._window()
         try:
@@ -276,7 +300,10 @@ class SessionRoundtripTest(unittest.TestCase):
                dict(path=old, key="other")]
         win._settings.setValue("session/recent", json.dumps(raw))
         win._fill_recent_menu()
-        self.assertEqual([row.number for row in win.recent_menu.rows], ["1 · ", ""])
+        self.assertEqual(len(win.recent_menu.rows), 1)
+        win.recent_menu.rows[0].click()
+        self.assertEqual([row.number for row in win.recent_menu.rows[1:-1]], ["1 · ", ""])
+        self.assertTrue(win.recent_menu.rows[-1].browse)
         win._forget_recent(session.Entry(old, "seismic"))
         self.assertEqual([e.key for e in win._recent_entries()], ["other"])
 

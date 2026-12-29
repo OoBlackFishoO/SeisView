@@ -22,6 +22,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import calibration
+from .sampling import LIMIT_BUDGET, section_sample
+
 # 轴角色标识 —— 与界面下拉框的顺序一致
 ROLE_SHOT = "shot"
 ROLE_RECV = "recv"
@@ -48,8 +51,16 @@ class SeisVolume:
     dx: float = 12.5   # 检波器间距 (m)
     ds: float = 25.0   # 炮点间距 (m)
     meta: dict = field(default_factory=dict)
-    # A tiny worker-computed result, never part of the saved source metadata.
+    # Bounded worker-computed state, never saved to session metadata.
     initial_clim: tuple | None = field(default=None, init=False, repr=False, compare=False)
+    initial_sample: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+
+    def sampling_key(self) -> tuple:
+        """Immutable description of the current grid, independent of the playhead."""
+        return (self.shape, self.dt, self.dx, self.ds, self.meta.get("time_known", True),
+                self.meta.get("geometry_known", True),
+                self.meta.get("index_coordinates", False),
+                tuple(s in calibration.PENDING for s in calibration.origins(self)[1:]))
 
     # ---------------------------------------------------------------- 尺寸
     @property
@@ -83,17 +94,19 @@ class SeisVolume:
         返回像素外边界，索引 i 的中心物理坐标为 i × spacing。
         """
         rows, cols = face_shape(self, mode)
-        x = self.ds if mode == "recv" else self.dx
-        y = self.ds if mode == "time" else self.dt
+        x, y = (step or 1. for step in calibration.axes(self, mode))
         return (-x / 2, (cols - 0.5) * x, -y / 2, (rows - 0.5) * y)
 
     def axis_labels_of(self, mode: str, index: int) -> tuple[str, str, str]:
         """返回 (横轴名, 纵轴名, 标题后缀)。"""
+        receiver = "检波器相对位置 (m)" if calibration.step(self, "recv") else "道号 R"
+        shot = "炮点相对位置 (m)" if calibration.step(self, "shot") else "炮号 S"
+        time = "时间 T (s)" if calibration.step(self, "time") else "采样点 T"
         if mode == "shot":
-            return ("检波器 R", "时间 T (s)", f"共炮点  S = {index}")
+            return receiver, time, f"共炮点  S = {index}"
         if mode == "recv":
-            return ("炮点 S", "时间 T (s)", f"共检波点  R = {index}")
-        return ("检波器 R", "炮点 S", f"时间切片  T = {index}")
+            return shot, time, f"共检波点  R = {index}"
+        return receiver, shot, f"时间切片  T = {index}"
 
     def is_time_vertical(self, mode: str) -> bool:
         return mode in ("shot", "recv")
@@ -148,12 +161,15 @@ def decimate(arr: np.ndarray, max_cols: int = 2048, max_rows: int = 2048) -> np.
     屏幕只有千余像素宽，几千道的剖面没有必要全画。
     先抽稀再上色，是保证拖动跟手的关键一步。
     """
+    return np.ascontiguousarray(decimated_view(arr, max_cols, max_rows))
+
+
+def decimated_view(arr: np.ndarray, max_cols: int, max_rows: int) -> np.ndarray:
+    """Keep strided planes lazy when only a small sample is needed."""
     r, c = arr.shape
     step_r = max(1, -(-r // max_rows))
     step_c = max(1, -(-c // max_cols))
-    if step_r == 1 and step_c == 1:
-        return np.ascontiguousarray(arr)
-    return np.ascontiguousarray(arr[::step_r, ::step_c])
+    return arr[::step_r, ::step_c]
 
 
 # -------------------------------------------------------------------- 增益
@@ -161,39 +177,57 @@ def decimate(arr: np.ndarray, max_cols: int = 2048, max_rows: int = 2048) -> np.
 AGC_MIN_WINDOW = 3
 
 
-def agc(arr: np.ndarray, window: int = 0, axis: int = 0) -> np.ndarray:
-    """自动增益控制：沿时间轴做滑动窗口 RMS 归一化。
+def _window_sum(values: np.ndarray, width: int) -> np.ndarray:
+    """Centered sums on the last axis, replicating the end samples.
 
-    深部弱信号和浅部强信号放在同一色标下根本看不见，AGC 是最实用的补救手段。
-    ``window<=1`` 时按整道归一化。
-
-    ``axis`` 指明**时间在哪一维**：``take_slice`` 的输出行是时间（axis=0），
-    ``take_face`` 的竖直面列是时间（axis=1）。时间切片没有时间轴，不该调它。
+    A window crosses at most two blocks of its own width. Combine a suffix
+    and a prefix, never subtract two large trace-wide energy totals. Even
+    the first weak sample after a very loud arrival retains its precision.
     """
-    a = np.asarray(arr, dtype=np.float32)
-    if a.size == 0:
-        return a
-    flip = bool(axis)
-    if flip:
-        a = np.ascontiguousarray(a.T)
-    # 坏点（NaN / Inf）不参与能量统计，否则一个坏点会把整条道（滑窗时甚至是
-    # 半个窗口的道）都算成 NaN，画面上就是一整片空洞。它自己仍然是坏点。
-    valid = np.isfinite(a)
-    filled = np.where(valid, a, 0.0).astype(np.float32)
+    n = values.shape[-1]
+    pad = width // 2
+    length = n + 2 * pad
+    extra = -length % width
+    padded = np.empty((*values.shape[:-1], length + extra), values.dtype)
+    padded[..., :pad] = values[..., :1]
+    padded[..., pad:pad+n] = values
+    padded[..., pad+n:] = values[..., -1:]
+    blocks = padded.reshape(*values.shape[:-1], -1, width)
+    prefix = np.cumsum(blocks[..., 1:, :-1], axis=-1, dtype=values.dtype)
+    reverse = blocks[..., ::-1]
+    np.cumsum(reverse, axis=-1, out=reverse)
+    blocks[..., :-1, 1:] += prefix
+    return padded[..., :n]
+
+
+def agc(arr: np.ndarray, window: int = 0, axis: int = 0) -> np.ndarray:
+    """Normalize by local RMS on the original time samples, excluding gaps."""
+    a = np.asarray(arr)
+    if not a.size:
+        return a.astype(np.float32, copy=False)
+    # Work along contiguous traces. Double precision is needed *before*
+    # squaring, including for int32 input and extreme float32 amplitudes.
+    traces = np.moveaxis(a, axis, -1)
+    valid = np.isfinite(traces)
+    complete = valid.all()
+    data = traces if complete else np.where(valid, traces, 0.)
+    power = np.square(data, dtype=np.float64, order="C")
     if window is None or window <= 1:
-        scale = np.sqrt(np.mean(filled * filled, axis=0, keepdims=True))
+        total = power.sum(axis=-1, keepdims=True)
+        count = traces.shape[-1] if complete else valid.sum(axis=-1, keepdims=True)
     else:
-        w = int(window) | 1                     # 强制奇数，保证下面长度对齐
-        pad = (w - 1) // 2
-        power = np.pad(filled * filled, ((pad, pad), (0, 0)), mode="edge")
-        cum = np.cumsum(power, axis=0)
-        cum = np.vstack([np.zeros((1, cum.shape[1]), cum.dtype), cum])
-        scale = np.sqrt(np.maximum((cum[w:] - cum[:-w]) / w, 1e-30))
-    scale[scale == 0] = 1.0
-    out = (filled / scale).astype(np.float32)
-    if not valid.all():
-        out = np.where(valid, out, np.nan).astype(np.float32)
-    return np.ascontiguousarray(out.T) if flip else out
+        width = int(window) | 1
+        total = _window_sum(power, width)
+        count = width if complete else _window_sum(valid.astype(np.int32), width)
+    if not complete:
+        np.maximum(count, 1, out=count)
+    np.divide(total, count, out=total)
+    np.sqrt(total, out=total)
+    total[total == 0] = 1
+    out = np.divide(data, total, dtype=np.float64, out=power)
+    if not complete:
+        out[~valid] = np.nan
+    return np.ascontiguousarray(np.moveaxis(out, -1, axis), dtype=np.float32)
 
 
 def display_face(vol: SeisVolume, mode: str, index: int, *,
@@ -231,7 +265,7 @@ def display_face(vol: SeisVolume, mode: str, index: int, *,
     sc = max(1, -(-cols // max_side)) if max_side else 1
     selected = img[:, ::sc]
     # Bound temporary AGC buffers on long records.
-    chunk = max(1, 1_000_000 // max(1, rows))
+    chunk = max(1, 1_000_000 // max(1, rows + 2 * int(agc_window)))
     out = np.empty((len(range(first, end, sr)), selected.shape[1]), dtype=np.float32)
     for j in range(0, selected.shape[1], chunk):
         out[:, j:j+chunk] = agc(selected[:, j:j+chunk], int(agc_window), axis=0)[first:end:sr]
@@ -257,7 +291,9 @@ def compute_clim(arr: np.ndarray, mode: str = "auto", value: float = 1.0,
         return (-1.0, 1.0)
     if mode == "manual":
         return (-abs(value), abs(value))
-    sample = arr[:: max(1, arr.size // 200_000)]
+    sample = section_sample(arr, LIMIT_BUDGET)
+    if sample.dtype.kind != "f" or sample.dtype.itemsize < 4:
+        sample = sample.astype(np.float64)
     sample = sample[np.isfinite(sample)]
     if sample.size == 0:                       # 全是坏点：跟空数据一样兜底
         return (-1.0, 1.0)
@@ -282,20 +318,16 @@ def shared_clim(arrays, mode: str = "auto", value: float = 1.0,
                 sigma: float = 8.0) -> tuple[float, float]:
     """把多份二维显示数组合成**同一个**色标窗口（对比模式用）。
 
-    每张图按 ``size // 50_000`` 抽一次样再拼接，统计口径与
-    :func:`compute_clim` 完全一致；单份数据时结果与直接调用它相同。
+    每张图最多取 5 万个分层样本；单份数据与直接调用 compute_clim 一致。
     """
-    parts = []
-    for arr in arrays:
-        a = np.asarray(arr)
-        if a.size == 0:
-            continue
-        step = max(1, a.size // 50_000)
-        # Transposed sections are common. Avoid retaining a full contiguous
-        # copy of each section just to take a small sample in C order.
-        parts.append(a.reshape(-1)[::step] if a.flags.c_contiguous else a.flat[::step])
-    if not parts:
+    if mode == "manual":
+        return -abs(value), abs(value)
+    images = [a for a in map(np.asarray, arrays) if a.size]
+    if not images:
         return (-1.0, 1.0)
+    if len(images) == 1:
+        return compute_clim(images[0], mode, value, sigma)
+    parts = [section_sample(a) for a in images]
     return compute_clim(np.concatenate(parts), mode, value, sigma)
 
 

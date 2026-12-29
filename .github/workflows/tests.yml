@@ -1,7 +1,6 @@
 name: tests
 
-# 198 个用例跑一遍约 85 秒 —— 这条流水线唯一的目的就是让"依赖装错版本"
-# 或"改动把别处弄坏"在提交时就暴露，而不是等用户装完才发现打不开。
+# 同时验证打包使用的固定依赖和新安装时解析到的兼容依赖。
 
 on:
   push:
@@ -15,7 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11"]
+        include:
+          - python-version: "3.10"
+            requirements: requirements.lock.txt
+          - python-version: "3.11"
+            requirements: requirements.txt
 
     env:
       # 无头运行：测试自己也会设，这里再设一遍，保证 pip 阶段之后的所有步骤一致
@@ -30,12 +33,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: ${{ matrix.requirements }}
 
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r ${{ matrix.requirements }}
+          python -m pip check
 
       - name: 版本资源与生成器是否一致
         run: |
@@ -43,7 +47,7 @@ jobs:
           git diff --exit-code assets/version_info.txt
 
       - name: 跑单元测试
-        run: python -m unittest discover -s tests -t tests -v
+        run: python -X faulthandler -m unittest discover -s tests -t tests -v
 
       - name: 依赖版本快照（出问题时对照用）
         if: always()

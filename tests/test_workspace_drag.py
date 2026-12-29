@@ -6,7 +6,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 
-from golden_utils import ensure_app, make_window, synthetic_volume
+from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
 from seisview import style
 
 
@@ -115,6 +115,79 @@ class WorkspaceDrag(unittest.TestCase):
         self.assertIs(w.pipeline.raw_cache[(2, False)][0], cached)
         self.assertEqual(w.slice_split.sizes(), sizes)
 
+    def test_four_panel_edge_inserts_only_in_a_single_row(self):
+        with patch.object(style, "reduce_motion", True):
+            self.load(4)
+            w = self.w
+            for grid in (True, False):
+                self.assertEqual(w.section_grid.two_rows, grid)
+                target = w.panels[2]
+                pos = target.mapToGlobal(QPoint(target.width()-2, 64))
+                plan = self.begin(0, pos)
+                if grid:
+                    self.assertIsNone(plan.line)
+                    self.assertEqual(plan.order, (2, 1, 0, 3))
+                    w.docking.cancel()
+                    w.capsule.grid_btn.click()
+                    QTest.qWait(60)
+                else:
+                    self.assertIsNotNone(plan.line)
+                    self.assertEqual(plan.order, (1, 2, 0, 3))
+                    w._finish_drag(pos)
+                    self.assertEqual([ds.key for ds in w.datasets], list("1203"))
+                    self.assertIsNone(w.docking.overlay)
+
+    def test_sidebar_row_drag_and_escape_with_trace(self):
+        self.load(4, trace=1)
+        w = self.w
+        w.resize(1460, 940)
+        QTest.qWait(150)
+        buttons = w.tools.source_buttons
+
+        def drag(i, j, cancel=False):
+            a, b = buttons[i], buttons[j]
+            end = a.mapFromGlobal(b.mapToGlobal(b.rect().center()))
+            QTest.mousePress(a, Qt.LeftButton, pos=a.rect().center())
+            QTest.mouseMove(a, end)
+            self.assertTrue(w._drag["active"])
+            if cancel:
+                QTest.keyClick(a, Qt.Key_Escape)
+            QTest.mouseRelease(a, Qt.LeftButton, pos=end)
+            wait_until(lambda: w.docking.overlay is None)
+
+        drag(1, 3)
+        self.assertEqual([ds.key for ds in w.datasets], list("0231"))
+        self.assertEqual(w.active, 2)
+        self.assertEqual(tuple(w.render_slots()), (0, 1, 2))
+        drag(3, 0, cancel=True)
+        self.assertEqual([ds.key for ds in w.datasets], list("0231"))
+        drag(3, 0)
+        self.assertEqual([ds.key for ds in w.datasets], list("1023"))
+        QTest.mouseClick(buttons[1], Qt.LeftButton)
+        self.assertEqual(w.active, 1)
+
+    def test_freeze_for_drag_resume_on_landing_respect_explicit_stop(self):
+        self.load(3)
+        w = self.w
+        target = w.panels[2]
+        pos = target.mapToGlobal(target.rect().center())
+        w._toggle_play()
+        for outcome in ("cancel", "commit", "stop"):
+            self.assertTrue(w._timer.isActive())
+            self.begin(0, pos)
+            self.assertFalse(w._timer.isActive())
+            shot = w.pos["shot"]
+            QTest.qWait(130)
+            self.assertEqual(w.pos["shot"], shot)
+            if outcome == "cancel":
+                w.docking.cancel()
+            else:
+                w._finish_drag(pos)
+                if outcome == "stop":
+                    w._stop()
+            wait_until(lambda: w.docking.overlay is None)
+            self.assertEqual(w._timer.isActive(), outcome != "stop")
+
     def test_mixed_trace_keeps_index_and_outer_edges_swap(self):
         self.load(3, trace=1)
         w = self.w
@@ -136,7 +209,7 @@ class WorkspaceDrag(unittest.TestCase):
         self.begin(2, pos)
         self.app.sendEvent(w, QEvent(QEvent.WindowDeactivate))
         self.assertIsNone(w._drag)
-        QTest.qWait(350)
+        wait_until(lambda: w.docking.overlay is None, timeout=1000)
         self.assertIsNone(w.docking.overlay)
         self.assertEqual([id(ds) for ds in w.datasets], old)
         self.begin(0, pos)

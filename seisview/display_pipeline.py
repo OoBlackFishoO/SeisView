@@ -9,7 +9,8 @@ from __future__ import annotations
 import numpy as np
 
 from .app_state import DisplaySettings
-from .volume import (SeisVolume, compare_plan, compute_clim, display_face, shared_clim,
+from .sampling import section_sample, volume_sample
+from .volume import (SeisVolume, compare_plan, compute_clim, decimated_view, display_face, shared_clim,
                      stats as compute_stats)
 
 _EMPTY_STATS = {"min": 0.0, "max": 0.0, "mean": 0.0, "rms": 0.0}
@@ -27,6 +28,9 @@ class DisplayPipeline:
                                   tuple[np.ndarray, tuple[float, float]]] = {}
         self.shared_base_cache: tuple[float, float] | None = None
         self.face_clim_cache: dict[tuple, tuple[float, float]] = {}
+        self.slice_keys: dict[int, tuple] = {}
+        self.samples: dict[int, np.ndarray] = {}
+        self._level_key = None
         self.stats: dict[str, float] = dict(_EMPTY_STATS)
         self.has_valid_stats = False
 
@@ -40,12 +44,59 @@ class DisplayPipeline:
         self.has_valid_stats = False
         self.invalidate_slices()
 
+    def fork(self):
+        """Share immutable samples, never the dictionaries touched by playback."""
+        other = DisplayPipeline()
+        other.base_clims = self.base_clims.copy()
+        other.slice_keys = self.slice_keys.copy()
+        other.raw_cache = self.raw_cache.copy()
+        other.samples = self.samples.copy()
+        return other
+
+    def adopt(self, prepared):
+        """Publish an already validated frame without replacing the live pipeline."""
+        self.slice_keys = prepared.slice_keys
+        self.raw_cache = prepared.raw_cache
+        self.samples = prepared.samples
+        self.panel_cache = prepared.panel_cache
+        self.shared_base_cache = prepared.shared_base_cache
+        self._level_key = prepared._level_key
+
     def invalidate_slices(self) -> None:
         """切片/AGC/抽稀变了：数组、共享色标与三维面色标都要重算。"""
         self.panel_cache.clear()
         self.raw_cache.clear()
         self.shared_base_cache = None
         self.face_clim_cache.clear()
+        self.slice_keys.clear()
+        self.samples.clear()
+        self._level_key = None
+
+    @staticmethod
+    def slice_key(ds, settings):
+        return (id(ds.vol), id(ds.vol.data), ds.vol.shape, ds.mode, ds.pos[ds.mode],
+                settings.decimation, settings.agc_window_for(ds.mode))
+
+    def begin_frame(self, datasets, settings) -> None:
+        """Retain the current plane per source, never a history of playheads.
+
+        A change in B's plane can change A's colors, but must not read A from
+        disk or run A's AGC again. The common levels are resolved once, after
+        invalidating *all* changed inputs and before presenting any panel.
+        """
+        keys = {k: self.slice_key(ds, settings) for k, ds in enumerate(datasets)}
+        changed = {k for k in self.slice_keys.keys() | keys.keys()
+                   if keys.get(k) != self.slice_keys.get(k)}
+        for k in changed:
+            self.raw_cache.pop((k, False), None)
+            self.raw_cache.pop((k, True), None)
+            self.samples.pop(k, None)
+        level_key = (settings.clim_mode, settings.manual_halfwidth, tuple(self.base_clims))
+        if changed or level_key != self._level_key:
+            self.shared_base_cache = None
+            self.panel_cache.clear()
+        self.slice_keys = keys
+        self._level_key = level_key
 
     def reorder(self, slots, order) -> None:
         """Move the cached section with its dataset, including full-resolution AGC."""
@@ -55,6 +106,10 @@ class DisplayPipeline:
             self.base_clims[dst] = limits[src]
         for cache in (self.raw_cache, self.panel_cache):
             entries = {(mapping.get(k, k), full): v for (k, full), v in cache.items()}
+            cache.clear()
+            cache.update(entries)
+        for cache in (self.slice_keys, self.samples):
+            entries = {mapping.get(k, k): v for k, v in cache.items()}
             cache.clear()
             cache.update(entries)
         self.face_clim_cache.clear()
@@ -77,14 +132,10 @@ class DisplayPipeline:
 
     @staticmethod
     def base_sample(vol: SeisVolume) -> np.ndarray:
-        """估计基准色标用的代表样本：三片中位切片，避免惰性数据整卷扫描。"""
-        parts = []
-        for mode in ("shot", "recv", "time"):
-            sl = vol.take_slice(mode, vol.slice_index_range(mode) // 2)
-            a = np.asarray(sl)
-            sample = a.reshape(-1)[::5] if a.flags.c_contiguous else a.flat[::5]
-            parts.append(np.asarray(sample, dtype=np.float32))
-        return np.concatenate(parts) if parts else np.zeros(1, np.float32)
+        """Use at most 512 KiB per source; a replacement file gets a new volume."""
+        if vol.initial_sample is None:
+            vol.initial_sample = volume_sample(vol.data)
+        return vol.initial_sample
 
     @classmethod
     def prepare_clim(cls, vol, mode, halfwidth, check):
@@ -154,7 +205,9 @@ class DisplayPipeline:
                 if k not in plan.render.get(ds.mode, ()):
                     continue
                 img, agc_on = self.processed_image(k, datasets, settings)
-                imgs.append(img)
+                if k not in self.samples:
+                    self.samples[k] = section_sample(img)
+                imgs.append(self.samples[k])
                 agc_any = agc_any or agc_on
             base = shared_clim(
                 imgs or [self.processed_image(0, datasets, settings)[0]],
@@ -176,34 +229,47 @@ class DisplayPipeline:
                     full: bool = False):
         """第 k 份数据 → ``(显示用数组, 全体共享的色标窗口)``。"""
         key = (k, full)
+        clim = self.scale_window(self.shared_base_clim(datasets, settings), settings)
         hit = self.panel_cache.get(key)
-        if hit is not None:
+        if hit is not None and hit[1] == clim:
             return hit
         img, _agc_on = self.processed_image(k, datasets, settings, full)
-        clim = self.scale_window(self.shared_base_clim(datasets, settings), settings)
         if not full:
             self.panel_cache[key] = (img, clim)
         return img, clim
 
     def clim_for_face(self, datasets, mode: str, settings: DisplaySettings,
-                      active: int, active_mode: str, *, active_image=None):
+                      active: int, active_mode: str, *, active_image=None, check=lambda: None):
         """三维里非当前面的色标；当前面直接复用二维面板的窗口。"""
         if datasets and mode == active_mode and active < len(self.clims):
             return self.clims[active]
         limit = settings.decimation
         agc_window = settings.agc_window_for(mode)
         key = (mode, limit,
-               tuple(ds.pos[mode] for ds in datasets),
+               tuple((id(ds.vol), id(ds.vol.data), ds.pos[mode]) for ds in datasets),
                agc_window, settings.clim_mode,
                float(settings.manual_halfwidth), float(settings.contrast))
         hit = self.face_clim_cache.get(key)
         if hit is not None:
             return hit
         slots = compare_plan([d.vol for d in datasets]).render.get(mode, (active,))
-        imgs = [active_image if k == active and active_image is not None else
-                display_face(datasets[k].vol, mode, datasets[k].pos[mode],
-                             max_side=limit, agc_window=agc_window)
-                for k in slots]
+        imgs = []
+        for k in slots:
+            check()
+            ds = datasets[k]
+            if k == active and active_image is not None:
+                plane = active_image
+            elif agc_window is None:
+                # A time plane can span every disk page in a mapped file.
+                # Sample the strided view before copying any values.
+                plane = ds.vol.slice_view(mode, ds.pos[mode])
+                if limit:
+                    plane = decimated_view(plane, limit, limit)
+            else:
+                plane = display_face(ds.vol, mode, ds.pos[mode],
+                                     max_side=limit, agc_window=agc_window)
+            imgs.append(section_sample(plane) if len(slots) > 1 else plane)
+        check()
         base = shared_clim(
             imgs,
             "p98" if agc_window is not None else settings.clim_mode,
@@ -225,14 +291,16 @@ class DisplayPipeline:
 
     def traces(self, datasets, active: int, settings: DisplaySettings,
                screen_styles, labels) -> tuple[list, list, tuple[int, int]]:
+        from . import calibration
         traces, peaks = [], []
+        timed = all(calibration.step(ds.vol, "time") for ds in datasets)
         sr = (0, 0)
         for k, ds in enumerate(datasets):
             vol = ds.vol
             s = min(max(ds.pos["shot"], 0), vol.ns - 1)
             r = min(max(ds.pos["recv"], 0), vol.nr - 1)
             amp = np.asarray(vol.take_trace(s, r), dtype=np.float32)
-            t = np.arange(vol.nt) * vol.dt
+            t = np.arange(vol.nt) * (vol.dt if timed else 1.)
             finite = amp[np.isfinite(amp)]
             peak = float(np.max(np.abs(finite))) if finite.size else 0.0
             traces.append((t, amp / (peak if settings.normalize_traces and peak else 1.0),
@@ -263,7 +331,8 @@ class DisplayPipeline:
             self.active_clim = clim
 
     def set_stats(self, img: np.ndarray) -> None:
-        # 统计量只对抽稀后的图做二次抽样，避免为了一行读数多跑一遍全量数据
-        sample = np.asarray(img[::4, ::4], dtype=np.float32)
+        # Use every value on small panels. A fixed stride can miss an entire
+        # family of periodic arrivals, even when the image is clearly nonzero.
+        sample = section_sample(img)
         self.has_valid_stats = bool(np.isfinite(sample).any())
         self.stats = compute_stats(sample)

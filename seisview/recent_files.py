@@ -3,9 +3,9 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import style
+from . import style, tasks
 from .models import source_hint
-from .session import recent_id
+from .session import recent_id, recent_groups
 
 Qt = QtCore.Qt
 
@@ -31,9 +31,11 @@ def directory_text(entry, entries, fm, width):
 
 
 class RecentRow(QtWidgets.QPushButton):
-    def __init__(self, host, menu=None):
+    def __init__(self, host, menu=None, *, branch=None, browse=False):
         super().__init__()
         self.host, self.menu = host, menu
+        self.branch, self.browse = branch, browse
+        self.group = None
         self.setObjectName("RecentRow")
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -69,13 +71,19 @@ class RecentRow(QtWidgets.QPushButton):
             self.more.setFixedSize(30, 28)
             self.more.clicked.connect(self.options)
             self.more.hide()
-            grid.setColumnMinimumWidth(2, 32)
+            grid.setColumnMinimumWidth(3, 32)
             self.setContextMenuPolicy(Qt.CustomContextMenu)
             self.customContextMenuRequested.connect(self.options)
+        if branch is not None:
+            self.directory.hide()
+            self.setFixedHeight(max(34, self.fontMetrics().height()+14))
+            grid.setContentsMargins(40, 2, 8, 2)
+            if browse:
+                self.setContextMenuPolicy(Qt.NoContextMenu)
 
-    def bind(self, entry, entries):
+    def bind(self, entry, entries, *, missing=False):
         self.entry, self.entries = entry, entries
-        self.missing = bool(self.menu and not entry.exists())
+        self.missing = missing
         identity = recent_id(entry.path, entry.key)
         loaded = next((i for i, ds in enumerate(self.host.datasets)
                        if ds.path and recent_id(ds.path, ds.key) == identity), None)
@@ -100,6 +108,29 @@ class RecentRow(QtWidgets.QPushButton):
                 self.badge.setPixmap(pix)
             self.badge.setStyleSheet(f"color:{style.ACCENT};")
         self.setAccessibleName(entry.label() + " " + entry.path)
+        if self.group:
+            self._group_badge()
+        elif self.branch:
+            if self.browse:
+                self.setAccessibleName("选择其他变量")
+                self.badge.clear()
+                self.setEnabled(not missing)
+                color = style.TEXT_MUTE if missing else style.ACCENT
+            self.title.setStyleSheet(f"font-size:13px; color:{color};")
+        self._labels()
+
+    def _group_badge(self):
+        self.number = ""
+        self.title.setStyleSheet(f"color:{style.TEXT}; font-size:14px; font-weight:600;")
+        self.badge.setText(f"{len(self.group)} 个变量")
+        self.badge.setStyleSheet(f"color:{style.TEXT_DIM}; font-size:12px;")
+
+    def group_button(self, group):
+        self.group = group
+        self.setCheckable(True)
+        self.layout().setContentsMargins(32, 4, 8, 4)
+        self.setAccessibleName(f"{Path(self.entry.path).name}，已打开 {len(group)} 个变量")
+        self._group_badge()
         self._labels()
 
     def _labels(self):
@@ -108,18 +139,29 @@ class RecentRow(QtWidgets.QPushButton):
         width = self.width()-26
         if self.menu:
             width -= self.badge.sizeHint().width()+36
+            if self.group:
+                width -= 20
+            elif self.branch:
+                width -= 28
         width = max(90, width)
         fm = self.title.fontMetrics()
         path = Path(self.entry.path)
-        if (not self.menu and path.suffix.lower() == ".npy" and self.entry.key == path.stem
+        if self.group:
+            title = fm.elidedText(path.name, Qt.ElideMiddle, width)
+        elif self.branch:
+            label = self.entry.key or self.entry.name
+            if self.entry.alias:
+                label = self.entry.alias + " · " + label
+            title = "＋ 选择其他变量…" if self.browse else fm.elidedText(self.number + label, Qt.ElideMiddle, width)
+        elif (not self.menu and path.suffix.lower() == ".npy" and self.entry.key == path.stem
                 and not self.entry.alias):
             title = fm.elidedText(path.name, Qt.ElideMiddle, width)
         else:
             title = self.number + self.host._recent_text(self.entry, "", fm, width - fm.horizontalAdvance(self.number))
-        directory = directory_text(self.entry, self.entries, self.directory.fontMetrics(), width)
+        directory = "" if self.branch else directory_text(self.entry, self.entries, self.directory.fontMetrics(), width)
         self.title.setText(title)
         self.directory.setText(directory)
-        self.setToolTip(source_hint(self.entry.path, self.entry.key) if "…" in title+directory else "")
+        self.setToolTip(source_hint(self.entry.path, self.entry.key) if not self.browse and "…" in title+directory else "")
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -130,7 +172,7 @@ class RecentRow(QtWidgets.QPushButton):
     def paintEvent(self, ev):
         # Only the background and keyboard ring change. Keep child labels and layout intact.
         focus = self.property("keyFocus")
-        if not focus and not self.property("pointed"):
+        if not self.group and not self.branch and not focus and not self.property("pointed"):
             return
         with QtGui.QPainter(self) as p:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -138,6 +180,16 @@ class RecentRow(QtWidgets.QPushButton):
             if self.property("pointed"):
                 p.setBrush(QtGui.QColor(style.BTN_HOVER))
             p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 6, 6)
+            if self.group:
+                p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT if self.isChecked() else style.TEXT_DIM),
+                                    1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.translate(18, self.height()/2)
+                if self.isChecked():
+                    p.rotate(90)
+                p.drawPolyline([QtCore.QPointF(-2, -4), QtCore.QPointF(2, 0), QtCore.QPointF(-2, 4)])
+            elif self.branch:
+                p.setPen(QtGui.QColor(style.LINE_HI))
+                p.drawLine(18, 0, 18, self.height())
 
     def _state(self, key, active):
         if bool(self.property(key)) != active:
@@ -147,7 +199,7 @@ class RecentRow(QtWidgets.QPushButton):
     def highlight(self, active):
         self._state("pointed", active)
         if self.menu:
-            self.more.setVisible(active)
+            self.more.setVisible(active and not self.browse)
 
     def focusInEvent(self, ev):
         super().focusInEvent(ev)
@@ -183,16 +235,26 @@ class RecentRow(QtWidgets.QPushButton):
         super().hideEvent(ev)
 
     def open_entry(self):
+        if self.group:
+            self.menu.expand_group(self, self.isChecked())
+            return
         if self.menu:
             self.menu.close()
-        self.host._open_recent(self.entry)
+        if self.browse:
+            self.host._import_paths([self.entry.path])
+        else:
+            self.host._open_recent(self.entry)
 
     def options(self):
         popup = QtWidgets.QMenu(self)
         folder = popup.addAction("打开所在文件夹")
         folder.setEnabled(Path(self.entry.path).parent.is_dir())
         copy = popup.addAction("复制完整路径")
-        forget = popup.addAction("从最近记录移除")
+        choose = None
+        if not self.missing and not self.branch and (
+                self.group or Path(self.entry.path).suffix.lower() in (".npz", ".mat")):
+            choose = popup.addAction("重新选择变量…")
+        forget = popup.addAction("移除此文件的全部记录" if self.group else "从最近记录移除")
         self.menu.point_at(None)
         choice = popup.exec(self.mapToGlobal(QtCore.QPoint(self.width()-80, self.height()-5)))
         popup.deleteLater()
@@ -206,8 +268,14 @@ class RecentRow(QtWidgets.QPushButton):
         elif choice is copy:
             QtWidgets.QApplication.clipboard().setText(self.entry.path)
             self.host.status.setText("已复制文件路径。")
+        elif choice is choose:
+            self.host._import_paths([self.entry.path])
         elif choice is forget:
-            self.host._forget_recent(self.entry)
+            if self.group:
+                key = recent_id(self.entry.path, "")[0]
+                self.host._save_recent([e for e in self.host._recent_entries() if recent_id(e.path, "")[0] != key])
+            else:
+                self.host._forget_recent(self.entry)
 
 
 class RecentMenu(QtWidgets.QMenu):
@@ -215,18 +283,21 @@ class RecentMenu(QtWidgets.QMenu):
     def __init__(self, host):
         super().__init__(host.btn_recent)
         self.host = host
+        self.probe = tasks.LatestTask(self)
         self.current = None
         self.rows = []
         self.block = None
 
     def add_files(self, entries):
+        self.probe.cancel()
         self.current = None
         self.rows = []
         self.block = None
         if not entries:
             return
         header = QtWidgets.QWidgetAction(self)
-        caption = QtWidgets.QLabel("最近文件")
+        groups = recent_groups(entries)
+        caption = QtWidgets.QLabel(f"最近文件    {len(groups)}")
         caption.setStyleSheet(f"background:{style.CARD}; color:{style.TEXT_MUTE}; padding:5px 12px;")
         header.setDefaultWidget(caption)
         header.setEnabled(False)
@@ -243,19 +314,85 @@ class RecentMenu(QtWidgets.QMenu):
         column = QtWidgets.QVBoxLayout(body)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
-        for entry in entries:
+        self.groups = []
+        single = len(groups) == 1 and not groups[0][0].path.startswith(("\\\\", "//"))
+        for group in groups:
+            entry = group[0]
             row = RecentRow(self.host, self)
-            row.bind(entry, entries)
+            row.bind(entry, entries, missing=single and not entry.exists())
+            if len(group) > 1:
+                row.group_button(group)
             self.rows.append(row)
+            self.groups.append(row)
             column.addWidget(row)
         self.scroll.setWidget(body)
         self.scroll.verticalScrollBar().valueChanged.connect(self.sync_pointer)
         area = self.host.screen().availableGeometry()
         h = self.rows[0].height()
         self.scroll.setMinimumWidth(min(420, area.width()-70))
-        self.scroll.setFixedHeight(min(h*len(entries), h*6, max(h, area.height()-280)))
+        self.height_limit = min(h*7, max(h, area.height()-310))
+        self.scroll.setFixedHeight(min(h*len(groups), self.height_limit))
         self.block.setDefaultWidget(self.scroll)
         self.addAction(self.block)
+        if not single:
+            def check_files(check):
+                missing = set()
+                for group in groups:
+                    check()
+                    if not group[0].exists():
+                        missing.add(recent_id(group[0].path, "")[0])
+                return missing
+
+            def ready(missing):
+                if isinstance(missing, set):
+                    for r in self.groups:
+                        if recent_id(r.entry.path, "")[0] in missing:
+                            r.bind(r.entry, r.entries, missing=True)
+                            for child in getattr(r, "children_rows", ()):
+                                child.bind(child.entry, child.entries, missing=True)
+            self.probe.submit(check_files, ready)
+
+    def expand_group(self, row, checked):
+        row.setAccessibleDescription("收起变量" if checked else "展开变量")
+        self.point_at(None)
+        body = self.scroll.widget()
+        column = body.layout()
+        if not hasattr(row, "children_rows"):
+            row.children_rows = []
+            for j, entry in enumerate([*row.group, None], 1):
+                child = RecentRow(self.host, self, branch=row, browse=entry is None)
+                child.bind(entry or row.entry, row.entries, missing=row.missing)
+                column.insertWidget(column.indexOf(row)+j, child)
+                row.children_rows.append(child)
+        for child in row.children_rows:
+            child.setVisible(checked)
+        self.rows = []
+        for parent in self.groups:
+            self.rows.append(parent)
+            if parent.isChecked():
+                self.rows.extend(parent.children_rows)
+        height = sum(r.height() for r in self.rows)
+        body.setMinimumHeight(height)
+        self.scroll.setFixedHeight(min(height, self.height_limit))
+        # QMenu caches the QWidgetAction's old rectangle even after its widget
+        # has resized. Invalidate that rectangle before fitting the popup.
+        self.actionEvent(QtGui.QActionEvent(QtCore.QEvent.ActionChanged, self.block))
+        self.adjustSize()
+        column.activate()
+        if self.isVisible():
+            screen = self.screen().availableGeometry()
+            self.move(self.x(), max(screen.top(), min(self.y(), screen.bottom()-self.height()+1)))
+            self._reveal(row)
+            QtCore.QTimer.singleShot(0, self, lambda: self._reveal(row))
+
+    def _reveal(self, row):
+        if row not in self.rows or not self.isVisible():
+            return
+        bar = self.scroll.verticalScrollBar()
+        top = row.y()
+        bottom = row.children_rows[-1].geometry().bottom()+1 if row.isChecked() else top+row.height()
+        bar.setValue(min(top, max(bar.value(), bottom-self.scroll.viewport().height())))
+        self.sync_pointer()
 
     def point_at(self, current):
         previous, self.current = self.current, current
@@ -294,6 +431,12 @@ class RecentMenu(QtWidgets.QMenu):
         if self.block and self.activeAction() is self.block:
             row = next((r for r in self.rows if r.hasFocus()), None)
             key = event.key()
+            if row and key in (Qt.Key_Left, Qt.Key_Right):
+                parent = row.branch or row
+                if parent.group and parent.isChecked() != (key == Qt.Key_Right):
+                    parent.setFocus(Qt.TabFocusReason)
+                    parent.click()
+                return
             if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
                 (row or self.rows[0]).click()
                 return

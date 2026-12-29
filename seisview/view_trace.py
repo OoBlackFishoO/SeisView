@@ -65,9 +65,12 @@ class TraceView(QtWidgets.QWidget):
         """``traces`` = ``[(时间, 振幅, (颜色, 线型), 名称), ...]``，按数据顺序叠加。"""
         while len(self._curves) < len(traces):
             self._curves.append(self.plot.plot())
+        # A cosmetic one-pixel stroke keeps four superposed traces legible
+        # and avoids the expensive wide dashed path on each layout repaint.
+        width = 1.0 if len(traces) == 4 else 1.4
         for curve, (t, amp, style_pair, _name) in zip(self._curves, traces):
             curve.setData(t, amp)
-            curve.setPen(view2d.line_pen(style_pair, 1.4))
+            curve.setPen(view2d.line_pen(style_pair, width))
         for curve in self._curves[len(traces):]:
             curve.setData([], [])
 

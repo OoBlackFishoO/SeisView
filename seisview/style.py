@@ -27,10 +27,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 #   slow  —— 窗口几何这类大范围变化
 #   sweep —— 一次性的"扫过"反馈（刷新键绕一圈）
 MOTION = {
-    "hint": 80, "fast": 100, "target": 120, "fold": 135,
-    "sidebar": 180, "base": 190, "slow": 280, "sweep": 320, "camera": 360,
+    "hint": 80, "fast": 120, "press": 90, "menu": 130, "target": 120, "fold": 160,
+    "sidebar": 270, "base": 200, "grid": 420, "slow": 280, "sweep": 320, "camera": 360,
+    "page": 180, "home": 360, "reveal": 200,
 }
 reduce_motion = False
+
+
+def travel_ms(duration: int, fraction: float) -> int:
+    """Keep short reversals responsive without cutting a long movement short."""
+    return round(duration * max(.32, min(1., fraction) ** .5)) if fraction > 0 else 0
 
 
 def ease_out() -> QtCore.QEasingCurve:
@@ -288,6 +294,8 @@ def _build_qss() -> str:
     """
     secondary = 11 if compact else 12
     danger = "#A32B33" if QtGui.QColor(PANEL).lightnessF() > .55 else "#FFA3A3"
+    scale_warning = QtGui.QColor(WARN)
+    scale_warning.setHslF(scale_warning.hslHueF(), .47, scale_warning.lightnessF())
     return f"""
 QWidget {{
     background-color: {BG};
@@ -337,6 +345,11 @@ QPushButton#Link {{
     padding: 4px 6px; border: none; color: {ACCENT}; background: transparent;
 }}
 QPushButton#Link:hover {{background: {CARD};}}
+QPushButton#ScaleOrigin, QPushButton#ScaleOrigin:disabled {{
+    background: transparent; border: none; padding: 3px; color: {TEXT_MUTE};
+}}
+QPushButton#ScaleOrigin:hover, QPushButton#ScaleOrigin:focus {{ color: {TEXT}; }}
+QPushButton#ScaleOrigin[conflict="true"] {{ color: {scale_warning.name()}; }}
 QPushButton#Disclosure {{
     padding: 7px 4px; text-align: left; border: none;
     border-top: 1px solid {LINE}; background: transparent; color: {TEXT}; font-weight: 600;
@@ -357,6 +370,84 @@ QFrame#TaskTabs QPushButton:hover {{ color: {TEXT}; background: {PANEL}; }}
 QFrame#TaskTabs QPushButton:checked {{ background: {ACCENT}; color: {BG}; font-weight: 600; }}
 QFrame#TaskTabs QPushButton:focus {{ border-color: {LINE_HI}; }}
 QFrame#TaskTabs QPushButton:pressed {{ background: {ACCENT_DIM}; color: {ON_ACCENT}; }}
+QDialog#AnalysisWindow {{background: {BG};}}
+QFrame#AnalysisInspector {{
+    background: {PANEL}; border: 1px solid {LINE_HI}; border-radius: 7px;
+}}
+QDialog#AnalysisWindow QFrame#Panel {{
+    border: none; background: {PANEL}; border-radius: 6px;
+}}
+QDialog#AnalysisWindow QPushButton#RangeButton,
+QDialog#AnalysisWindow QPushButton#Ghost, QDialog#AnalysisWindow QPushButton#Toggle,
+QDialog#AnalysisWindow QPushButton#CycleSource, QDialog#AnalysisWindow QPushButton#FigureButton {{
+    background: transparent; color: {TEXT_DIM}; border: 1px solid {LINE};
+    border-radius: 5px; padding: 4px 9px; min-height: 18px;
+}}
+QDialog#AnalysisWindow QPushButton#RangeButton {{background: {CARD}; color: {TEXT};}}
+QDialog#AnalysisWindow QPushButton#Ghost:hover, QDialog#AnalysisWindow QPushButton#RangeButton:hover,
+QDialog#AnalysisWindow QPushButton#Toggle:hover, QDialog#AnalysisWindow QPushButton#CycleSource:hover,
+QDialog#AnalysisWindow QPushButton#FigureButton:hover {{
+    color: {ACCENT}; border-color: {LINE_HI}; background: {CARD};
+}}
+QDialog#AnalysisWindow QPushButton#Toggle:checked, QDialog#AnalysisWindow QPushButton#Ghost:pressed,
+QDialog#AnalysisWindow QPushButton#Toggle:pressed, QDialog#AnalysisWindow QPushButton#RangeButton:pressed {{
+    background: {ACCENT_DIM}; color: {ON_ACCENT}; border-color: {ACCENT};
+}}
+QDialog#AnalysisWindow QPushButton#RangeButton:focus, QDialog#AnalysisWindow QPushButton#Ghost:focus,
+QDialog#AnalysisWindow QPushButton#Toggle:focus {{border-color: {ACCENT};}}
+QDialog#AnalysisWindow QPushButton#Ghost:disabled, QDialog#AnalysisWindow QPushButton#Toggle:disabled,
+QDialog#AnalysisWindow QPushButton#FigureButton:disabled {{color: {TEXT_MUTE}; border-color: {LINE};}}
+QDialog#AnalysisWindow QComboBox, QDialog#AnalysisWindow QSpinBox, QDialog#AnalysisWindow QDoubleSpinBox {{
+    padding-top: 3px; padding-bottom: 3px; min-height: 20px;
+}}
+AnalysisComboBox QAbstractItemView::item {{
+    min-height: 28px; padding: 0 6px;
+}}
+AnalysisComboBox QAbstractItemView::item:selected {{
+    background: {ACCENT_DIM}; color: {TEXT};
+}}
+QDialog#AnalysisWindow QPushButton#AnalysisTab {{ padding: 4px 9px; }}
+QDialog#AnalysisWindow QFrame#TaskTabs QPushButton {{ padding: 4px 12px; }}
+QDialog#AnalysisWindow QSplitter::handle {{ background: {BG}; }}
+QDialog#AnalysisWindow QSplitter::handle:hover {{ background: {LINE_HI}; }}
+QStackedWidget#AnalysisBody, QStackedWidget#AnalysisResults,
+QStackedWidget#AnalysisResults > QWidget, QWidget#FieldVertex {{
+    background: transparent;
+}}
+QPushButton#AnalysisTab {{
+    background: transparent; color: {TEXT_DIM};
+    border: 1px solid transparent; border-bottom: 2px solid transparent;
+    border-radius: 0; padding: 5px 10px 6px;
+}}
+QPushButton#AnalysisTab:hover {{background: {CARD}; color: {TEXT};}}
+QPushButton#AnalysisTab:focus {{border-color: {LINE_HI};}}
+QPushButton#AnalysisTab:checked {{
+    color: {ACCENT}; border-bottom-color: {ACCENT}; font-weight: 600;
+}}
+QPushButton#AnalysisOption {{
+    color: {TEXT_DIM}; background: transparent; border: 1px solid transparent;
+    border-radius: 4px; padding: 4px 9px;
+}}
+QPushButton#AnalysisOption:hover {{color: {TEXT}; background: {CARD};}}
+QPushButton#AnalysisOption:checked {{color: {ON_ACCENT}; background: {ACCENT_DIM};}}
+QPushButton#AnalysisOption:focus {{border-color: {ACCENT};}}
+QPushButton#CycleSource, QPushButton#FigureButton {{
+    color: {TEXT}; background: {PANEL}; border: 1px solid {LINE_HI};
+    border-radius: 5px; padding: 6px 11px;
+}}
+QPushButton#CycleSource:hover, QPushButton#FigureButton:hover,
+QPushButton#CycleSource:focus, QPushButton#FigureButton:focus {{
+    color: {ACCENT}; border-color: {ACCENT};
+}}
+QPushButton#CycleSource:pressed, QPushButton#FigureButton:pressed {{
+    background: {ACCENT_DIM}; color: {ON_ACCENT};
+}}
+QPushButton#FigureButton:disabled {{color: {TEXT_MUTE}; border-color: {LINE};}}
+QLabel#FieldHint {{color: {TEXT_DIM}; font-size: 12px;}}
+QLabel#TraceReading {{
+    color: {ACCENT}; background: {CARD}; border-radius: 5px;
+    font-size: {12 if compact else 13}px; font-weight: 600; padding: 5px 10px;
+}}
 QFrame#ToolStrip {{ background: {CARD}; border: none; border-radius: 5px; }}
 QFrame#ToolStrip > .QWidget {{ background: transparent; }}
 QLabel#ResultValue {{ color: {ACCENT}; font-size: {12 if compact else 13}px; font-weight: 600; }}

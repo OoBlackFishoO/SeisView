@@ -88,6 +88,9 @@ def refresh_names(datasets):
             ds.auto_name = ds.vol.name
             continue
         same = [p for p in paths if p and p.name.casefold() == path.name.casefold()]
+        if ds.key and len(paths) > 1 and all(p == path for p in paths) and len({v.key for v in datasets}) > 1:
+            ds.auto_name = ds.key
+            continue
         name = source_label(path, same)
         if ds.key and (same.count(path) > 1 or (len(same) == 1 and path.suffix.lower() in (".mat", ".npz"))):
             name += " · " + ds.key

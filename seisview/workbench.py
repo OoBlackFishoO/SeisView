@@ -7,14 +7,15 @@ from pathlib import Path
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import style, view2d
+from . import calibration, style, view2d
 from .models import MAX_DATASETS
 from .recent_files import RecentRow
-from .widgets import ArrayViewDialog, ColormapCombo, MarkedCheckBox, PlayheadTrack, WheelSafeComboBox
+from .motion import Menu, ToolButton
+from .widgets import ActionButton, ArrayViewDialog, ColormapCombo, MarkedCheckBox, PlayheadTrack, WheelSafeComboBox
 from .volume import SeisVolume
 
 
-class SampleButton(QtWidgets.QPushButton):
+class SampleButton(ActionButton):
     """Show the amplitude relationship before opening either synthetic example."""
     def __init__(self, title, hint, *, compare=False):
         super().__init__()
@@ -69,7 +70,8 @@ class RecentShortcuts(QtWidgets.QWidget):
         return QtCore.QSize(420, super().sizeHint().height())
 
     def refresh(self, entries):
-        self.entries = entries[:len(self.buttons)]
+        from .session import recent_groups
+        self.entries = [group[0] for group in recent_groups(entries)[:len(self.buttons)]]
         for i, button in enumerate(self.buttons):
             button.setVisible(i < len(self.entries))
             if i < len(self.entries):
@@ -78,7 +80,7 @@ class RecentShortcuts(QtWidgets.QWidget):
 
 
 def open_button(host, primary=False):
-    button = QtWidgets.QToolButton()
+    button = ToolButton()
     button.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
     button.setObjectName("OpenStart" if primary else "OpenFile")
     button.setText("打开文件")
@@ -86,7 +88,7 @@ def open_button(host, primary=False):
     button.setCursor(QtCore.Qt.PointingHandCursor)
     button.setAccessibleDescription("点击打开文件，右侧箭头展开更多操作")
     button.clicked.connect(host.open_file)
-    menu = QtWidgets.QMenu(button)
+    menu = Menu(button)
     menu.addAction("打开数据文件\tCtrl+O", host.open_file)
     menu.addAction("打开绘图工程…", host.open_figure_project)
     if not primary:
@@ -157,11 +159,11 @@ def demo(host):
                                         dt=base.dt, dx=base.dx, ds=base.ds, meta={"demo_gain": 2}), "", "B")
         host._content_shown["right"] = False
         host._align_pair_order("slice")
-    host.status.setText("B 是 A 的 2 倍。点「分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
+    host.status.setText("B 是 A 的 2 倍。点「分析 → 对比分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
 
 
 SPEEDS = (("慢速", 150), ("中速", 70), ("快速", 35), ("极快", 16))
-_FLAGS = ("chk_sync", "chk_norm", "chk_agc", "chk_loop")
+_FLAGS = ("chk_sync", "chk_common", "chk_norm", "chk_agc", "chk_loop")
 _COMBOS = ("cmap_combo", "clim_combo", "combo_agc", "combo_dec", "speed_combo")
 _VALUES = ("spin_manual", "spin_wig", "contrast", "gain")
 
@@ -177,6 +179,8 @@ def display_state(host):
     state["shown"] = [k for k, v in shown.items() if v]
     state["layout"] = preset
     state["order"] = list(order)
+    if host.section_grid.quad:
+        state["four_layout"] = host.section_grid.preferences()
     return state
 
 
@@ -220,7 +224,7 @@ def apply_display(host, state, *, relayout=True):
         order = state.get("order")
         if isinstance(order, list) and all(isinstance(k, str) for k in order) and sorted(order) == sorted(host._free_pair()):
             host._pair_order = list(order)
-        host.section_grid.apply_saved_layout()
+        host.section_grid.apply_saved_layout(state.get("four_layout"))
         if relayout:
             host._relayout_content(animate=False)
 
@@ -285,6 +289,7 @@ class SourceButton(QtWidgets.QPushButton):
         self.full_name = ds.display_name if single else f"{number}    {ds.display_name}"
         self.more.setAccessibleName(f"管理数据 {number}")
         self.setAccessibleName(self.full_name)
+        self.setAccessibleDescription("双击重命名" if single else "拖动排序，双击重命名")
         self.source_tip = ds.hint
         self._elide()
 
@@ -321,8 +326,8 @@ class Workbench(QtWidgets.QFrame):
         self.persist = False
         self.pending = None
         self.seek_timer = QtCore.QTimer(self, singleShot=True, interval=16)
-        self.seek_timer.timeout.connect(self.flush_seek)
-        host.btn_play = QtWidgets.QPushButton("播放")
+        self.seek_timer.timeout.connect(self._preview_seek)
+        host.btn_play = ActionButton("播放")
         host.btn_play.setObjectName("Play")
         host.btn_play.clicked.connect(host._toggle_play)
         host.speed_combo = WheelSafeComboBox()
@@ -334,8 +339,8 @@ class Workbench(QtWidgets.QFrame):
         host.speed_combo.currentIndexChanged.connect(host._on_speed)
         host.chk_loop = MarkedCheckBox("循环")
         host.chk_loop.setChecked(True)
-        host.btn_prev = QtWidgets.QPushButton("‹")
-        host.btn_next = QtWidgets.QPushButton("›")
+        host.btn_prev = ActionButton("‹")
+        host.btn_next = ActionButton("›")
         host.btn_prev.clicked.connect(lambda: host._step(-1))
         host.btn_next.clicked.connect(lambda: host._step(1))
         host.playhead = PlayheadTrack()
@@ -380,6 +385,9 @@ class Workbench(QtWidgets.QFrame):
         self.source_buttons = []
         for i in range(MAX_DATASETS):
             button = SourceButton()
+            button.installEventFilter(host)
+            host._drag_watch[button] = i
+            button.setCursor(QtCore.Qt.PointingHandCursor)
             button.more.clicked.connect(
                 lambda checked=False, k=i, b=button: self.source_menu(k, b, b.more.geometry().bottomLeft()))
             button.clicked.connect(lambda _checked=False, k=i: host._on_active_changed(k) if host.active != k else None)
@@ -528,21 +536,31 @@ class Workbench(QtWidgets.QFrame):
             h._hold_content_min()
 
     def seek(self, pos):
-        self.host._stop()
+        self.host._show_live_workspace()
+        if self.host._timer.isActive():
+            self.host._stop()
         self.pending = pos
         if not self.seek_timer.isActive():
             self.seek_timer.start()
 
+    def _preview_seek(self):
+        value, self.pending = self.pending, None
+        if value is not None:
+            self.host.playback.request(value)
+
     def finish_seek(self, pos):
         # Release can land between two coalesced mouse moves.
-        self.pending = pos
-        self.flush_seek()
+        self.seek_timer.stop()
+        self.pending = None
+        self.host.playback.request(pos, final=True)
 
     def flush_seek(self):
         self.seek_timer.stop()
         value, self.pending = self.pending, None
         if value is not None:
             self.host._on_slice_index(value)
+        else:
+            self.host.playback.finish_seek()
 
     def reset(self):
         self.pending = None
@@ -564,11 +582,29 @@ class Workbench(QtWidgets.QFrame):
         multi = len(h.table.infos()) > 1
         h.table.setVisible(multi)
         h.btn_load.setVisible(multi)
+        h.btn_variable_compare.setVisible(multi)
+        if multi:
+            for i, info in enumerate(h.table.infos()):
+                slot = h.dataset_service.variable_index(h.src_path, info.key)
+                item = h.table.item(i, 0)
+                item.setText(f"{slot+1} · {info.key}" if slot is not None else info.key)
+                item.setForeground(QtGui.QBrush(QtGui.QColor(style.SCREEN_LINES[slot]))
+                                   if slot is not None else QtGui.QBrush())
         self.sync_variable_values()
 
     def sync_variable_values(self):
         h = self.host
         info = h.table.current_info()
+        slot = h.dataset_service.variable_index(h.src_path, info.key) if info and h.src_path else None
+        available = bool(info and info.ndim <= 3 and min(info.shape, default=1) > 0)
+        full = len(h.datasets) + len(h.recovery.items) >= MAX_DATASETS
+        h.btn_load.setEnabled(available and slot is None)
+        h.btn_variable_compare.setEnabled(available and slot is None and not full)
+        tip = (f"已载入数据 {slot+1}，双击变量可定位。" if slot is not None else
+               "已达 4 份，可替换当前数据或在新窗口打开。" if full else
+               "双击变量也可追加对比。")
+        h.btn_variable_compare.setToolTip(tip)
+        h.table.setToolTip(tip)
         h.btn_values.setVisible(bool(h.datasets and h.src_path and info and info.ndim == 1
                                      and info.key != h.datasets[h.active].key))
 
@@ -600,6 +636,8 @@ class Workbench(QtWidgets.QFrame):
             if sheet != button.styleSheet():
                 button.setStyleSheet(sheet)
         path = str(ds.path or "")
+        if path and len(h.datasets) > 1 and all(d.path and Path(d.path) == Path(path) for d in h.datasets):
+            name = Path(path).name + "  ·  " + str(len(h.datasets)) + " 个变量"
         h.file_label.setText(name)
         h.file_label.setToolTip(ds.hint)
         if path:
@@ -614,8 +652,9 @@ class Workbench(QtWidgets.QFrame):
             h.table.fill([])
             h.btn_load.setEnabled(False)
         vol = ds.vol
-        h.src_info.setText(vol.meta.get("summary") or
-                           f"{vol.ns} 炮 × {vol.nr} 道 × {vol.nt} 采样")
+        h.src_info.setText(calibration.summary(vol))
+        h.src_info.setToolTip(vol.meta.get("summary", ""))
+        h._sync_scale_origins()
         self.source_visibility()
 
     def show_values(self, trace=False):
@@ -653,7 +692,8 @@ class Workbench(QtWidgets.QFrame):
         if not slots:
             text = "单道波形"
         elif len(slots) >= 2:
-            intervals = {(d.vol.dt, d.vol.dx, d.vol.ds) for d in h.datasets}
+            intervals = {tuple(calibration.step(h.datasets[i].vol, axis)
+                               for axis in ("time", "recv", "shot")) for i in slots}
             if len(intervals) > 1:
                 text = "标尺不同 · " + text
         if text != self.scale.text():
@@ -679,20 +719,24 @@ class Workbench(QtWidgets.QFrame):
         buttons = occupied(self.transport[:3], grid.horizontalSpacing())
         spacing = self.navigation.layout().spacing()
         seek = occupied((self.host.slice_slider, self.host.btn_prev, self.host.btn_next), spacing)
-        wrap = bool(seek) and width < buttons + seek + 130
+        minimum = buttons + seek + (130 if seek else 0)
+        wrap = bool(seek) and width < minimum
         room = width - buttons - (0 if wrap else seek + (130 if seek else 0))
-        return wrap, room
+        return wrap, room, minimum + margins.left() + margins.right()
+
+    def single_row_width(self):
+        return self._row_metrics(self.width())[2]
 
     def height_at_width(self, width):
         """Predict the height after a layout switch, before the window is resized."""
-        wrap, _ = self._row_metrics(width)
+        wrap, _, _ = self._row_metrics(width)
         extra = self.navigation.sizeHint().height() + self.layout().verticalSpacing()
         return self.sizeHint().height() + (int(wrap) - int(self.wrapped)) * extra
 
     def fit_legend(self):
         """Reserve a separate row for navigation when the viewport is narrow."""
         grid = self.layout()
-        wrap, room = self._row_metrics(self.contentsRect().width())
+        wrap, room, _ = self._row_metrics(self.contentsRect().width())
         if wrap != self.wrapped:
             self.wrapped = wrap
             grid.removeWidget(self.navigation)

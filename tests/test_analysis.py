@@ -5,14 +5,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from golden_utils import ensure_app, make_window, synthetic_volume
+from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
 from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 
 from seisview import analysis as calc
-from seisview.analysis_dialog import AnalysisDialog, MEASURE, REGION, TIME_FREQ, FK
+from seisview.analysis_dialog import AnalysisDialog, AMPLITUDE, MEASURE, REGION, TIME_FREQ, FK, AUTO_CORR
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_linear_autocorrelation_without_wraparound(self):
+        for n in (31, 128):
+            a = np.random.default_rng(4).normal(size=n)+40.
+            a[0] += 6.
+            y = a-a.mean()
+            expected = np.correlate(y, y, mode="full")[n-1:]
+            np.testing.assert_allclose(calc.autocorrelation(a), expected/expected[0], atol=1e-13)
+        for values in (np.zeros(16), np.full(16, np.nan), np.ones(2)):
+            with self.assertRaises(ValueError):
+                calc.autocorrelation(values)
+
     def test_one_sided_scaling_and_inverted_traces(self):
         for n in (125, 128):
             wave = 2*np.cos(2*np.pi*12*np.arange(n)/n)
@@ -70,14 +81,14 @@ class AnalysisTests(unittest.TestCase):
     def test_statistics_common_finite_and_undefined(self):
         x = np.array([[1, -2, np.inf, 4, np.nan]])
         stats = calc.statistics(x)
-        self.assertEqual(stats["有效率"], "60.00%")
+        self.assertEqual(stats["有效率"], .6)
         self.assertEqual(stats["能量"], 21)
         self.assertAlmostEqual(stats["RMS"], np.sqrt(7))
         self.assertEqual(stats["均值"], 1.)
         comp = calc.compare(x, np.array([[-2, 4, 5, np.nan, 0]]))
-        self.assertEqual(comp["共同有效点"], "2")
+        self.assertEqual(comp["共同有效点"], 2)
         self.assertAlmostEqual(comp["相关系数"], -1)
-        self.assertEqual(comp["相对误差"], "300.000%")
+        self.assertEqual(comp["相对误差"], 3.)
         blank = np.zeros((5, 2))
         self.assertIsNone(calc.compare(blank, blank)["相对误差"])
         self.assertIsNone(calc.compare(blank, blank)["相关系数"])
@@ -118,7 +129,7 @@ class InspectionTests(unittest.TestCase):
         d = AnalysisDialog(w)
         self.addCleanup(d.close)
         d.show()
-        QtTest.QTest.qWait(180)
+        wait_until(d.result_current, message=d.feedback.text)
         return d
 
     def test_selection_feedback_tracks_inclusive_bounds_and_points(self):
@@ -355,7 +366,10 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(d.selection, (3, 21, 20, 150))
         d.pages.button(1).click()
         d.methods.button(REGION).click()
+        self.assertEqual(d.selection, (0, 29, 0, 199))
+        d.select_region((3, 21, 20, 150))
         d.refresh()
+        self.assertIn("基准 · 数据 2", d.clipboard_text)
         self.assertIn("50.000%", d.clipboard_text)
         self.assertEqual(d.regions[0].shape, (131, 19))
         self.w.datasets[0].vol.dx = 6
@@ -370,6 +384,184 @@ class InspectionTests(unittest.TestCase):
         d.refresh()
         self.assertIn("视速度", d.clipboard_text)
         self.assertEqual(initial, self.w.pos)
+
+    def test_full_resolution_spectra_while_drawing_moving_and_resizing(self):
+        d = self.dialog((2, 680, 760))
+        sec = d.section
+
+        def pt(x, y):
+            return sec.mapFromScene(sec.vb.mapViewToScene(QtCore.QPointF(x, y)))
+
+        def drag(start, end):
+            old = d._spectra
+            QtTest.QTest.mousePress(sec.viewport(), QtCore.Qt.LeftButton, pos=start)
+            QtTest.QTest.mouseMove(sec.viewport(), end)
+            wait_until(lambda: d._spectra is not old and d._spectra[0][3] == d.selection,
+                       message="Preview did not reach the current gate")
+            self.assertIsNot(d._spectra, old)
+            self.assertIsNotNone(sec.drag)
+            self.assertFalse(d.ensure_result())
+            a, b, c, e = d.selection
+            raw = d.face[c:e+1, a:b+1]
+            self.assertGreater(raw.size, 300000)
+            if d.kind == FK:
+                pitch = calc.spacing(d.vol, d.mode)
+                expected = calc.fk(raw, d.dt, pitch[0] if pitch else 1.)
+                np.testing.assert_allclose(d.spectrum.samples[0].db, expected.db)
+            else:
+                np.testing.assert_allclose(d.spectrum.sample_data[0][0][2], calc.amplitude(raw, d.dt)[1])
+            # A tick-label width change during the drag must not shift the
+            # selection by one trace when releasing over the same pixel.
+            with patch.object(sec, "cell", return_value=(a, c)):
+                QtTest.QTest.mouseRelease(sec.viewport(), QtCore.Qt.LeftButton, pos=end)
+            self.assertEqual(d.selection, (a, b, c, e))
+            self.assertTrue(d.action.isEnabled())
+
+        for kind in (0, FK):
+            d.kinds.button(kind).click()
+            d.refresh()
+            d.select.click()
+            drag(pt(8, 12), pt(595, 630))
+            drag(pt(200, 220), pt(235, 260))
+            a, b, c, e = d.selection
+            drag(pt(b+.5, e+.5), pt(645, 695))
+
+    def test_auto_correlation_trace_window_lags_and_exports(self):
+        from seisview.analysis_export import write
+        import csv
+        d = self.dialog(second=True)
+        d.kinds.button(AUTO_CORR).click()
+        d.select_region((4, 12, 10, 150))
+        d.refresh()
+        p = d.autocorr
+        self.assertTrue(p.isVisible() and d.single)
+        self.assertEqual(len(d.regions), 1)
+        self.assertEqual(d.trace, 8)
+        sec = d.section
+        pos = sec.mapFromScene(sec.vb.mapViewToScene(QtCore.QPointF(8, 51)))
+        self.app.sendEvent(sec.viewport(), QtGui.QMouseEvent(
+            QtCore.QEvent.MouseMove, pos, sec.viewport().mapToGlobal(pos),
+            QtCore.Qt.NoButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier))
+        self.assertEqual(sec.viewport().cursor().shape(), QtCore.Qt.SizeHorCursor)
+        p.limit.setValue(19)
+        np.testing.assert_array_equal(p.lags, np.arange(-19, 20))
+        np.testing.assert_allclose(p.data, calc.autocorrelation(d.face[10:151, 8]))
+        p.positive.click()
+        d.pick((12, 50))
+        d.refresh()
+        p.select(3)
+        self.assertIn("ms", p.reading.text())
+        np.testing.assert_allclose(p.data, calc.autocorrelation(d.face[10:151, 12]))
+        with tempfile.TemporaryDirectory() as dest:
+            file = Path(dest)/"single.csv"
+            write(d, file, "csv")
+            with file.open(encoding="utf-8-sig") as stream:
+                rows = list(csv.reader(stream))
+            self.assertEqual(len(rows), 21)
+            self.assertEqual(float(rows[1][2]), 1.)
+            write(d, file.with_suffix(".png"), "png")
+            self.assertFalse(QtGui.QImage(str(file.with_suffix(".png"))).isNull())
+
+    def test_action_rings_follow_keyboard_not_mouse_or_parked_state(self):
+        w = self.w
+        self.dialog(second=True).close()
+        w.activateWindow()
+        QtTest.QTest.qWait(60)
+
+        def ring(button):
+            opt = QtWidgets.QStyleOptionButton()
+            button.initStyleOption(opt)
+            return bool(opt.state & QtWidgets.QStyle.State_HasFocus)
+
+        QtTest.QTest.mouseClick(w.btn_analysis, QtCore.Qt.LeftButton)
+        d = w._analysis
+        self.addCleanup(d.close)
+        d.compare_tab.click()
+        d.diff_tab.click()
+        d.activateWindow()
+        QtTest.QTest.qWait(150)
+        b = d.difference.swap
+        order = d.difference.indices
+        QtTest.QTest.mouseClick(b, QtCore.Qt.LeftButton)
+        self.assertEqual(d.difference.indices, order[::-1])
+        self.assertFalse(ring(b))
+        d.diff_tab.setFocus()
+        b.setFocus(QtCore.Qt.TabFocusReason)
+        self.assertTrue(ring(b))
+        QtTest.QTest.mouseClick(b, QtCore.Qt.LeftButton)
+        self.assertFalse(ring(b))
+        d.park()
+        QtTest.QTest.qWait(50)
+        self.assertTrue(w.btn_analysis.property("parked"))
+        self.assertFalse(ring(w.btn_analysis))
+        QtTest.QTest.mouseClick(w.btn_analysis, QtCore.Qt.LeftButton)
+        d.close()
+        QtTest.QTest.qWait(50)
+        self.assertFalse(w.btn_analysis.property("parked") or ring(w.btn_analysis))
+
+    def test_statistics_columns_stay_in_source_order_when_reference_moves(self):
+        d = self.dialog(second=True)
+        d.methods.button(REGION).click()
+        for ref in (0, 1, 0):
+            d.source.setCurrentIndex(ref)
+            d.refresh()
+            table = d.table
+            for k in range(2):
+                item = table.horizontalHeaderItem(k+1)
+                self.assertEqual(item.text(), str(k+1) + ("  基准" if k == ref else ""))
+                self.assertFalse(item.icon().isNull())
+                self.assertIn(d.names[k], item.toolTip())
+                self.assertEqual("基准" in item.data(QtCore.Qt.AccessibleTextRole), k == ref)
+                self.assertEqual(table.item(0, k+1).background().style() != QtCore.Qt.NoBrush, k == ref)
+            self.assertEqual(table.item(table.rowCount()-1, ref+1).text(), "—")
+            self.assertEqual(table.item(table.rowCount()-1, 2-ref).text(), ("100.000%", "50.000%")[ref])
+            self.assertIn(d.names[ref], table.item(table.rowCount()-1, 0).toolTip())
+            self.assertEqual(d.clipboard_text.splitlines()[1].split("\t"), d.table_headers)
+        d.methods.button(MEASURE).click()
+        d.pick((1, 2))
+        d.pick((9, 24))
+        d.refresh()
+        self.assertTrue(table.horizontalHeaderItem(1).icon().isNull())
+        self.assertEqual(table.item(0, 1).background().style(), QtCore.Qt.NoBrush)
+
+    def test_signal_gates_are_independent_and_trace_is_shared(self):
+        d = self.dialog()
+        d.kinds.button(TIME_FREQ).click()
+        d.select_region((5, 15, 30, 125))
+        d.kinds.button(AMPLITUDE).click()
+        d.refresh()
+        self.assertEqual(d.selection, (10, 10, 0, 199))
+        self.assertFalse(d.section.box.isVisible())
+        self.assertEqual(d.regions[0].shape, (200, 1))
+        d.select_region((1, 15, 20, 120))
+        d.scope.setCurrentIndex(0)
+        self.assertEqual(d.selection, (8, 8, 0, 199))
+        d.kinds.button(FK).click()
+        self.assertEqual(d.selection, (0, 29, 0, 199))
+        d.kinds.button(TIME_FREQ).click()
+        self.assertEqual(d.selection, (8, 8, 30, 125))
+        d.kinds.button(AMPLITUDE).click()
+        d.scope.setCurrentIndex(1)
+        self.assertEqual(d.selection, (1, 15, 20, 120))
+
+    def test_autocorrelation_keeps_plot_geometry_and_manual_marker_separate(self):
+        d = self.dialog()
+        d.kinds.button(AUTO_CORR).click()
+        d.refresh()
+        QtTest.QTest.qWait(100)
+        p = d.autocorr
+        sizes = p.raw.size(), p.plot.size()
+        self.assertIsNone(p.marker.getData()[0])
+        p.select(1)
+        self.assertEqual(len(p.marker.getData()[0]), 1)
+        with patch.object(d.readout, "setVisible", wraps=d.readout.setVisible) as toggle:
+            for k in range(4, 9):
+                d.pick((k, 20))
+                d.refresh()
+                self.app.processEvents()
+                self.assertEqual(sizes, (p.raw.size(), p.plot.size()))
+                self.assertIsNone(p.marker.getData()[0])
+            self.assertFalse(any(c.args[0] for c in toggle.call_args_list))
 
     def test_scrub_move_resize_and_measure_limits(self):
         d = self.dialog(second=True)
@@ -392,12 +584,14 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(d.selection, (8, 23, 45, 114))
         d.pages.button(1).click()
         d.methods.button(REGION).click()
+        d.select_region((8, 23, 45, 114))
         QtTest.QTest.qWait(150)
         drag(23.5, 114.5, 27, 139)
         self.assertEqual(d.selection, (8, 27, 45, 139))
         self.assertEqual(d.regions[0].shape, (95, 20))
         self.assertIn("两倍增益", d.clipboard_text)
-        self.assertFalse(d.select.isVisible())
+        self.assertTrue(d.select.isVisible())
+        d.select.click()
         drag(1, 15, 15, 120)
         self.assertEqual(d.selection, (1, 15, 15, 120))
         drag(9, 80, 11, 85)
@@ -448,7 +642,7 @@ class InspectionTests(unittest.TestCase):
         d.section.fit_button.click()
         self.assertEqual(d.points, [(30, 57), (3, 15)])
         self.assertTrue(d.section.fit_button.isHidden())
-        self.assertEqual([b.text() for b in d.methods.buttons()], ["两点测量", "区域统计"])
+        self.assertEqual([b.text() for b in d.methods.buttons()], ["瞬时属性", "两点测量", "区域统计"])
         self.assertFalse(any(b.text() in ("测量对角线", "用两点框选")
                              for b in d.findChildren(QtWidgets.QPushButton)))
         d.methods.button(REGION).click()
@@ -637,6 +831,14 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(len(d.spectrum.samples), 1)
 
     def test_export_tracks_active_map_after_switch(self):
+        from seisview.analysis_preview import PngPreview
+
+        def confirm(preview):
+            preview.show()
+            wait_until(preview.save.isEnabled)
+            preview.save.click()
+            self.assertEqual(preview.result(), QtWidgets.QDialog.Accepted)
+
         d = self.dialog(second=True)
         d.kinds.button(FK).click()
         d.refresh()
@@ -647,7 +849,8 @@ class InspectionTests(unittest.TestCase):
                 d.cycle.click()
                 self.app.processEvents()
                 dest = Path(tmp)/f"fk-{n}.png"
-                with patch.object(QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(dest), "")) as dialog:
+                with patch.object(PngPreview, "exec", confirm), patch.object(
+                        QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(dest), "")) as dialog:
                     d.export()
                 self.assertIn(f"数据{n}.png", dialog.call_args.args[2])
                 image = QtGui.QImage(str(dest))

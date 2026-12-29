@@ -49,7 +49,8 @@ def fields(d):
 def reference(ds, folder=None):
     v = ds.vol
     item = dict(key=ds.key, name=v.name, alias=ds.alias, mode=ds.mode, pos=dict(ds.pos),
-                shape=list(v.shape), scales=[v.dt, v.dx, v.ds])
+                shape=list(v.shape), scales=[v.dt, v.dx, v.ds],
+                scale_sources=list(v.meta.get("scale_sources", ())))
     if ds.path:
         try:
             item["path"] = os.path.relpath(ds.path, folder) if folder else str(Path(ds.path).absolute())
@@ -222,6 +223,8 @@ def _read_source(src, ctx, clim):
             raise ValueError(f"源文件已变化或被移动，请重新打开 {Path(src['path']).name}")
         v, infos = read_checked(src["path"], src["key"], src["roles"], src["shape"],
                                 src["scales"], ctx, clim=clim)
+        from . import calibration
+        calibration.describe(v, saved=src.get("scale_sources"))
     else:
         from .sample import build_sample_volume
         v, infos = build_sample_volume(), []

@@ -137,6 +137,29 @@ class GuiRegressionTest(unittest.TestCase):
         self.assertEqual(before, [dict(ds.pos) for ds in self.win.datasets])
         self.assertEqual(self.win.active, active_before)
 
+    def test_double_click_on_reference_after_pick_keeps_one_current_trace(self):
+        w = self.win
+        v = w.panels[0].view
+        w._on_pick(0, 1, 5)
+        expected = [dict(ds.pos) for ds in w.datasets]
+        value = v._line.value()
+        v.getViewBox().scaleBy((.7, .7), center=QtCore.QPointF(value, 2))
+        QtTest.QTest.qWait(25)
+        pos = QtCore.QPoint(int(v._line_pixel_x())+2, v.image_rect().center().y())
+        changes = []
+        v.referenceDragged.connect(changes.append)
+        for _ in range(2):
+            QtTest.QTest.mouseClick(v.viewport(), QtCore.Qt.LeftButton, pos=pos)
+            QtTest.QTest.mouseDClick(v.viewport(), QtCore.Qt.LeftButton, pos=pos)
+            QtTest.QTest.mouseRelease(v.viewport(), QtCore.Qt.LeftButton, pos=pos)
+            pos.setX(int(v._line_pixel_x()))
+        self.assertEqual(expected, [dict(ds.pos) for ds in w.datasets])
+        self.assertEqual(changes, [])
+        self.assertFalse(v._ref_drag)
+        self.assertEqual(v._line.value(), value)
+        self.assertEqual([it for it in v.scene().items() if isinstance(it, type(v._line))
+                          and it.isVisible()], [v._line])
+
     def test_hover_left_shows_dash(self):
         panel = self.win.panels[0]
         panel.view.hover_left.emit()
@@ -648,7 +671,7 @@ class GuiRegressionTest(unittest.TestCase):
         QtTest.QTest.qWait(80)
         self.assertEqual(self.win.width(), 1400)
         self.win.clear_data()
-        QtTest.QTest.qWait(350)
+        QtTest.QTest.qWait(mw.style.MOTION["home"] + 50)
         w, h = self.win._default_window_size()
         self.assertIsNone(self.win._user_size)
         self.assertLessEqual(abs(self.win.width() - w), 6, (self.win.width(), w))

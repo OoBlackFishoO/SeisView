@@ -537,9 +537,10 @@ class ShotSheet(QtWidgets.QWidget):
         if analysis_view:
             d.combo_cmap.set_cmap(analysis_view["cmap"])
             window = self.index_window(analysis_view["bounds"], d._entries[slots[0]]["vol"], mode)
-            self.links.windows[:3] = [window]*3
-            self.links.ranges = True
-            levels = [analysis_view["original"]]*2
+            count = 3 if difference else len(slots)
+            self.links.windows[:count] = [window]*count
+            self.links.ranges = count > 1
+            levels = [analysis_view["original"]]*len(slots)
             if independent:
                 self.set_operands(2, slots[1], slots[0])
                 self.fields[2][2].setValue(position)

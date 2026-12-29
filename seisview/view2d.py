@@ -35,6 +35,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, render, style
 from .figure_options import ExportFigureOptions
+from .trace_cursor import HIT_RADIUS, trace_line, trace_pen
 
 # 叠加波形的默认颜色：地震剖面上惯用黑色（底色多为白/红/蓝，黑色最跳）
 _DEFAULT_WIGGLE_COLOR = "#111827"
@@ -83,10 +84,6 @@ def line_swatch_pixmap(style_pair: tuple[str, str], w: int = 24, h: int = 10):
 # 注意 angle=0 是横线，setValue 会去设 y 值 —— 两个轴量纲不同时线会跑到
 # 视野外面（之前那根"莫名其妙的绿线"就是这么来的）。
 # 颜色**现取** style.OK，不固化成常量：换主题时 restyle() 会重新刷上。
-def _line_pen():
-    return pg.mkPen(style.OK, width=1)
-
-
 def _tag_brush():
     """提示线文字标签的底：当前主题的画布底色 + 一点透明度。"""
     c = QtGui.QColor(style.GL_BG)
@@ -314,7 +311,7 @@ class SliceView(pg.PlotWidget):
 
         # 单道波形取自哪一道的提示线：竖线 + 文字标签
         self._wiggles: list[pg.PlotDataItem] = []
-        self._line = pg.InfiniteLine(angle=90, movable=False, pen=_line_pen())
+        self._line = trace_line()
         self._line.setVisible(False)
         self.addItem(self._line, ignoreBounds=True)
         self._tag = pg.TextItem("", color=style.OK, anchor=(0, 0), fill=_tag_brush())
@@ -329,9 +326,15 @@ class SliceView(pg.PlotWidget):
 
         self._shape = (0, 0)      # (行=纵轴, 列=横轴)，当前显示数组
         self._full = (0, 0)       # 抽稀前的原始网格尺寸
+        self._shared_axis = None
+        self._axis_labels = {}
+        self._label_ink = None
         self._extent = (0.0, 1.0, 0.0, 1.0)
         self._press: QtCore.QPointF | None = None
         self._ref_drag = False
+        self._ref_origin = None
+        self._picked_on_release = False
+        self._skip_release = False
         self._ref_last_col: int | None = None
         self._ink = style.TEXT_DIM
         self._grid_on = True
@@ -339,7 +342,10 @@ class SliceView(pg.PlotWidget):
 
     # ------------------------------------------------------------ 数据
     def recolor(self, img, cmap, clim):
-        self._img.setImage(render.to_rgba(img, cmap, clim), autoLevels=False, levels=None)
+        self.set_rgba(render.to_rgba(img, cmap, clim))
+
+    def set_rgba(self, colors):
+        self._img.setImage(colors, autoLevels=False, levels=None)
 
     def set_slice(self, img: np.ndarray, extent: tuple[float, float, float, float],
                   cmap: str, clim: tuple[float, float],
@@ -383,9 +389,25 @@ class SliceView(pg.PlotWidget):
 
         if not same_geom:
             self._fit_range()
-        self.setLabel("bottom", xlabel, color=self._ink)
-        self.setLabel("left", ylabel, color=self._ink)
+        labels = {"bottom": xlabel, "left": ylabel}
+        if labels != self._axis_labels or self._label_ink != self._ink:
+            self._axis_labels = labels
+            self._label_ink = self._ink
+            for side, text in labels.items():
+                self.setLabel(side, text, color=self._ink)
+                if side == self._shared_axis:
+                    self.getAxis(side).showLabel(False)
         self._update_wiggles(wiggle_sets, wiggle, gain)
+
+    def share_axis(self, side):
+        """Keep the tick marks and grid, sharing numbers and title with the outer plot."""
+        if side == self._shared_axis:
+            return
+        self._shared_axis = side
+        for key in ("bottom", "left"):
+            axis = self.getAxis(key)
+            axis.setStyle(showValues=key != side)
+            axis.showLabel(key != side)
 
     def _apply_style(self, grid: bool) -> None:
         """画布底的外观：底色、网格、坐标轴文字色一次切好。
@@ -409,7 +431,7 @@ class SliceView(pg.PlotWidget):
 
     def restyle(self) -> None:
         self._apply_style(self._grid_on)
-        self._line.setPen(_line_pen())
+        self._line.setPen(trace_pen())
         self.fit_button.restyle()
         self._tag.setColor(style.OK)
         self._tag.fill = _tag_brush()
@@ -418,6 +440,9 @@ class SliceView(pg.PlotWidget):
     def _reset_view(self):
         self._fit_range()
         self.rangeEdited.emit()
+        # A cosmetic one-pixel pen can leave the old column in a partial
+        # viewport update, especially with fractional display scaling.
+        self.viewport().update()
 
     def _fit_range(self) -> None:
         """把视野复位到整幅数据。
@@ -488,7 +513,7 @@ class SliceView(pg.PlotWidget):
 
     def _on_reference_line(self, pos: QtCore.QPointF) -> bool:
         x = self._line_pixel_x()
-        return (x is not None and abs(pos.x()-x) <= 6
+        return (x is not None and abs(pos.x()-x) <= HIT_RADIUS
                 and self.image_rect().contains(pos.toPoint()))
 
     def _position_tag(self, *_):
@@ -534,6 +559,10 @@ class SliceView(pg.PlotWidget):
     def mouseMoveEvent(self, ev) -> None:
         self._pointer = ev.position()
         if self._ref_drag:
+            if self._ref_origin is not None:
+                if abs(ev.position().x()-self._ref_origin.x()) <= _CLICK_SLOP:
+                    return
+                self._ref_origin = None
             cell = self._to_cell(self.mapToView(ev.position()))
             if cell is not None and cell[0] != self._ref_last_col:
                 self._ref_last_col = cell[0]
@@ -551,9 +580,11 @@ class SliceView(pg.PlotWidget):
 
     def mousePressEvent(self, ev) -> None:
         is_left = ev.button() == QtCore.Qt.MouseButton.LeftButton
+        self._picked_on_release = self._skip_release = False
         if is_left and self._on_reference_line(ev.position()):
             # 拖动绿线：不启动视野平移，也不要在松手时被当成一次取道
             self._ref_drag = True
+            self._ref_origin = ev.position()
             self._pointer = ev.position()
             self._position_tag()
             self._ref_last_col = None
@@ -572,12 +603,22 @@ class SliceView(pg.PlotWidget):
         按在复位按钮上的那次点击不算 —— 否则复位会顺手把绿线挪到左下角。
         """
         self._pointer = ev.position()
+        if self._skip_release and ev.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._skip_release = False
+            self._position_tag()
+            ev.accept()
+            return
         if self._ref_drag:
             cell = self._to_cell(self.mapToView(ev.position()))
             self._ref_drag = False
-            self._ref_last_col = None
-            if cell is not None:
+            moved = self._ref_origin is None or abs(ev.position().x()-self._ref_origin.x()) > _CLICK_SLOP
+            if not moved:
+                # Select this panel and sync its viewport without rounding
+                # the pointer's hit tolerance into a different trace.
+                self.traceStepped.emit(0)
+            elif cell is not None and cell[0] != self._ref_last_col:
                 self.referenceDragged.emit(cell[0])
+            self._ref_origin = self._ref_last_col = None
             self._position_tag()
             return
         pressed, self._press = self._press, None
@@ -586,15 +627,24 @@ class SliceView(pg.PlotWidget):
                 and (ev.position() - pressed).manhattanLength() <= _CLICK_SLOP):
             cell = self._to_cell(self.mapToView(ev.position()))
             if cell is not None:
+                self._picked_on_release = True
                 self.picked.emit(cell[0], cell[1])
         super().mouseReleaseEvent(ev)
 
     def mouseDoubleClickEvent(self, ev) -> None:
         """双击复位视野（放大看细节之后不用去别处找按钮）。"""
         if ev.button() == QtCore.Qt.MouseButton.LeftButton:
-            self._press = None                 # 别让随后的 release 又取一次点
-            self.doubleClicked.emit()          # 主窗口据此撤销第一次 release 的取道
+            # A click on the reference never emitted picked. An earlier
+            # unrelated pick must not be undone by this double-click.
+            self._press = self._ref_origin = self._ref_last_col = None
+            self._ref_drag = False
+            self._skip_release = True
+            if self._picked_on_release:
+                self.doubleClicked.emit()
+            self._picked_on_release = False
             self._reset_view()
+            ev.accept()
+            return
         super().mouseDoubleClickEvent(ev)
 
     def leaveEvent(self, ev) -> None:          # noqa: N802 （Qt 接口名）
@@ -641,6 +691,8 @@ class SliceView(pg.PlotWidget):
             self.removeItem(item)
         self._wiggles.clear()
         self._pointer = None
+        self._press = self._ref_origin = self._ref_last_col = None
+        self._picked_on_release = self._skip_release = self._ref_drag = False
         self.set_reference(None)
         self.hover_left.emit()
 
@@ -690,6 +742,9 @@ class SlicePanel(QtWidgets.QFrame):
         self.title = _TitleLabel()
         self.title.setObjectName("PanelTitle")
         head.addWidget(self.title, 1)
+        self.limit_note = QtWidgets.QLabel()
+        self.limit_note.hide()
+        head.addWidget(self.limit_note)
         self.remove_source = QtWidgets.QToolButton()
         self.remove_source.setObjectName("RailBtn")
         self.remove_source.setFixedSize(22, 22)
@@ -802,7 +857,7 @@ class SlicePanel(QtWidgets.QFrame):
         self.grab_handle.setVisible(bool(on))
         if on:
             self.grab_handle.setPixmap(icons.swap(14, style.TEXT_MUTE))
-            self.grab_handle.setToolTip("拖动 = 交换对比数据顺序")
+            self.grab_handle.setToolTip("拖到另一幅图交换位置。三图或四图横排时，拖到边缘亮线处插入。")
             self.header.setToolTip("")
             self.header.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
         else:

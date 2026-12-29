@@ -707,6 +707,10 @@ def load_meta(path: str | os.PathLike, key: str) -> dict:
     return {"dt": info["dt"], "dx": info["dx"], "ds": info["ds"],
             "meta": {"summary": info["summary"], "source": "SEG-Y" if p.suffix.lower() != ".su" else "SU",
                      "missing": info["missing"], "time_known": info["dt_us"] > 0,
+                     "ordered_traces": bool(info["by_tracl"]),
+                     "header_scales": (info["dt"] if info["dt_us"] > 0 else None,
+                                       info["dx"] if info["dx_ok"] else None,
+                                       info["ds"] if info["ds_ok"] else None),
                      "geometry_known": bool(
                          info["dx_ok"] and info["ds_ok"] and info["dt_us"] > 0 and info["by_tracl"])}}
 

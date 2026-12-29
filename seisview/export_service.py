@@ -14,12 +14,12 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import export as exporter
-from . import montage, view2d
+from . import calibration, montage, view2d
 from .figure_options import (DEFAULT_LINE_STYLES, ExportFigureOptions,
                              FIGURE_TEXT, figure_labels as localize_figure)
 from .safe_write import staged
 from .volume import SLICE_LABELS
-from .widgets import ExportDialog
+from .export_dialog import ExportDialog
 
 _LOG = logging.getLogger("seisview.export")
 
@@ -56,6 +56,9 @@ class ExportService:
                    for k, ds in enumerate(host.datasets)]
         active_ds = host.datasets[host.active]
         src = Path(active_ds.path) if active_ds.path else None
+        if analysis and len(analysis["slots"]) == 1:
+            path = host.datasets[analysis["slots"][0]].path
+            src = Path(path) if path else None
         dlg = ExportDialog(entries, host.active,
                            src.parent if src else Path.home(),
                            src.stem if src else "seisview_export",
@@ -68,7 +71,7 @@ class ExportService:
         dlg.snapshot = initial
         dlg.source_paths = [ds.path for ds in host.datasets if ds.path]
         dlg.studio.bind(self.preview_figure, host.render_slots())
-        section = host.active in host.render_slots() or (analysis and analysis.get("difference"))
+        section = analysis is not None or host.active in host.render_slots()
         dlg.content_ctl.set_value("slice_image" if section else "wave_image")
         dlg._on_content()
         try:
@@ -373,17 +376,11 @@ class ExportService:
         settings = host._display_settings()
         source = self._wiggle_source(dlg)
         active = host.datasets[source]
-        use_offset = bool(options.offset_axis and active.mode == "shot")
-        xlabel, ylabel, _ = self.figure_labels(active.mode, lang, use_offset)
+        extent, xlabel, ylabel, _ = options.section_axes(active.vol, active.mode, active.pos["shot"])
         if options.xlabel_override is not None:
             xlabel = options.xlabel_override
         if options.ylabel_override is not None:
             ylabel = options.ylabel_override
-        extent = active.vol.extent_of(active.mode)
-        if use_offset:
-            shift = float(active.pos["shot"]) * float(active.vol.ds)
-            x0, x1, y0, y1 = extent
-            extent = (x0 - shift, x1 - shift, y0, y1)
         styles = self._styles_of(dlg, host) or list(DEFAULT_LINE_STYLES)
         # 只叠**能出当前这个面**的数据源：对比组里可能混着低维数据（三维组里的
         # 二维剖面、二维组里的一条道），它们的切面尺寸与这张图对不上，硬叠会错位。
@@ -412,6 +409,8 @@ class ExportService:
         multi = len(host.datasets) > 1
         xlabel = (options.xlabel_override if options.xlabel_override is not None
                   else text["wave_x"])
+        if options.xlabel_override is None and not all(calibration.step(d.vol, "time") for d in host.datasets):
+            xlabel = "采样点" if lang == "zh" else "Sample index"
         ylabel = (options.ylabel_override if options.ylabel_override is not None
                   else text["wave_y"])
         entries = [(t, amp, styles[k % len(styles)],

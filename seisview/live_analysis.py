@@ -1,65 +1,29 @@
 """Bounded live previews. Only array operations run off the GUI thread."""
-from PySide6 import QtCore
-
-from . import analysis as calc, tasks
-
-
-class LivePreview(QtCore.QObject):
-    """Run one frame at a time, replacing any waiting frame with the newest."""
-
-    finished = QtCore.Signal(object)
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.finished.connect(self._finish, QtCore.Qt.QueuedConnection)
-        self._context = self._publish = self._waiting = None
-
-    def cancel(self):
-        self._waiting = self._publish = None
-        if self._context is not None:
-            self._context.request_cancel()
-
-    def submit(self, work, publish):
-        if self._context is not None:
-            self._waiting = work, publish
-            return
-        self._context = context = tasks.Context()
-        self._publish = publish
-        finished = self.finished
-
-        def run():
-            try:
-                result = work(context.check)
-            except Exception as exc:
-                result = exc
-            try:
-                finished.emit(result)
-            except RuntimeError:
-                pass  # The window has been destroyed.
-
-        QtCore.QThreadPool.globalInstance().start(run)
-
-    @QtCore.Slot(object)
-    def _finish(self, result):
-        publish, waiting = self._publish, self._waiting
-        self._context = self._publish = self._waiting = None
-        if waiting:
-            self.submit(*waiting)
-        if publish is not None:
-            publish(result)
+from . import analysis as calc
+from .tasks import LatestTask as LivePreview
 
 
-def spectrum_work(regions, dt, *, amplitude, time_frequency, start, length, spacing):
+def spectrum_work(regions, dt, *, amplitude, time_frequency, start, length, spacing, morlet_omega=None,
+                  fx_start=None, per_trace=False, edges=None):
+    from . import frequency
     def work(check):
+        if edges is not None:
+            return [frequency.split(section, dt, edges, check) for section in regions.values()]
         if amplitude:
             return [(i, *calc.amplitude(data, dt, check)) for i, data in regions.items()]
         images = []
         for i, data in regions.items():
             check()
             try:
-                image = (calc.spectrogram(data[:, 0], dt, start, length, allow_silent=True)
-                         if time_frequency else calc.fk(data, dt, spacing[0] if spacing else 1.,
-                                                         allow_silent=True))
+                if fx_start is not None:
+                    image = frequency.fx(data, dt, fx_start, per_trace=per_trace, check=check)
+                elif time_frequency and morlet_omega is not None:
+                    image = calc.morlet(data[:, 0], dt, start, morlet_omega,
+                                        allow_silent=True, check=check)
+                elif time_frequency:
+                    image = calc.spectrogram(data[:, 0], dt, start, length, allow_silent=True)
+                else:
+                    image = calc.fk(data, dt, spacing or 1., allow_silent=True)
             except ValueError as exc:
                 raise ValueError(f"数据 {i+1} · {exc}") from exc
             images.append(image)

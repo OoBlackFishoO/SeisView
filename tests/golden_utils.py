@@ -49,6 +49,23 @@ def ensure_app() -> QtWidgets.QApplication:
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
 
+def wait_until(ready, timeout=5000, message="UI did not settle"):
+    """Drive real Qt events while waiting for a condition, not a fixed delay."""
+    deadline = QtCore.QDeadlineTimer(timeout)
+    loop = QtCore.QEventLoop()
+    timer = QtCore.QTimer()
+    timer.setInterval(10)
+    timer.timeout.connect(loop.quit)
+    timer.start()
+    try:
+        while not ready():
+            if deadline.hasExpired():
+                raise AssertionError(message() if callable(message) else message)
+            loop.exec()
+    finally:
+        timer.stop()
+
+
 def make_window() -> mw.MainWindow:
     win = mw.MainWindow()
     win.screen = lambda: FakeScreen()

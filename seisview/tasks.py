@@ -50,6 +50,51 @@ class Context:
         self._stop.set()
 
 
+class LatestTask(QtCore.QObject):
+    """Run one frame at a time, replacing any waiting frame with the newest."""
+
+    finished = QtCore.Signal(object)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.finished.connect(self._finish, QtCore.Qt.QueuedConnection)
+        self._context = self._publish = self._waiting = None
+
+    def cancel(self):
+        self._waiting = self._publish = None
+        if self._context is not None:
+            self._context.request_cancel()
+
+    def submit(self, work, publish):
+        if self._context is not None:
+            self._waiting = work, publish
+            return
+        self._context = context = Context()
+        self._publish = publish
+        finished = self.finished
+
+        def run():
+            try:
+                result = work(context.check)
+            except Exception as exc:
+                result = exc
+            try:
+                finished.emit(result)
+            except RuntimeError:
+                pass  # The window has been destroyed.
+
+        QtCore.QThreadPool.globalInstance().start(run)
+
+    @QtCore.Slot(object)
+    def _finish(self, result):
+        publish, waiting = self._publish, self._waiting
+        self._context = self._publish = self._waiting = None
+        if waiting:
+            self.submit(*waiting)
+        if publish is not None:
+            publish(result)
+
+
 def run_offthread(work: Callable[[Context], Any], *, parent=None,
                   label: str = "正在处理…", minimum_ms: int = 300,
                   on_ready: Callable[[Context], None] | None = None, progress=None) -> Any:

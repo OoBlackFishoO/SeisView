@@ -10,6 +10,11 @@ def corners(box):
     return box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()
 
 
+def _nearest_handle(points, pos, radius):
+    distance, j = min(((point-pos).manhattanLength(), j) for j, point in enumerate(points))
+    return j if distance < radius else None
+
+
 def button(text, tip=""):
     b = QtWidgets.QPushButton(text)
     b.setAutoDefault(False)
@@ -324,22 +329,28 @@ class ProofCanvas(QtWidgets.QWidget):
             m = self.marks[i]
             if m.panel not in self.panels:
                 continue
-            a, b = m.geometry(self.area(m.panel))
+            area = self.area(m.panel)
+            a, b = m.geometry(area)
+            # A fixed hit target can cover the center of a small montage
+            # panel. Leave room for swapping panels and prefer the nearest
+            # handle when two targets overlap at fit-to-window zoom.
+            radius = clamp(min(area.width(), area.height()) * .2, 5., 12.)
+
             if m.kind == "arrow":
-                for j, point in enumerate((a, b)):
-                    if (point-pos).manhattanLength() < 12:
-                        return i, j
+                j = _nearest_handle((a, b), pos, radius)
+                if j is not None:
+                    return i, j
                 path = QtGui.QPainterPath(a)
                 path.lineTo(b)
                 stroke = QtGui.QPainterPathStroker()
-                stroke.setWidth(14)
+                stroke.setWidth(14*radius/12)
                 if stroke.createStroke(path).contains(pos):
                     return i, "move"
             else:
                 for k, box in ((1, b), (0, a)):
-                    for j, point in enumerate(corners(box)):
-                        if (point-pos).manhattanLength() < 12:
-                            return i, k*4+j
+                    j = _nearest_handle(corners(box), pos, radius)
+                    if j is not None:
+                        return i, k*4+j
                     if box.contains(pos):
                         return i, "lens" if k else "move"
         return None, None

@@ -27,10 +27,11 @@ CONTROLLERS = (
 )
 # 控制器自身持有的实例属性（其余 ``self.x`` 必须是本类方法，或 ``self.host``）
 _OWN_ATTRS = {
-    "docking": {"overlay"},
+    "docking": {"overlay", "paused"},
     "dataset_service": {"card", "defer_refresh"},
     "display_pipeline": {
         "raw_cache", "panel_cache", "shared_base_cache", "face_clim_cache",
+        "slice_keys", "_level_key", "samples",
         "base_clims", "clims", "active_clim", "stats", "has_valid_stats", "host",
     },
     "sidebar": {"_jump_guard_until", "_anchor_revision", "_jump_token", "_left_anim", "_window_widths", "host"},

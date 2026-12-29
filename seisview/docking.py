@@ -5,7 +5,7 @@ from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect
 
 from . import style
-from .drag_overlay import DragOverlay
+from .drag_overlay import DragOverlay, RowOverlay
 from .drop_plan import DropTargets, reordered
 from .layout_config import PANEL_LABELS
 from .view2d import SlicePanel, screen_line_styles
@@ -16,6 +16,22 @@ class DockingController(QtCore.QObject):
         super().__init__(host)
         self.host = host
         self.overlay = None
+        self.paused = False
+
+    def _freeze(self):
+        h = self.host
+        h.tools.flush_seek()
+        if h._timer.isActive():
+            self.paused = True
+            h._timer.stop()
+        h.playback.cancel()
+
+    def _resume(self):
+        h = self.host
+        if self.paused:
+            self.paused = False
+            if h.datasets and h._navigation_count() > 1 and not h._import_busy:
+                h._timer.start(int(h.speed_combo.currentData()))
 
     def _watch_drag(self, header, target):
         header.installEventFilter(self.host)
@@ -33,10 +49,12 @@ class DockingController(QtCore.QObject):
         h = self.host
         self.cancel(immediate=True)
         reorder = isinstance(target, SlicePanel)
-        if h._left_animating or not h.datasets or (reorder and h.section_grid.detail is not None):
+        row = isinstance(target, int)
+        if (h._left_animating or not h.datasets or h._import_busy or h._restoring
+                or (row and len(h.datasets) < 2) or (reorder and h.section_grid.detail is not None)):
             return False
         h._drag = dict(header=header, target=target, press=pos, active=False,
-                       group=target is h.slice_wrap, reorder_only=reorder, intent=None)
+                       group=target is h.slice_wrap, reorder_only=reorder, row=row, intent=None)
         return False
 
     def _rects(self, reorder):
@@ -52,29 +70,32 @@ class DockingController(QtCore.QObject):
         h = self.host
         target = d["target"]
         reorder = d["reorder_only"]
-        rects = self._rects(reorder)
-        source = target.slot if reorder else self._drag_kind(target)
-        if len(rects) < 2 or source not in rects:
-            return False
+        if not d["row"]:
+            rects = self._rects(reorder)
+            source = target.slot if reorder else self._drag_kind(target)
+            if len(rects) < 2 or source not in rects:
+                return False
         h._stop_layout_anim()
         h._stop_all_size_anims()
-        if reorder:
-            name = h.datasets[source].display_name
-            color = screen_line_styles(len(h.datasets))[source][0]
-        else:
-            name = PANEL_LABELS[source]
-            color = style.ACCENT
+        self._freeze()
         d["active"] = True
         d["header"].setCursor(Qt.ClosedHandCursor)
-        d["targets"] = DropTargets(h, source, rects)
         d["sources"] = tuple(map(id, h.datasets))
-        self.overlay = DragOverlay(h, rects, source, name, color)
+        if d["row"]:
+            d["header"].setDown(False)
+            self.overlay = RowOverlay(h, target)
+        else:
+            name = h.datasets[source].display_name if reorder else PANEL_LABELS[source]
+            color = screen_line_styles(len(h.datasets))[source][0] if reorder else style.ACCENT
+            d["targets"] = DropTargets(h, source, rects)
+            self.overlay = DragOverlay(h, rects, source, name, color)
         self.overlay.finish.finished.connect(self._finished)
         QtWidgets.QApplication.instance().installEventFilter(self)
         return True
 
     def _finished(self):
         self.overlay = None
+        self._resume()
 
     def _move_drag(self, pos):
         d = self.host._drag
@@ -86,6 +107,9 @@ class DockingController(QtCore.QObject):
             if not self._lift(d):
                 self.cancel()
                 return
+        if d["row"]:
+            d["intent"] = self.overlay.track(self.host.sources.mapFromGlobal(pos))
+            return
         local = self.host.work_host.mapFromGlobal(pos)
         plan = d["targets"].at(local)
         if (pos - d["press"]).manhattanLength() <= self.host._DRAG_SLOP:
@@ -98,7 +122,7 @@ class DockingController(QtCore.QObject):
         d, h._drag = h._drag, None
         QtWidgets.QApplication.instance().removeEventFilter(self)
         if d:
-            d["header"].setCursor(Qt.OpenHandCursor)
+            d["header"].setCursor(Qt.PointingHandCursor if d["row"] else Qt.OpenHandCursor)
         return d
 
     def cancel(self, *, immediate=False):
@@ -107,7 +131,7 @@ class DockingController(QtCore.QObject):
         if self.overlay:
             if immediate or style.reduce_motion:
                 self.overlay.discard()
-                self.overlay = None
+                self._finished()
             elif not self.overlay.landing:
                 self.overlay.land()
 
@@ -122,8 +146,15 @@ class DockingController(QtCore.QObject):
         self._end()
         plan = d["intent"]
         if (not plan or d["sources"] != tuple(map(id, h.datasets))
-                or self.overlay.size() != h.work_host.size()):
+                or self.overlay.size() != self.overlay.parentWidget().size()):
             self.cancel()
+            return
+        if d["row"]:
+            self._commit_order(plan, all_rows=True)
+            if style.reduce_motion:
+                self.cancel(immediate=True)
+            elif self.overlay:
+                self.overlay.land(plan)
             return
         if d["reorder_only"]:
             self._commit_order(plan.order)
@@ -142,25 +173,37 @@ class DockingController(QtCore.QObject):
     def _swap_panel_order(self, src, target):
         self._commit_order(reordered(self.host.render_slots(), src.slot, target.slot))
 
-    def _commit_order(self, order):
+    def _commit_order(self, order, *, all_rows=False):
         h = self.host
-        slots = h.render_slots()
+        slots = tuple(range(len(h.datasets))) if all_rows else h.render_slots()
         if tuple(order) == tuple(slots):
             return
         # Hidden trace-only datasets keep their slots. Restore each dataset's
         # own viewport even when unsynchronized plots have identical geometry.
         datasets = list(h.datasets)
-        ranges = {k: h.panels[k].view.viewRange() for k in slots}
+        ranges = {k: h.panels[k].view.viewRange() for k in h.render_slots()}
+        permutation = list(range(len(datasets)))
         active = h.active
         for dst, src in zip(slots, order):
+            permutation[dst] = src
             h.datasets[dst] = datasets[src]
             if src == active:
                 h.active = dst
         h.pipeline.reorder(slots, order)
-        h._refresh_all(reordered=True)
-        for dst, src in zip(slots, order):
-            x, y = ranges[src]
-            h.panels[dst].view.setRange(xRange=x, yRange=y, padding=0)
+        dest = {old: new for new, old in enumerate(permutation)}
+        h._pick_undo = None
+        if h._analysis is not None:
+            h._analysis.reorder_sources(permutation)
+        if h.section_grid.detail is not None:
+            h.section_grid.show_detail(dest[h.section_grid.detail])
+        watcher = h.file_refresh
+        watcher.ignored = {dest[i]: v for i, v in watcher.ignored.items() if i in dest}
+        if watcher.pending:
+            watcher.check()
+        h._refresh_all()
+        for src, (x, y) in ranges.items():
+            h.panels[dest[src]].view.setRange(xRange=x, yRange=y, padding=0)
+        h.section_grid.sync_axes()
         h._update_face_info()
         h._remember_session()
 
@@ -173,7 +216,7 @@ class DockingController(QtCore.QObject):
             return True
         if kind == QEvent.ApplicationDeactivate or (obj is self.host and kind == QEvent.WindowDeactivate):
             self.cancel()
-        elif obj is self.host.work_host and kind in (QEvent.Resize, QEvent.Hide):
+        elif (obj is self.host.work_host or obj is self.host.sources) and kind in (QEvent.Resize, QEvent.Hide):
             self.cancel(immediate=True)
         return False
 
@@ -186,6 +229,9 @@ class DockingController(QtCore.QObject):
         if kind == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
             return h._begin_drag(obj, target, ev.globalPosition().toPoint(), ev.modifiers())
         if kind == QEvent.MouseButtonDblClick and ev.button() == Qt.LeftButton:
+            if isinstance(target, int):
+                self.cancel(immediate=True)
+                return False
             if isinstance(target, SlicePanel) and h.section_grid.quad:
                 self.cancel(immediate=True)
                 h.section_grid.toggle(target.slot)
@@ -194,6 +240,7 @@ class DockingController(QtCore.QObject):
             self._move_drag(ev.globalPosition().toPoint())
             return True
         if kind == QEvent.MouseButtonRelease and h._drag and ev.button() == Qt.LeftButton:
+            consumed = h._drag["active"] or not h._drag["row"]
             self._finish_drag(ev.globalPosition().toPoint())
-            return True
+            return consumed
         return False

@@ -4,7 +4,8 @@ from PySide6 import QtCore, QtGui, QtWidgets as W
 from . import icons
 from .export_workspace import FigureLevels
 from .figure_options import FONT_FAMILIES
-from .widgets import (ColormapCombo, LineStyleEditor, MarkedCheckBox, WheelSafeComboBox,
+from .export_dialog import LineStyleEditor
+from .widgets import (ColormapCombo, MarkedCheckBox, WheelSafeComboBox,
                       WheelSafeDoubleSpinBox, WheelSafeSlider, WheelSafeSpinBox)
 
 
@@ -101,13 +102,14 @@ def build_figure_form(d):
 
     d.time_body = W.QWidget()
     times = column(d.time_body)
-    d.spin_t0, d.spin_t1 = [number(0, max(.001, d._time_max()), val, " s", 4, step=.1)
+    unit, precision, step = (" s", 4, .1) if d.timed_traces else ("", 0, 1)
+    d.spin_t0, d.spin_t1 = [number(0, max(.001, d._time_max()), val, unit, precision, step=step)
                               for val in (0., d._time_max())]
     for spin in (d.spin_t0, d.spin_t1):
         spin.valueChanged.connect(lambda: d._refresh_texts())
     d.btn_time_all = W.QPushButton("全段")
     d.btn_time_all.clicked.connect(d._set_time_all)
-    row(times, "时间", d.spin_t0, "至", d.spin_t1, d.btn_time_all)
+    row(times, "时间" if d.timed_traces else "采样点", d.spin_t0, "至", d.spin_t1, d.btn_time_all)
     common.addWidget(d.time_body)
 
     d.btn_size, d.size_body, size = section(d, common, "图幅与分辨率")

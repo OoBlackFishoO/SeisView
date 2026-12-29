@@ -4,7 +4,7 @@ import time
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import loaders, tasks
+from . import calibration, loaders, tasks
 from .dataset_service import read_samples
 
 
@@ -17,7 +17,7 @@ def source_roles(ds):
     raise ValueError("未记录轴序，请重新打开原文件。")
 
 
-def read_checked(path, key, roles, shape, scales, ctx, *, wait=False, clim=("auto", 1.)):
+def read_checked(path, key, roles, shape, scales, ctx, *, sources=(), wait=False, clim=("auto", 1.)):
     """Never replace a working volume if the source changes during the read."""
     stamp = loaders.source_version(path)
     if not stamp:
@@ -40,7 +40,10 @@ def read_checked(path, key, roles, shape, scales, ctx, *, wait=False, clim=("aut
     if (entry.shape or (1,)) != expected or (entry.roles and tuple(roles) != tuple(entry.roles)):
         raise ValueError("维度或轴序已变化，请重新打开文件")
     extra = loaders.load_meta(path, key)
+    if sources:
+        scales, sources = calibration.refresh(scales, sources, extra)
     vol = read_samples(path, key, roles, scales, extra, ctx, ctx.report, clim)
+    calibration.describe(vol, saved=sources)
     ctx.check()
     if tuple(vol.shape) != tuple(shape) or loaders.source_version(path) != stamp:
         raise ValueError("读取期间文件已变化，请稍后重试")
@@ -121,18 +124,21 @@ class FileRefresh(QtCore.QObject):
         if not ds.path:
             h.status.setText("内置示例无需刷新。")
             return False
-        h._stop()
         h.tools.flush_seek()
+        h._stop()
         h._import_busy = True
         try:
             v = ds.vol
-            args = ds.path, ds.key, source_roles(ds), v.shape, (v.dt, v.dx, v.ds)
+            args = ds.path, ds.key, source_roles(ds), v.shape, calibration.values(v)
+            sources = calibration.origins(v)
             clim = h.clim_combo.currentData(), h.spin_manual.value()
             vol, infos = h.dataset_service.run_load(
-                ds.path, lambda ctx: read_checked(*args, ctx, wait=True, clim=clim), "正在重新载入数据…")
+                ds.path, lambda ctx: read_checked(*args, ctx, sources=sources, wait=True, clim=clim), "正在重新载入数据…")
             if index >= len(h.datasets) or h.datasets[index] is not ds:
                 return False
             ds.vol = vol
+            h._scale_undo = None
+            calibration.share_missing((d.vol for d in h.datasets), h.coordinates)
             h.tools.remember_source(ds.path, infos)
             if h.active == index:
                 h.table.fill(infos)
@@ -141,7 +147,8 @@ class FileRefresh(QtCore.QObject):
             h._remember_session()
             self.check()
             h.status.setToolTip("")
-            h.status.setText(f"已刷新数据 {index+1}　{ds.display_name}")
+            note = "　标尺冲突，请核对「物理标尺」" if calibration.conflicts(vol) else ""
+            h.status.setText(f"已刷新数据 {index+1}　{ds.display_name}{note}")
             return True
         except (tasks.Cancelled, loaders.LoadCancelled):
             h.status.setText("已取消刷新。")

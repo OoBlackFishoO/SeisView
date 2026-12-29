@@ -36,6 +36,7 @@ class DropTargets:
         self.area = host.work_host.rect()
         self.plans = {}
         self.last = None
+        self.insertable = len(rects) == 3 or (len(rects) == 4 and not host.section_grid.two_rows)
         if isinstance(source, str):
             self.horizontal = (source != "trace" if len(rects) == 3
                                else pair_layout(tuple(rects))[1] == "H")
@@ -55,17 +56,18 @@ class DropTargets:
         return self.plans[key]
 
     def _section_target(self, pos):
-        # Aim at the edge for insertion only when three visible plots form a row.
+        # In a single row, reserve a narrow edge for insertion. Never infer
+        # a cross-row insertion order from the seam of a 2 × 2 grid.
         for k, rect in self.rects.items():
             if k == self.source or not rect.contains(pos):
                 continue
-            if len(self.rects) == 3:
+            if self.insertable:
                 band = min(32, max(12, rect.width()//9))
                 for side, dist in (("left", pos.x()-rect.left()), ("right", rect.right()-pos.x())):
                     if dist < band + (6 if self.last == (k, side) else 0):
                         return k, side
             return k, None
-        if len(self.rects) == 3:
+        if self.insertable:
             # The splitter itself is a valid seam, even when the pointer is
             # exactly between two plots.
             for k, rect in self.rects.items():
