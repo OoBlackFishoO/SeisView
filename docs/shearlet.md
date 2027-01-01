@@ -39,12 +39,13 @@
 
 PNG 输出当前结果和完整输入。NPZ 保存 `coefficient`、`reconstructed`、`remainder` 三个「采样点 × 道」数组，以及 `sample_index`、`trace_index`、当前 `band_index`（从 0 开始）、所选窗 `analysis_window_rfft`。还保存全部 29 项的 `band_levels`、`band_directions`、`angle_deg`、`slope_samples_per_trace` 与 `energy_fraction`。低通的角度和斜率为 NaN，垂直方向斜率为负无穷。
 
-可用原始剖面独立核对导出的子带。下面的 `section` 按「采样点 × 道」排列。
+可用原始剖面独立核对导出的子带。下面的 `section` 按「采样点 × 道」排列。先将输入转换为双精度，再做傅里叶变换，与软件的计算精度一致。
 
 ```python
 import numpy as np
 
 with np.load("result.npz", allow_pickle=False) as result:
+    section = np.asarray(section, dtype=np.float64)
     f = np.fft.rfft2(section)
     w = result["analysis_window_rfft"]
     coeff = np.fft.irfft2(f*w, s=section.shape)

@@ -39,12 +39,13 @@ The design follows the cone-adapted frequency decomposition and tight-frame appr
 
 PNG shows the full input and the selected result. NPZ stores `coefficient`, `reconstructed` and `remainder` in sample-by-trace order, plus `sample_index`, `trace_index`, zero-based `band_index` and the selected `analysis_window_rfft`. The arrays `band_levels`, `band_directions`, `angle_deg`, `slope_samples_per_trace` and `energy_fraction` describe all 29 bands. Low-pass slope and angle are NaN. Vertical slope is negative infinity.
 
-To check the saved window, use the original `section` in sample-by-trace order.
+To check the saved window, use the original `section` in sample-by-trace order. Convert the input to double precision before the Fourier transform to match SeisView's calculation.
 
 ```python
 import numpy as np
 
 with np.load("result.npz", allow_pickle=False) as result:
+    section = np.asarray(section, dtype=np.float64)
     f = np.fft.rfft2(section)
     w = result["analysis_window_rfft"]
     coeff = np.fft.irfft2(f*w, s=section.shape)

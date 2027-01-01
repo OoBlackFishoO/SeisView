@@ -163,9 +163,13 @@ class ShearletUI(unittest.TestCase):
             self.assertTrue(np.isnan(archive["angle_deg"][0]))
             self.assertAlmostEqual(np.sum(archive["energy_fraction"]), 1.)
             window = archive["analysis_window_rfft"]
-            spec = np.fft.rfft2(d.frame.data)
-            np.testing.assert_allclose(np.fft.irfft2(spec*window), archive["coefficient"], atol=1.e-14)
-            np.testing.assert_allclose(np.fft.irfft2(spec*window**2), archive["reconstructed"], atol=1.e-14)
+            # Use the same input precision as prepare(), even when NumPy preserves float32.
+            section = np.asarray(d.frame.data, dtype=np.float64)
+            spec = np.fft.rfft2(section)
+            np.testing.assert_allclose(np.fft.irfft2(spec*window, s=section.shape),
+                                       archive["coefficient"], atol=1.e-14)
+            np.testing.assert_allclose(np.fft.irfft2(spec*window**2, s=section.shape),
+                                       archive["reconstructed"], atol=1.e-14)
             np.testing.assert_allclose(archive["reconstructed"]+archive["remainder"], d.frame.data, atol=1.e-14)
         path = self.folder / "成分.png"
         d.views.button(2).click()
