@@ -23,13 +23,14 @@ class CurvedRadon:
     apex: float            # index relative to the first selected channel
     radius: float          # distance to the more distant edge in channels
     dx_over_dt: float | None = None
+    origin_samples: float = 0.
 
     def trajectory(self, tau, x, column):
         """Absolute time in samples. x is relative to the first selected channel."""
         param = self.parameters[column]
         if self.dx_over_dt is None:
             return tau + param*((x-self.apex)/self.radius)**2
-        return np.hypot(tau, (x-self.apex)*self.dx_over_dt/param)
+        return np.hypot(tau + self.origin_samples, (x-self.apex)*self.dx_over_dt/param) - self.origin_samples
 
 
 @dataclass(frozen=True)
@@ -143,7 +144,7 @@ def parabolic_radon(data, limit, apex, check=lambda: None, *, preview=False, see
     return CurvedRadon(parameters, stack, apex, radius)
 
 
-def hyperbolic_radon(data, velocities, apex, first, pitch, check=lambda: None, *, preview=False, seed=None):
+def hyperbolic_radon(data, velocities, apex, first, pitch, check=lambda: None, *, preview=False, seed=None, origin_samples=0.):
     """Scan t = hypot(tau, offset/v), using absolute sample numbers even for a cropped gate."""
     radius = _aperture(data, apex, check)
     if not pitch or not all(np.isfinite(s) and s > 0 for s in pitch):
@@ -154,9 +155,15 @@ def hyperbolic_radon(data, velocities, apex, first, pitch, check=lambda: None, *
     dx_over_dt = pitch[0]/pitch[1]
     offsets = (np.arange(data.shape[1])-apex)*dx_over_dt
     nt, nx = data.shape
+    if seed is not None and seed.origin_samples != origin_samples:
+        seed = None
     speeds, result, missing = _scan_grid(low, high, VELOCITY_BINS, nt, preview, seed)
     padded = np.pad(np.asarray(data, dtype=np.float64), ((0, 1), (0, 0))).ravel()
-    times = np.arange(first, first+nt, dtype=float)
+    first = first + origin_samples
+    if not np.isfinite(first) or first < -1e-8:
+        raise ValueError("时间窗含负走时。请从时间零点之后框选，或关闭道头起点。")
+    first = max(0., first)
+    times = first + np.arange(nt, dtype=float)
     # Exclude out-of-gate columns without changing the full aperture divisor.
     for k in missing:
         speed = speeds[k]
@@ -180,7 +187,7 @@ def hyperbolic_radon(data, velocities, apex, first, pitch, check=lambda: None, *
             result[part, k] = np.mean(lo + (hi-lo)*fraction, axis=1)*(len(columns)/nx)
     if not np.isfinite(result).all():
         raise ValueError("振幅超出可计算范围，请先调整原始数据。")
-    return CurvedRadon(speeds, result, apex, radius, dx_over_dt)
+    return CurvedRadon(speeds, result, apex, radius, dx_over_dt, origin_samples)
 
 
 def instantaneous(data, gate, kind, dt=None, floor=.01, check=lambda: None):
@@ -211,6 +218,14 @@ def attribute_region(face, bounds, kind, dt, floor, check, *, block=None, levels
     return _attribute_result(values, block.missing[channels], kind, floor, levels), block
 
 
+def analytic_traces(traces):
+    """Analytic signals on the last axis. Keep DC and the even Nyquist bin."""
+    nt = traces.shape[-1]
+    spectrum = fft.rfft(traces, axis=-1)
+    spectrum[..., 1:(nt+1)//2] *= 2
+    return fft.ifft(spectrum, n=nt, axis=-1)
+
+
 def _attribute_samples(data, gate, kind, dt, floor, check):
     nt, nx = data.shape
     start, stop = gate
@@ -232,10 +247,7 @@ def _attribute_samples(data, gate, kind, dt, floor, check):
     for i in range(0, len(valid), block):
         check()
         cols = valid[i:i+block]
-        spectrum = fft.rfft(np.asarray(data[:, cols].T, dtype=float), axis=1)
-        # Preserve DC and the even-length Nyquist bin. ifft pads negative frequencies with zero.
-        spectrum[:, 1:(nt+1)//2] *= 2
-        z = fft.ifft(spectrum, n=nt, axis=1)
+        z = analytic_traces(np.asarray(data[:, cols].T, dtype=float))
         envelope = np.abs(z)
         if kind == "envelope":
             values = envelope

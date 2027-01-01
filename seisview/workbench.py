@@ -7,19 +7,19 @@ from pathlib import Path
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import calibration, style, view2d
+from . import calibration, icons, style, view2d
+from .identity import WelcomeSurface
 from .models import MAX_DATASETS
 from .recent_files import RecentRow
-from .motion import Menu, ToolButton
+from .motion import Menu, TabMarker, ToolButton, roll
 from .widgets import ActionButton, ArrayViewDialog, ColormapCombo, MarkedCheckBox, PlayheadTrack, WheelSafeComboBox
-from .volume import SeisVolume
 
 
 class SampleButton(ActionButton):
-    """Show the amplitude relationship before opening either synthetic example."""
-    def __init__(self, title, hint, *, compare=False):
+    """Draw the expected trace or travel times for each synthetic example."""
+    def __init__(self, title, hint, kind):
         super().__init__()
-        self.compare = compare
+        self.kind = kind
         self.setObjectName("SampleButton")
         self.setAccessibleName(title)
         self.setAccessibleDescription(hint)
@@ -40,13 +40,91 @@ class SampleButton(ActionButton):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         p.translate(self.width() / 2, 29)
-        for i in reversed(range(2 if self.compare else 1)):
-            p.setPen(QtGui.QPen(QtGui.QColor(style.SCREEN_LINES[i]), 1.5))
-            gain = (i+1)*9 if self.compare else 15
-            points = [QtCore.QPointF(x, -gain * math.sin(x*.45) * math.exp(-(x/22)**2))
-                      for x in range(-49, 50)]
-            p.drawPolyline(QtGui.QPolygonF(points))
+        hover = self._hover.currentValue() if self._hover and not style.reduce_motion else 0.
+        p.scale(1.+.14*hover, 1.+.09*hover)
+        if self.kind == "velocity":
+            for i, (top, rate) in enumerate(((-15., .45), (-4., .36), (6., .29))):
+                p.setPen(QtGui.QPen(QtGui.QColor(style.SCREEN_LINES[i]), 1.5))
+                points = [QtCore.QPointF(x, top + math.hypot(9, x*rate)-9) for x in range(-45, 46)]
+                p.drawPolyline(QtGui.QPolygonF(points))
+        elif self.kind == "migration":
+            for i, (cx, cy) in enumerate(((-25, -13), (0, -2), (24, -8))):
+                ink = QtGui.QColor(style.SCREEN_LINES[i])
+                p.setPen(QtGui.QPen(ink, 1.5))
+                p.drawEllipse(QtCore.QPointF(cx, cy), 2.6, 2.6)
+                path = [QtCore.QPointF(cx+x, cy+math.hypot(5, .72*x))
+                        for x in range(-31, 32) if abs(cx+x) < 48]
+                p.drawPolyline(QtGui.QPolygonF(path))
+        elif self.kind == "shearlet":
+            for i, (start, end) in enumerate(((-15, 10), (14, -11), (6, 6))):
+                p.setPen(QtGui.QPen(QtGui.QColor(style.SCREEN_LINES[i]), 1.7))
+                p.drawLine(-44, start, 44, end)
+        else:
+            for i in reversed(range(1 if self.kind == "single" else 2)):
+                p.setPen(QtGui.QPen(QtGui.QColor(style.SCREEN_LINES[i]), 1.5))
+                gain = (i+1)*9 if self.kind == "gain" else 15
+                shift = (2*i-1)*9 if self.kind == "delay" else 0
+                points = [QtCore.QPointF(x+shift, -gain * math.sin(x*.45) * math.exp(-(x/22)**2))
+                          for x in range(-49, 50)]
+                p.drawPolyline(QtGui.QPolygonF(points))
         p.end()
+
+
+class SamplePages(QtWidgets.QWidget):
+    """Move only the six small cards. Reversals start at the current offset."""
+    def __init__(self, host):
+        super().__init__()
+        self.setFixedWidth(474)
+        self.selected = 0
+        self.pages = [QtWidgets.QWidget(self) for _ in range(2)]
+        self.motion = QtCore.QVariantAnimation(self)
+        self.motion.setStartValue(0.)
+        self.motion.setEndValue(1.)
+        self.motion.setDuration(style.MOTION["base"])
+        self.motion.setEasingCurve(QtCore.QEasingCurve.InOutCubic)
+        self.motion.valueChanged.connect(self._place)
+        host.btn_sample = SampleButton("浏览一份数据", "选道与逐炮播放", "single")
+        host.btn_sample.clicked.connect(host.load_sample)
+        host.btn_compare_sample = SampleButton("对比两份数据", "原始振幅与 2 倍增益", "gain")
+        host.btn_compare_sample.clicked.connect(lambda: demo(host))
+        host.btn_delay_sample = SampleButton("时移示例", "B 比 A 延后 6 ms", "delay")
+        host.btn_delay_sample.clicked.connect(lambda: demo(host, delayed=True))
+        host.btn_velocity_sample = SampleButton("速度谱拾取", "合成 CMP 与动校正", "velocity")
+        host.btn_migration_sample = SampleButton("零偏移距成像", "三个绕射点的聚焦", "migration")
+        host.btn_shearlet_sample = SampleButton("剪切波变换", "分离交叉同相轴", "shearlet")
+        self.groups = ((host.btn_sample, host.btn_compare_sample, host.btn_delay_sample),
+                       (host.btn_velocity_sample, host.btn_migration_sample, host.btn_shearlet_sample))
+        for item in self.groups[1]:
+            item.clicked.connect(lambda checked=False, key=item.kind: host.open_section_tool(key, sample=True))
+        for page, group in zip(self.pages, self.groups):
+            page.setObjectName("SamplePage")
+            row = QtWidgets.QHBoxLayout(page)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(12)
+            for card in group:
+                row.addWidget(card, 1)
+        self.setFixedHeight(max(card.minimumHeight() for group in self.groups for card in group))
+        self.select(0)
+        self._place(0.)
+
+    def select(self, index):
+        self.selected = index
+        for i, (page, group) in enumerate(zip(self.pages, self.groups)):
+            page.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, i != index)
+            for card in group:
+                card.setFocusPolicy(QtCore.Qt.StrongFocus if i == index else QtCore.Qt.NoFocus)
+        roll(self.motion, bool(index), instant=not self.isVisible())
+
+    def _place(self, amount):
+        stride = self.width()+12
+        for i, page in enumerate(self.pages):
+            x = i*stride-round(stride*amount)
+            page.setGeometry(x, 0, self.width(), self.height())
+            page.setVisible(abs(x) < self.width())
+
+    def hideEvent(self, event):
+        roll(self.motion, bool(self.selected), instant=True)
+        super().hideEvent(event)
 
 
 class RecentShortcuts(QtWidgets.QWidget):
@@ -54,29 +132,48 @@ class RecentShortcuts(QtWidgets.QWidget):
     def __init__(self, host):
         super().__init__()
         self.host = host
-        column = QtWidgets.QVBoxLayout(self)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(5)
-        label = QtWidgets.QLabel("最近打开")
-        label.setObjectName("Hint")
-        column.addWidget(label, 0, QtCore.Qt.AlignHCenter)
+        self.entries = []
+        self.heading = QtWidgets.QLabel("最近打开", self)
+        self.heading.setObjectName("Hint")
+        self.heading.setAlignment(QtCore.Qt.AlignCenter)
         self.setMinimumWidth(320)
-        self.setMaximumWidth(420)
+        self.setMaximumWidth(400)
         self.buttons = [RecentRow(host) for _ in range(3)]
         for button in self.buttons:
-            column.addWidget(button)
+            button.setParent(self)
+        self.hide()
 
     def sizeHint(self):
-        return QtCore.QSize(420, super().sizeHint().height())
+        return QtCore.QSize(400, self.heading.sizeHint().height()+len(self.entries)*(self.buttons[0].height()+5))
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(320, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        # Do not let three recent paths push the example buttons off a
+        # short screen. The complete history remains in the toolbar menu.
+        title = self.heading.sizeHint().height()
+        stride = self.buttons[0].height()+5
+        count = min(len(self.entries), max(0, (self.height()-title)//stride))
+        y = max(0, (self.height()-title-count*stride)//2)
+        self.heading.setGeometry(0, y, self.width(), title)
+        self.heading.setVisible(count > 0)
+        for i, button in enumerate(self.buttons):
+            button.setGeometry(0, y+title+5+i*stride, self.width(), stride-5)
+            button.setVisible(i < count)
 
     def refresh(self, entries):
         from .session import recent_groups
         self.entries = [group[0] for group in recent_groups(entries)[:len(self.buttons)]]
-        for i, button in enumerate(self.buttons):
-            button.setVisible(i < len(self.entries))
-            if i < len(self.entries):
-                button.bind(self.entries[i], self.entries)
+        for button, entry in zip(self.buttons, self.entries):
+            button.bind(entry, self.entries)
         self.setVisible(bool(self.entries))
+        self.updateGeometry()
+        self._fit()
 
 
 def open_button(host, primary=False):
@@ -84,8 +181,13 @@ def open_button(host, primary=False):
     button.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
     button.setObjectName("OpenStart" if primary else "OpenFile")
     button.setText("打开文件")
-    button.setMinimumSize(146 if primary else 104, 34 if primary else 30)
+    if primary:
+        button.setIcon(QtGui.QIcon(icons.tool("open", 18, style.BG)))
+        button.setIconSize(QtCore.QSize(18, 18))
+        button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+    button.setMinimumSize(174 if primary else 104, 40 if primary else 30)
     button.setCursor(QtCore.Qt.PointingHandCursor)
+    button.setToolTip("打开数据文件  ·  Ctrl+O")
     button.setAccessibleDescription("点击打开文件，右侧箭头展开更多操作")
     button.clicked.connect(host.open_file)
     menu = Menu(button)
@@ -103,67 +205,88 @@ def open_button(host, primary=False):
 
 
 def welcome(host):
-    page = QtWidgets.QFrame()
-    page.setObjectName("Chrome")
+    page = WelcomeSurface()
     # 只对中间的首页控件做透明度合成，避免高分屏每帧复制整个窗口。
     row_layout = QtWidgets.QHBoxLayout(page)
     row_layout.setContentsMargins(0, 0, 0, 0)
     host.welcome_content = QtWidgets.QWidget()
-    host.welcome_content.setMaximumWidth(460)
+    host.welcome_content.setMaximumWidth(510)
     row_layout.addWidget(host.welcome_content, 1)
     column = QtWidgets.QVBoxLayout(host.welcome_content)
     column.setSpacing(6)
-    column.addStretch(4)
+    column.addStretch(5)
     center = QtCore.Qt.AlignHCenter
-    for text, name in (("拖入地震数据", "Welcome"),
-                       (f"NPY、NPZ、MAT、SEG-Y、SU　最多 {MAX_DATASETS} 份", "Hint")):
-        label = QtWidgets.QLabel(text)
-        label.setObjectName(name)
-        column.addWidget(label, 0, center)
-    column.addSpacing(6)
-    column.addWidget(open_button(host, primary=True), 0, center)
+    column.addWidget(page.heading, 0, center)
+    column.addSpacing(4)
+    formats = QtWidgets.QWidget()
+    line = QtWidgets.QHBoxLayout(formats)
+    line.setContentsMargins(0, 0, 0, 0)
+    line.setSpacing(5)
+    for text in ("NPY", "NPZ", "MAT", "SEG-Y", "SU"):
+        badge = QtWidgets.QLabel(text)
+        badge.setObjectName("FileFormat")
+        line.addWidget(badge)
+    formats.setToolTip(f"支持拖入文件，最多同时查看 {MAX_DATASETS} 份数据")
+    column.addWidget(formats, 0, center)
+    column.addSpacing(14)
+    host.btn_start = open_button(host, primary=True)
+    host.btn_start.setToolTip(f"打开数据文件  ·  Ctrl+O\n最多同时查看 {MAX_DATASETS} 份数据")
+    column.addWidget(host.btn_start, 0, center)
     host.recent_shortcuts = RecentShortcuts(host)
     column.addStretch(1)
     column.addWidget(host.recent_shortcuts, 0, center)
     column.addStretch(1)
-    label = QtWidgets.QLabel("内置示例")
-    label.setObjectName("Hint")
-    column.addWidget(label, 0, center)
-    examples = QtWidgets.QWidget()
-    examples.setMaximumWidth(332)
-    row = QtWidgets.QHBoxLayout(examples)
-    row.setContentsMargins(0, 0, 0, 0)
-    row.setSpacing(12)
-    host.btn_sample = SampleButton("浏览一份数据", "选道与逐炮播放")
-    host.btn_sample.clicked.connect(host.load_sample)
-    host.btn_compare_sample = SampleButton("对比两份数据", "原始振幅与 2 倍增益", compare=True)
-    host.btn_compare_sample.clicked.connect(lambda: demo(host))
-    row.addWidget(host.btn_sample, 1)
-    row.addWidget(host.btn_compare_sample, 1)
-    column.addWidget(examples, 0, center)
+    column.addSpacing(6)
+    tabs = QtWidgets.QFrame()
+    tabs.setObjectName("TaskTabs")
+    tabs.setAccessibleName("内置示例")
+    row = QtWidgets.QHBoxLayout(tabs)
+    row.setContentsMargins(3, 3, 3, 3)
+    row.setSpacing(2)
+    host.sample_tabs = group = QtWidgets.QButtonGroup(tabs)
+    for i, text in enumerate(("浏览与对比", "剖面处理")):
+        tab = ActionButton(text)
+        tab.setFixedWidth(108)
+        tab.setToolTip(f"内置示例 · {text}")
+        tab.setCheckable(True)
+        tab.setCursor(QtCore.Qt.PointingHandCursor)
+        group.addButton(tab, i)
+        row.addWidget(tab)
+    group.button(0).setChecked(True)
+    group.marker = TabMarker(group, pill=True)
+    column.addWidget(tabs, 0, center)
+    column.addSpacing(1)
+    host.sample_pages = SamplePages(host)
+    group.idClicked.connect(host.sample_pages.select)
+    column.addWidget(host.sample_pages, 0, center)
     column.addStretch(5)
     return page
 
 
-def demo(host):
-    if not host.btn_sample.isEnabled():
+def demo(host, *, delayed=False):
+    from .sample import comparison_volume
+    if host.datasets or not host.btn_sample.isEnabled():
         return
     with host.dataset_service.grouped_install():
         host.load_sample()
         if not host.datasets or host.datasets[0].path:
             return
-        # Use the exact same noise realization. The sole difference is the gain.
         base = host.vol
         base.name = "A · 原始振幅"
-        host._append_dataset(SeisVolume("B · 2 倍增益", base.data * 2,
-                                        dt=base.dt, dx=base.dx, ds=base.ds, meta={"demo_gain": 2}), "", "B")
+        host._append_dataset(comparison_volume(base, delayed=delayed), "", "B")
+        # Start with the labelled baseline before the grouped refresh. Otherwise
+        # the last loaded dataset becomes A in spectrum and attribute comparisons.
+        host.active = 0
         host._content_shown["right"] = False
         host._align_pair_order("slice")
-    host.status.setText("B 是 A 的 2 倍。点「分析 → 对比分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
+    if delayed:
+        host.status.setText("B 比 A 延后 3 个采样点（6 ms），开头补零。可用「互相关时移」核对。")
+    else:
+        host.status.setText("B 是 A 的 2 倍。点「分析 → 对比分析 → 差值分析」查看 B − A，或点剖面比较同一道波形。")
 
 
 SPEEDS = (("慢速", 150), ("中速", 70), ("快速", 35), ("极快", 16))
-_FLAGS = ("chk_sync", "chk_common", "chk_norm", "chk_agc", "chk_loop")
+_FLAGS = ("chk_sync", "chk_probe", "chk_highlight", "chk_common", "chk_norm", "chk_agc", "chk_loop")
 _COMBOS = ("cmap_combo", "clim_combo", "combo_agc", "combo_dec", "speed_combo")
 _VALUES = ("spin_manual", "spin_wig", "contrast", "gain")
 
@@ -209,6 +332,8 @@ def prepare_display_limits(host, state):
 
 def apply_display(host, state, *, relayout=True):
     _apply_fields(host, state, _FLAGS + _COMBOS + _VALUES)
+    host.probe.invalidate()
+    host._sync_section_highlight()
     if type(state.get("chk_pure")) is bool and type(state.get("chk_wiggle")) is bool:
         host.wave_mode.set_value("pure" if state["chk_pure"] else
                                  "overlay" if state["chk_wiggle"] else "off")
@@ -286,7 +411,7 @@ class SourceButton(QtWidgets.QPushButton):
     def bind(self, number, ds, single=False):
         self.single = single
         self.more.setVisible(single or self.underMouse())
-        self.full_name = ds.display_name if single else f"{number}    {ds.display_name}"
+        self.full_name = ds.display_name if single else f"{number}  {ds.display_name}"
         self.more.setAccessibleName(f"管理数据 {number}")
         self.setAccessibleName(self.full_name)
         self.setAccessibleDescription("双击重命名" if single else "拖动排序，双击重命名")
@@ -329,6 +454,9 @@ class Workbench(QtWidgets.QFrame):
         self.seek_timer.timeout.connect(self._preview_seek)
         host.btn_play = ActionButton("播放")
         host.btn_play.setObjectName("Play")
+        host.btn_play.setIconSize(QtCore.QSize(14, 14))
+        host.btn_play.setCursor(QtCore.Qt.PointingHandCursor)
+        host.btn_play.setToolTip("播放或暂停  ·  空格")
         host.btn_play.clicked.connect(host._toggle_play)
         host.speed_combo = WheelSafeComboBox()
         host.speed_combo.setAccessibleName("播放速度")
@@ -339,14 +467,15 @@ class Workbench(QtWidgets.QFrame):
         host.speed_combo.currentIndexChanged.connect(host._on_speed)
         host.chk_loop = MarkedCheckBox("循环")
         host.chk_loop.setChecked(True)
-        host.btn_prev = ActionButton("‹")
-        host.btn_next = ActionButton("›")
+        host.btn_prev = ActionButton()
+        host.btn_next = ActionButton()
         host.btn_prev.clicked.connect(lambda: host._step(-1))
         host.btn_next.clicked.connect(lambda: host._step(1))
         host.playhead = PlayheadTrack()
         host.playhead.setMinimumWidth(62)
         host.playhead.seek.connect(self.seek)
         host.playhead.seekFinished.connect(self.finish_seek)
+        host.playhead.stepped.connect(lambda delta: host.playback.step(delta, wrap=False))
         self._focus_state = None
         self.setObjectName("Chrome")
         row = QtWidgets.QGridLayout(self)
@@ -358,9 +487,16 @@ class Workbench(QtWidgets.QFrame):
         seek.setContentsMargins(0, 0, 0, 0)
         seek.setSpacing(5)
         self.wrapped = False
-        for btn, tip in [(host.btn_prev, "上一切片"), (host.btn_next, "下一切片")]:
+        for btn, tip, shortcut in [(host.btn_prev, "上一切片", "PgUp"), (host.btn_next, "下一切片", "PgDown")]:
             btn.setAccessibleName(tip)
+            btn.setToolTip(f"{tip}  ·  {shortcut}")
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            # Keep transport buttons the height of the slice editor. A 16 px
+            # icon plus native button padding silently takes 2 px from the plots.
+            btn.setIconSize(QtCore.QSize(14, 14))
+            btn.setAutoRepeat(True)
             btn.setFixedWidth(28)
+        self.restyle_transport()
         self.transport = (host.btn_play, host.speed_combo, host.chk_loop,
                           host.slice_slider, host.btn_prev, host.playhead, host.btn_next)
         for i, w in enumerate(self.transport[:3]):
@@ -669,6 +805,18 @@ class Workbench(QtWidgets.QFrame):
         s, r = h.pos["shot"], h.pos["recv"]
         ArrayViewDialog(f"{h.datasets[h.active].display_name}   S={s}   R={r}", h.vol.take_trace(s, r), h).exec()
 
+    def restyle_transport(self):
+        h = self.host
+        self._play_icons = {key: QtGui.QIcon(icons.transport(key, 14)) for key in ("play", "pause")}
+        self.show_play_state(h.btn_play.text() == "暂停")
+        h.btn_prev.setIcon(QtGui.QIcon(icons.transport("prev", 14)))
+        h.btn_next.setIcon(QtGui.QIcon(icons.transport("next", 14)))
+
+    def show_play_state(self, playing):
+        btn = self.host.btn_play
+        btn.setText("暂停" if playing else "播放")
+        btn.setIcon(self._play_icons["pause" if playing else "play"])
+
     def sync(self):
         h = self.host
         self.show()
@@ -701,6 +849,8 @@ class Workbench(QtWidgets.QFrame):
             # Drop that constraint before measuring a shorter color range.
             self.scale.setMinimumWidth(0)
             self.scale.setText(text)
+            self.gradient.setToolTip(text)
+            self.gradient.setAccessibleName("当前色限 " + text)
         self.fit_legend()
 
     def resizeEvent(self, event):

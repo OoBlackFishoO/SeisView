@@ -55,12 +55,20 @@ class SeisVolume:
     initial_clim: tuple | None = field(default=None, init=False, repr=False, compare=False)
     initial_sample: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
 
+    complex_data: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def matrix(self):
+        """Original values in the same canonical axis order, before display projection."""
+        return self.data if self.complex_data is None else self.complex_data
+
     def sampling_key(self) -> tuple:
         """Immutable description of the current grid, independent of the playhead."""
         return (self.shape, self.dt, self.dx, self.ds, self.meta.get("time_known", True),
                 self.meta.get("geometry_known", True),
+                self.meta.get("ordered_traces", False),
                 self.meta.get("index_coordinates", False),
-                tuple(s in calibration.PENDING for s in calibration.origins(self)[1:]))
+                tuple(s in calibration.PENDING for s in calibration.origins(self)))
 
     # ---------------------------------------------------------------- 尺寸
     @property

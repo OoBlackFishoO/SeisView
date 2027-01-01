@@ -64,6 +64,7 @@ class VariableInfo:
     note: str = ""
     # 已知的轴角色。非 None 表示进不去轴序确认框（SEG-Y 的立方体是按道头搭的）
     roles: tuple[str, ...] | None = None
+    grid_preview: str = ""
 
     @property
     def ndim(self) -> int:
@@ -85,6 +86,12 @@ class LoadCancelled(Exception):
 
 class LoadError(RuntimeError):
     """读取失败（含不支持格式），消息面向用户，可直接显示。"""
+
+
+class ComplexRequired(LoadError):
+    def __init__(self, array):
+        super().__init__("复数数据需要选择显示分量，请重新打开文件。")
+        self.array = array
 
 
 def _npy_header_meta(fp) -> tuple[str, tuple[int, ...], int]:
@@ -295,11 +302,34 @@ _MAX_CUBE_BYTES = 6 * 1024 ** 3
 _seismic_cache: "OrderedDict[str, dict]" = OrderedDict()
 _seismic_cache_sizes: dict[str, int] = {}
 _seismic_endian: dict[str, str] = {}
+_import_choices: dict[str, dict] = {}
+
+
+def _chosen(key, name):
+    token = hashlib.sha256(key.encode("utf8")).hexdigest()
+    if token not in _import_choices:
+        saved = {} if os.environ.get("SEISVIEW_NO_PERSIST") else load_config().get("seismic", {})
+        _import_choices[token] = saved.get(token, {})
+    return _import_choices[token].get(name)
+
+
+def choose_headers(key, name, value):
+    """Keep manual interpretations tied to the exact source file version."""
+    token = hashlib.sha256(key.encode("utf8")).hexdigest()
+    _chosen(key, name)
+    _import_choices[token][name] = value
+    _seismic_cache.pop(key, None)
+    _seismic_cache_sizes.pop(key, None)
+    if not os.environ.get("SEISVIEW_NO_PERSIST"):
+        cfg = load_config()
+        cfg.setdefault("seismic", {})[token] = _import_choices[token]
+        save_config(cfg)
+
+
 _SEISMIC_CACHE_MAX_FILES = 4
 _SEISMIC_CACHE_MAX_BYTES = 512 * 1024 ** 2
 
-# 每读一个道头字段要扫一遍整个文件（按页粒度），所以只读真正必需的两个：
-# FieldRecord 用来分炮、TraceNumber 用来排道。其余字段只从开头几百道取。
+# 间距估计用抽样。联合分析另按排序后的完整道头核对坐标、时间与采样间隔。
 _HEADER_SAMPLE = 128       # 估道距/炮距够用；再多只是多几百次道头读取
 _SEGY_HEADER_BYTES = 3600          # 文本头 3200 + 二进制头 400
 _TRACE_HEADER_BYTES = 240
@@ -313,46 +343,79 @@ def _import_segyio():
     return segyio
 
 
+class AmbiguousSU(LoadError):
+    def __init__(self, key, descriptions):
+        super().__init__("SU 大小端均符合文件结构，请在导入时确认字节序。")
+        self.key, self.descriptions = key, descriptions
+
+
+def _su_order(p):
+    """Rank only structurally valid interpretations. ns alone is often ambiguous."""
+    key = _version_key(p)
+    choice = _chosen(key, "endian")
+    if choice in ("little", "big"):
+        return choice
+    size = p.stat().st_size
+    candidates = {}
+    with p.open("rb") as stream:
+        first = stream.read(240)
+        if len(first) == 240:
+            for endian in ("little", "big"):
+                ns = int.from_bytes(first[114:116], endian)
+                stride = 240 + 4 * ns
+                if not ns or size % stride:
+                    continue
+                count = size // stride
+                score = 0
+                for index in np.unique(np.linspace(0, count-1, min(12, count), dtype=int)):
+                    stream.seek(int(index) * stride)
+                    h = stream.read(240 + 4*min(ns, 32))
+                    if h[114:116] != first[114:116]:
+                        break
+                    dt = int.from_bytes(h[116:118], endian)
+                    unit = int.from_bytes(h[88:90], endian)
+                    numbers = [int.from_bytes(h[k:k+4], endian, signed=True) for k in (8, 12)]
+                    samples = np.frombuffer(h, ("<" if endian == "little" else ">")+"f4", offset=240)
+                    amps = np.abs(samples[samples != 0])
+                    score += (2 if dt and dt <= 16000 else 0) + int(dt > 0 and dt % 50 == 0)
+                    score += sum(2 for x in numbers if 0 < abs(x) < 10_000_000)
+                    score += 2 if unit in (1, 2, 3, 4) else -2 if unit else 0
+                    if amps.size and np.mean((amps >= 1e-30) & (amps <= 1e30)) > .95:
+                        score += 1
+                    if index == 0:
+                        note = f"{ns} 点 · {dt} µs · 炮号 {numbers[0]} · 道号 {numbers[1]} · 首值 {samples[0]:.5g}"
+                else:
+                    candidates[endian] = score / min(count, 12), note
+    if not candidates:
+        raise LoadError("SU 记录长度或每道采样点数不一致，请检查文件。")
+    if len(candidates) == 2:
+        if abs(candidates["little"][0]-candidates["big"][0]) < 3:
+            raise AmbiguousSU(key, {k: v[1] for k,v in candidates.items()})
+    return max(candidates, key=lambda k: candidates[k][0])
+
+
 def _open_seismic(p: Path):
-    """打开 SEG-Y / SU。SU 没有二进制头，必须按本机字节序读，所以端序要试。"""
+    """打开 SEG-Y / SU。SU 无卷头，先核对记录长度和多个道头的字节序。"""
     segyio = _import_segyio()
     if p.suffix.lower() == ".su":
-        last = None
-        for endian in ("little", "big"):             # SU 惯例是本机序（x86 = 小端）
-            try:
-                f = segyio.su.open(p, "r", ignore_geometry=True, strict=False,
-                                   endian=endian)
-            except Exception as exc:                 # pragma: no cover
-                last = exc
-                continue
-            if f.tracecount > 0 and len(f.samples) > 0:
-                _seismic_endian[str(p)] = "<" if endian == "little" else ">"
-                return f
-            f.close()
-        raise LoadError(f"打不开 SU 文件 {p.name}：无法从道头确定每道采样数"
-                        + (f"（{last}）" if last else ""))
+        endian = _su_order(p)
+        try:
+            f = segyio.su.open(p, "r", ignore_geometry=True, strict=False, endian=endian)
+        except Exception as exc:
+            raise LoadError(f"打不开 SU 文件 {p.name}：{exc}") from exc
+        _seismic_endian[str(p)] = "<" if endian == "little" else ">"
+        return f
+    # Select byte order before opening. A wrong-endian probe may itself look valid.
+    with p.open("rb") as stream:
+        stream.seek(3224)
+        fmt = stream.read(2)
+    endian = "little" if int.from_bytes(fmt, "little") in range(1, 17) else "big"
     try:
-        f = segyio.open(p, "r", ignore_geometry=True, strict=False)
+        f = segyio.open(p, "r", ignore_geometry=True, strict=False, endian=endian)
     except Exception as exc:
         raise LoadError(f"打不开 SEG-Y 文件 {p.name}：{exc}") from exc
-    _seismic_endian[str(p)] = ">"                 # SEG-Y 标准就是大端
+    _seismic_endian[str(p)] = "<" if endian == "little" else ">"
     return f
-
-
-def _scaled_coord(vals, scalar) -> np.ndarray:
-    """SEG-Y 坐标标量：正数乘、负数除、0 视为 1。"""
-    v = np.asarray(vals, dtype=np.float64)
-    s = np.asarray(scalar, dtype=np.float64)
-    s = np.where(s == 0, 1.0, s)
-    return np.where(s > 0, v * s, v / np.abs(s))
-
-
-def _median_step(values: np.ndarray) -> float:
-    if values.size < 2:
-        return 0.0
-    d = np.abs(np.diff(values.astype(np.float64)))
-    d = d[np.isfinite(d) & (d > 0)]
-    return float(np.median(d)) if d.size else 0.0
 
 
 _FMT_SAMPLE_BYTES = {1: 4, 2: 4, 3: 2, 5: 4, 6: 8, 8: 1}
@@ -366,12 +429,10 @@ def _fast_seismic_headers(p: Path, n_traces: int, ns: int, fmt_code: int,
     同一个步长直接映射。**只在样点数整齐、文件长度对得上时使用**；任何可疑
     情况都抛异常，由调用方退回 segyio 的逐字段读取。
     """
-    trace_bytes = _TRACE_HEADER_BYTES + _FMT_SAMPLE_BYTES.get(fmt_code, 4) * ns
-    endian = _seismic_endian.get(str(p), ">")
-    if trace_bytes <= _TRACE_HEADER_BYTES:
-        raise ValueError("非法道长度")
-    if head_bytes + n_traces * trace_bytes > p.stat().st_size:
-        raise ValueError("文件长度与道头推算不一致")
+    trace_bytes = _TRACE_HEADER_BYTES + _FMT_SAMPLE_BYTES[fmt_code] * ns
+    endian = _seismic_endian[str(p)]
+    if head_bytes + n_traces * trace_bytes != p.stat().st_size:
+        raise LoadError("文件长度与道头推算不一致，无法按定长道读取。")
 
     mm = np.memmap(p, dtype=np.uint8, mode="r")
     try:
@@ -384,25 +445,15 @@ def _fast_seismic_headers(p: Path, n_traces: int, ns: int, fmt_code: int,
                 (1,), dtype=endian + dtype, buffer=mm,
                 offset=head_bytes + trace * trace_bytes + off, strides=(0,))[0])
 
-        # 首尾道的采样数必须与 f.samples 一致，否则可能是变长道，不能按固定步长读
-        if one(114, "u2") != ns or one(114, "u2", n_traces - 1) != ns:
-            raise ValueError("道采样数不整齐")
-
+        counts = field(114, "u2")
+        if np.any((counts != ns) & (counts != 0)):
+            raise LoadError("各道采样数不一致，暂不支持变长道。")
         field_rec = np.array(field(8, "i4"))
         tracl = np.array(field(12, "i4"), dtype=np.int64)
-        if not np.any(field_rec) or not np.any(tracl):
-            raise ValueError("道头字段不可信")
-
-        n_probe = int(min(_HEADER_SAMPLE, n_traces))
-        sl = slice(0, n_probe)
-        probe_sc = np.array(field(70, "i2")[sl], dtype=np.int64)
-        sx = _scaled_coord(np.array(field(72, "i4")[sl], dtype=np.float64), probe_sc)
-        gx = _scaled_coord(np.array(field(80, "i4")[sl], dtype=np.float64), probe_sc)
-        probe_off = np.array(field(36, "i4")[sl], dtype=np.float64)
         interval = one(116, "u2")
     finally:
         del mm
-    return field_rec, tracl, probe_sc, probe_off, sx, gx, int(interval)
+    return field_rec, tracl, interval
 
 
 def _seismic_info_bytes(info: dict) -> int:
@@ -445,54 +496,61 @@ def _scan_seismic(p: Path) -> dict:
         if n_traces <= 0 or ns <= 0:
             raise LoadError(f"{p.name} 里没有可用的道（道数 {n_traces}、每道采样 {ns}）")
 
-        # 采样格式与采样间隔：优先二进制头（Rev1 更可靠），取不到再退回道头
-        fmt_code = 5                     # SU 没有二进制头；SU 数据就是本机 float32
+        from .seismic_geometry import probe, verify_headers
+        su = p.suffix.lower() == ".su"
+        bf = segyio.BinField
+        fmt_code = 5 if su else int(f.bin[bf.Format])
+        dt_us = 0 if su else int(f.bin[bf.Interval]) & 0xffff
+        ext = 0 if su else int(f.ext_headers)
+        if not su and (ext < 0 or ext != int(f.bin[bf.ExtendedHeaders])):
+            raise LoadError("扩展文本头数量不明确，无法安全定位首道。")
+        head_bytes = 0 if su else _SEGY_HEADER_BYTES + ext * 3200
+        if fmt_code not in _FMT_SAMPLE_BYTES:
+            raise LoadError(f"暂不支持 SEG-Y 样点格式 {fmt_code}。")
+        trace_bytes = _TRACE_HEADER_BYTES + _FMT_SAMPLE_BYTES[fmt_code] * ns
+        if head_bytes + n_traces * trace_bytes != p.stat().st_size:
+            raise LoadError("文件长度与道头不符，请检查扩展头、变长道或文件是否完整。")
         try:
-            fmt_code = int(f.bin[segyio.BinField.Format])
-        except Exception:
-            fmt_code = 5
-        dt_us = 0
-        try:
-            dt_us = int(f.bin[segyio.BinField.Interval])
-        except Exception:
-            dt_us = 0
-        head_bytes = 0 if p.suffix.lower() == ".su" else _SEGY_HEADER_BYTES
-        n_probe = int(min(_HEADER_SAMPLE, n_traces))
-
-        # 快路径：一次 strided 映射同时读 FieldRecord / TraceNumber / 探测字段。
-        # 失败（变长道、非常规格式、文件截断）就退回 segyio 的逐字段扫描。
-        try:
-            (field, tracl, probe_sc, probe_off,
-             sx, gx, header_interval) = _fast_seismic_headers(
-                p, n_traces, ns, fmt_code, head_bytes)
-            if dt_us <= 0:
-                dt_us = header_interval
-        except Exception:
+            field, tracl, interval = _fast_seismic_headers(p, n_traces, ns, fmt_code, head_bytes)
+        except (OSError, ValueError, MemoryError):
             field = np.asarray(f.attributes(TF.FieldRecord)[:])
-            tracl = np.asarray(f.attributes(TF.TraceNumber)[:]).astype(np.int64)
-            hdrs = [f.header[i] for i in range(n_probe)]
-            probe_sc = np.array([h[TF.SourceGroupScalar] for h in hdrs], dtype=np.int64)
-            probe_off = np.array([h[TF.offset] for h in hdrs], dtype=np.float64)
-            sx = _scaled_coord([h[TF.SourceX] for h in hdrs], probe_sc)
-            gx = _scaled_coord([h[TF.GroupX] for h in hdrs], probe_sc)
-            if dt_us <= 0:
-                dt_us = int(hdrs[0][TF.TRACE_SAMPLE_INTERVAL]) if hdrs else 0
-        # The initial probe may not leave the first shot.
-        if n_traces > n_probe and sx.size and np.all(sx == sx[0]):
-            _, first = np.unique(field, return_index=True)
-            if len(first) > 1:
-                hdrs = [f.header[int(i)] for i in first[:_HEADER_SAMPLE]]
-                sx = _scaled_coord([h[TF.SourceX] for h in hdrs],
-                                   [h[TF.SourceGroupScalar] for h in hdrs])
+            tracl = np.asarray(f.attributes(TF.TraceNumber)[:], dtype=np.int64)
+            lengths = np.asarray(f.attributes(TF.TRACE_SAMPLE_COUNT)[:]) & 0xffff
+            if np.any((lengths != ns) & (lengths != 0)):
+                raise LoadError("各道采样数不一致，暂不支持变长道。")
+            interval = int(f.header[0][TF.TRACE_SAMPLE_INTERVAL]) & 0xffff
+        dt_us = dt_us or interval
+        dt = dt_us / 1_000_000.0 if dt_us else 0.001
+        shots, inv = np.unique(field, return_inverse=True)
+        order = np.lexsort((tracl, inv))
+        sorted_inv = inv[order]
+        starts = np.searchsorted(sorted_inv, np.arange(shots.size), side="left")
+        stops = np.searchsorted(sorted_inv, np.arange(shots.size), side="right")
+        geometry = probe(f, TF, order, starts, stops, tracl,
+                         not su and f.bin[bf.MeasurementSystem] == 2, _HEADER_SAMPLE)
+        evidence = verify_headers(p, f, TF, head_bytes, trace_bytes, _seismic_endian[str(p)],
+                                  order, starts, tracl, geometry["feet"])
+        geometry.update(evidence)
+        intervals = evidence["trace_intervals"]
+        dt_conflict = len(intervals)>1 or bool(dt_us and intervals and dt_us != intervals[0])
+        uncertain = set(geometry["uncertain_axes"])
+        if dt_conflict:
+            uncertain.add("dt")
+        elif not dt_us and intervals:
+            dt_us = intervals[0]
+            dt = dt_us / 1e6
+        if not evidence["linear"]:
+            uncertain.update(("dx", "ds"))
+            geometry.update(dx=1., ds=1., dx_ok=False, ds_ok=False, grid_origin=None, grid_anchors=())
+        if evidence["mixed_sources"]:
+            uncertain.add("ds")
+            geometry.update(ds=1., ds_ok=False)
+        geometry.update(uncertain_axes=tuple(sorted(uncertain)), dt_conflict=dt_conflict)
+        sx, gx, probe_off = (geometry[k] for k in ("sx", "gx", "offset"))
         t_headers = time.perf_counter()
-        dt = (dt_us / 1_000_000.0) if dt_us > 0 else 0.001
+    if _version_key(p) != cache_key:
+        raise LoadError("扫描期间源文件已改变，请重新打开。")
 
-    # 分炮：FieldRecord 升序；炮内按 TraceNumber 升序
-    shots, inv = np.unique(field, return_inverse=True)
-    order = np.lexsort((tracl, inv))
-    sorted_inv = inv[order]
-    starts = np.searchsorted(sorted_inv, np.arange(shots.size), side="left")
-    stops = np.searchsorted(sorted_inv, np.arange(shots.size), side="right")
     counts = stops - starts
 
     # Recover a missing leading trace only with a common numbering grid.
@@ -502,6 +560,20 @@ def _scan_seismic(p: Path) -> dict:
     span = int(ordered.max()) - base + 1
     width = int(counts.max())
     shared_grid = np.all(ordered[starts] == base) or span == width
+    grid_preview = ""
+    if not duplicates and not shared_grid and width >= 2 and width < span <= width + max(1, width//2):
+        # A narrow overlap suggests a common receiver grid, but cannot prove it.
+        choice = _chosen(cache_key, "grid")
+        if choice is None:
+            gaps = len(shots)*span-len(ordered)
+            rows = [f"共用道号 {base} 至 {base+span-1}，每炮 {span} 道，共 {gaps} 个空位。"]
+            full = np.arange(base, base+span)
+            for i in range(min(3, len(shots))):
+                missing = np.setdiff1d(full, ordered[starts[i]:stops[i]], assume_unique=True)
+                preview = "、".join(map(str, missing[:6])) + ("…" if len(missing) > 6 else "")
+                rows.append(f"炮 {shots[i]} 空位道号  {preview}")
+            grid_preview = "\n".join(rows)
+        shared_grid = choice is True
     by_tracl = bool(not duplicates and shared_grid and span <= max(2 * width, width + 16))
 
     # 每炮：文件里的道索引 + 目标行号；两边都连续就走整块读，否则逐道读
@@ -526,19 +598,8 @@ def _scan_seismic(p: Path) -> dict:
         else:
             blocks.append(("index", (idx, r)))
 
-    # 道距 / 炮距：用开头若干道的道头坐标估
-    dx = _median_step(gx) if gx.size > 1 else 0.0
-    if dx <= 0:
-        dx = _median_step(probe_off)
-    # sx 在同一炮内不变、跨炮才跳，所以取"非零差值"的中位数
-    jumps = np.abs(np.diff(sx))
-    jumps = jumps[jumps > 0]
-    ds = float(np.median(jumps)) if jumps.size else 0.0
-    # 道头单位千奇百怪，超出合理范围就当成"没有物理标尺"，退回序号轴
-    dx_ok = 0.05 <= dx <= 5000.0
-    ds_ok = 0.05 <= ds <= 5000.0
-    dx = dx if dx_ok else 1.0
-    ds = ds if ds_ok else 1.0
+    if not by_tracl:
+        geometry.update(dx=1., dx_ok=False)
 
     # 惰性视图的适用条件：各炮道数一致、炮块在文件里连续且按序排列，
     # 样点又是能直接映射到磁盘的定长格式（IEEE float / 定长整型）。
@@ -546,13 +607,18 @@ def _scan_seismic(p: Path) -> dict:
     regular = bool(blocks) and all(
         kind == "range" and tuple(payload) == (k * n_r, (k + 1) * n_r, 0)
         for k, (kind, payload) in enumerate(blocks))
-    fmt_code_map = {5: "f4", 2: "i4", 3: "i2", 8: "i1"}
-    trace_bytes = _TRACE_HEADER_BYTES + _FMT_SAMPLE_BYTES.get(fmt_code, 4) * ns
+    fmt_code_map = {5: "f4", 2: "i4", 3: "i2", 8: "i1", 6: "f8"}
     store_dtype = None
     if regular and fmt_code in fmt_code_map:
         store_dtype = _seismic_endian.get(str(p), ">") + fmt_code_map[fmt_code]
 
-    nbytes = int(shots.size) * n_r * ns * np.dtype(store_dtype or "f4").itemsize
+    # An int32 cannot always be represented exactly by float32. Preserve
+    # integers on reordering, and use float64 when NaN holes are needed.
+    missing = int(shots.size) * n_r - n_traces
+    cube_dtype = fmt_code_map.get(fmt_code, "f4")
+    if missing and cube_dtype.startswith("i"):
+        cube_dtype = "f8" if fmt_code == 2 else "f4"
+    nbytes = int(shots.size) * n_r * ns * np.dtype(cube_dtype).itemsize
     t_index = time.perf_counter()
     timing = {
         "open": t_open - t_begin,
@@ -569,14 +635,16 @@ def _scan_seismic(p: Path) -> dict:
             f"合计 {timing['total']:.3f}s / 道数 {n_traces} / "
             f"{'整块读入(fallback)' if timing['fallback'] else '惰性 mmap 视图'}")
     info = {
-        "shots": shots, "tracl": tracl, "sx": sx, "gx": gx, "offset": probe_off,
+        **geometry, "shots": shots, "tracl": tracl, "ext_headers": ext,
+        "endian": _seismic_endian[str(p)],
         "n_traces": n_traces, "ns": ns, "dt": dt, "dt_us": dt_us, "fmt_code": fmt_code,
         "n_shot": int(shots.size), "n_r": n_r, "blocks": blocks, "regular": regular,
+        "grid_preview": grid_preview, "first_trace": base,
         "counts": counts, "short": short, "holes": holes, "by_tracl": by_tracl,
         "missing": int(shots.size) * n_r - n_traces, "duplicates": duplicates,
-        "dx": dx, "ds": ds, "dx_ok": dx_ok, "ds_ok": ds_ok, "nbytes": nbytes,
+        "nbytes": nbytes,
         "trace_bytes": trace_bytes, "first_sample": head_bytes + _TRACE_HEADER_BYTES,
-        "store_dtype": store_dtype, "probed": int(n_probe), "timing": timing,
+        "store_dtype": store_dtype, "cube_dtype": cube_dtype, "timing": timing,
         "sx_range": (float(np.nanmin(sx)), float(np.nanmax(sx))) if sx.size else (0.0, 0.0),
         "gx_range": (float(np.nanmin(gx)), float(np.nanmax(gx))) if gx.size else (0.0, 0.0),
         "off_range": (float(np.nanmin(probe_off)), float(np.nanmax(probe_off)))
@@ -599,10 +667,22 @@ def _seismic_summary(p: Path, info: dict) -> str:
         lines.append(f"道距 {info['dx']:.6g} m　炮距 {info['ds']:.6g} m")
     else:
         lines.append("道距或炮距未确认，未知间距暂按 1 显示。")
+    if info["feet"]:
+        lines.append("道头长度单位为英尺，已换算为米。")
+    if not info["linear"]:
+        lines.append("非长度坐标，未推断米制间距。")
+    if info["varying_delay"]:
+        lines.append("道头记录起始时间不统一，请按采样索引复核。")
+    elif info["delay_ms"]:
+        lines.append(f"记录起点 {info['delay_ms']:g} ms，图中时间相对于记录起点。")
+    if info["dt_conflict"]:
+        lines.append("卷头和各道采样间隔有冲突。按索引查看，请核对或重采样后再分析。")
     if info["dt_us"] <= 0:
         lines.append("时间间隔未知，暂按 1 ms 显示。")
     if not info["by_tracl"]:
         lines.append(f"道号映射不确定（重复 {info['duplicates']}），按炮内顺序排列，请复核。")
+    if info["by_tracl"] and info["missing"]:
+        lines.append(f"首列道号 {info['first_trace']}，各炮按共用道号排列。")
     if info["missing"]:
         lines.append(f"缺道或空位 {info['missing']}，以 NaN 标记，不计入统计。")
     return "\n".join(lines)
@@ -615,9 +695,10 @@ def _list_seismic(p: Path) -> list[VariableInfo]:
     return [VariableInfo(
         key=SEISMIC_KEY,
         shape=(info["n_shot"], info["n_r"], info["ns"]),
-        dtype=str(np.dtype(info["store_dtype"] or "f4")),
+        dtype=str(np.dtype(info["store_dtype"] or info["cube_dtype"])),
         nbytes=info["nbytes"],
         note=note,
+        grid_preview=info["grid_preview"],
         roles=(ROLE_SHOT, ROLE_RECV, ROLE_TIME),
     )]
 
@@ -626,7 +707,7 @@ def _lazy_seismic(p: Path, info: dict):
     """建一个零拷贝的立方体视图：只有真正要看的那一片才会从磁盘读上来。
 
     每条道是 ``[240 字节道头][定长样点]`` 的定长记录，所以第 (s, r, t) 个样点在
-    文件里的偏移是可以用"步长"表达的 —— 于是 mmap + ``as_strided`` 就能直接
+    文件里的偏移可用步长表达。用只读 mmap 缓冲区构造有边界检查的 ndarray，
     把它当成 (炮, 道, 时间) 数组用，不必先把整个文件读进内存。
     实测：230 MB 文件建视图 1.3 ms（整块读要 0.6 s 且占同等内存）。
 
@@ -635,15 +716,16 @@ def _lazy_seismic(p: Path, info: dict):
     if not info.get("store_dtype") or not info["regular"]:
         return None
     dtype = np.dtype(info["store_dtype"])
+    expected = info["first_sample"] + (info["n_traces"] - 1) * info["trace_bytes"] + info["ns"] * dtype.itemsize
+    if expected != p.stat().st_size:
+        raise LoadError("源文件长度已变化，请重新打开。")
     if info["first_sample"] % dtype.itemsize:        # memmap 要求按元素对齐
         return None
     try:
         mm = np.memmap(p, dtype=dtype, mode="r", offset=info["first_sample"])
-        view = np.lib.stride_tricks.as_strided(
-            mm, shape=(info["n_shot"], info["n_r"], info["ns"]),
-            strides=(info["n_r"] * info["trace_bytes"], info["trace_bytes"],
-                     dtype.itemsize),
-            writeable=False)
+        view = np.ndarray((info["n_shot"], info["n_r"], info["ns"]), dtype=dtype,
+                          buffer=mm, strides=(info["n_r"] * info["trace_bytes"],
+                                              info["trace_bytes"], dtype.itemsize))
     except (ValueError, OSError, MemoryError):
         return None
     if view.nbytes != info["nbytes"]:                # 兜底：形状对不上就别用
@@ -672,7 +754,9 @@ def _load_seismic(p: Path, progress=None, cancel=None) -> np.ndarray:
         raise LoadError(
             f"从道头算出的立方体约 {info['nbytes'] / 1024 ** 3:.1f} GB，超出内存上限，"
             "请先在外部抽稀或只取一部分炮")
-    cube = np.full((info["n_shot"], info["n_r"], info["ns"]), np.nan, dtype=np.float32)
+    cube = np.empty((info["n_shot"], info["n_r"], info["ns"]), dtype=info["cube_dtype"])
+    if info["missing"]:
+        cube.fill(np.nan)
     n_blocks = max(1, len(info["blocks"]))
     report(0., f"正在整块读入（{info['n_shot']} 炮）…")
     with _open_seismic(p) as f:
@@ -706,13 +790,21 @@ def load_meta(path: str | os.PathLike, key: str) -> dict:
     info = _scan_seismic(p)
     return {"dt": info["dt"], "dx": info["dx"], "ds": info["ds"],
             "meta": {"summary": info["summary"], "source": "SEG-Y" if p.suffix.lower() != ".su" else "SU",
-                     "missing": info["missing"], "time_known": info["dt_us"] > 0,
+                     "header_version": source_version(p),
+                     "grid_origin": info["grid_origin"], "grid_anchors": info["grid_anchors"],
+                     "delay_ms": info["delay_ms"], "linear": info["linear"],
+                     "uncertain_axes": info["uncertain_axes"],
+                     "varying_delay": info["varying_delay"], "feet": info["feet"],
+                     "dt_conflict": info["dt_conflict"], "blank_intervals": info["blank_intervals"],
+                     "coordinate_digest": info["coordinate_digest"], "trace_grid": info["trace_grid"],
+                     "missing": info["missing"], "time_known": info["dt_us"] > 0 and not info["dt_conflict"],
                      "ordered_traces": bool(info["by_tracl"]),
-                     "header_scales": (info["dt"] if info["dt_us"] > 0 else None,
+                     "first_trace": info["first_trace"] if info["by_tracl"] else None,
+                     "header_scales": (info["dt"] if info["dt_us"] > 0 and not info["dt_conflict"] else None,
                                        info["dx"] if info["dx_ok"] else None,
                                        info["ds"] if info["ds_ok"] else None),
                      "geometry_known": bool(
-                         info["dx_ok"] and info["ds_ok"] and info["dt_us"] > 0 and info["by_tracl"])}}
+                         info["dx_ok"] and info["ds_ok"] and info["dt_us"] > 0 and not info["dt_conflict"] and info["by_tracl"])}}
 
 
 # ====================================================================== 载入数组

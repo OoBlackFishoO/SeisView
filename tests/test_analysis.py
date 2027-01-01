@@ -629,6 +629,9 @@ class InspectionTests(unittest.TestCase):
     def test_measurement_region_round_trip_and_clear(self):
         w = self.w
         w.btn_compare_sample.click()
+        # Deliberately use the amplified dataset as reference. The normalized
+        # error must stay at 50% even after measuring and changing pages.
+        w._on_active_changed(1)
         w._warm_analysis()
         d = w._analysis
         self.assertFalse(d.isVisible())
@@ -642,13 +645,15 @@ class InspectionTests(unittest.TestCase):
         d.section.fit_button.click()
         self.assertEqual(d.points, [(30, 57), (3, 15)])
         self.assertTrue(d.section.fit_button.isHidden())
-        self.assertEqual([b.text() for b in d.methods.buttons()], ["瞬时属性", "两点测量", "区域统计"])
+        self.assertEqual([b.text() for b in d.methods.buttons()],
+                         ["瞬时属性", "两点测量", "区域统计", "零偏移距剖面"])
         self.assertFalse(any(b.text() in ("测量对角线", "用两点框选")
                              for b in d.findChildren(QtWidgets.QPushButton)))
         d.methods.button(REGION).click()
         d.select_region((10, 26, 20, 48))
         d.refresh()
         self.assertEqual(d.page, REGION)
+        self.assertIn("基准 · 数据 2", d.clipboard_text)
         self.assertIn("50.000%", d.clipboard_text)
         self.assertFalse(d.readout.isVisible())
         d.methods.button(MEASURE).click()

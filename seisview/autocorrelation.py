@@ -37,9 +37,10 @@ class AutoCorrelationPanel(QtWidgets.QWidget):
             layout.addWidget(view, 1)
         self.raw_line = self.raw.plot(pen=pg.mkPen(style.ACCENT, width=1.5), autoDownsample=True)
         self.curve = self.plot.plot(pen=pg.mkPen(style.ACCENT, width=1.7), autoDownsample=True)
-        self.plot.addItem(pg.InfiniteLine(angle=0, pen=pg.mkPen(style.LINE_HI)), ignoreBounds=True)
-        self.plot.addItem(pg.InfiniteLine(angle=90, pen=pg.mkPen(
-            style.TEXT_DIM, style=QtCore.Qt.DashLine)), ignoreBounds=True)
+        self.zero = pg.InfiniteLine(angle=0, pen=pg.mkPen(style.LINE_HI))
+        self.origin = pg.InfiniteLine(angle=90, pen=pg.mkPen(style.TEXT_DIM, style=QtCore.Qt.DashLine))
+        self.plot.addItem(self.zero, ignoreBounds=True)
+        self.plot.addItem(self.origin, ignoreBounds=True)
         self.mirror = self.plot.plot(pen=None, symbol="o", symbolSize=6,
                                      symbolBrush="#ffb34c80", symbolPen=None)
         self.peaks = self.plot.plot(pen=None, symbol="o", symbolSize=8,
@@ -61,6 +62,17 @@ class AutoCorrelationPanel(QtWidgets.QWidget):
         self.plot.scene().sigMouseClicked.connect(self._pick)
         self.limit.valueChanged.connect(self._limit)
         self.positive.toggled.connect(self.redraw)
+
+    def restyle(self):
+        self.key.set_items(("point", "#ffb34c", "最强非零正峰"), ("ring", style.TEXT, "拾取"))
+        self.raw_line.setPen(pg.mkPen(style.ACCENT, width=1.5))
+        self.curve.setPen(pg.mkPen(style.ACCENT, width=1.7))
+        self.zero.setPen(pg.mkPen(style.LINE_HI))
+        self.origin.setPen(pg.mkPen(style.TEXT_DIM, style=QtCore.Qt.DashLine))
+        self.peaks.setSymbolPen(style.GL_BG)
+        self.peak_label.fill = pg.mkBrush(style.PANEL)
+        self.peak_label.update()
+        self.marker.setSymbolPen(pg.mkPen(style.TEXT, width=2))
 
     def _limit(self, value):
         self.requested_limit = value

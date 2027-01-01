@@ -60,6 +60,90 @@ class AnalysisLayoutTests(unittest.TestCase):
         check(d.difference.reference)
         check(d.difference.minuend)
 
+    def test_short_display_keeps_axes_and_readings_inside_their_cards(self):
+        d = self.d
+
+        class Laptop:
+            def availableGeometry(self):
+                return QtCore.QRect(0, 0, 912, 494)
+
+        screen = d.host.screen
+        d.host.screen = lambda: Laptop()
+        d._fit_window()
+        self.app.processEvents()
+        self.assertTrue(d.readout.compact)
+        self.assertLessEqual(d.height(), 429)
+        self.assertIs(d.readout.parentWidget(), d.regular)
+        self.assertIs(d.body.parentWidget(), d.regular)
+        self.assertFalse(d.spectrum.legend.isVisible())
+        self.assertTrue(d.readout.metrics[3][1].isVisible())
+        self.assertLess(d.readout.fields[3][1].geometry().right(), d.readout.width())
+        self.assertGreaterEqual(d.readout.geometry().top(), d.body.geometry().bottom())
+        before = d.selection
+        for key in ("pair_stft", "pair_cwt", "pair_fk", "difference", "bands", "rmse", "amplitude"):
+            with self.subTest(tool=key):
+                if key == "difference":
+                    d.pair.toggle.click()
+                d.navigate_to(key)
+                wait_until(d.result_current)
+                self.app.processEvents()
+                self.assertEqual(d.readout.isVisible(), key.startswith("pair_") or key == "amplitude")
+                for chart in (d.section, d.spectrum):
+                    if chart.isVisible():
+                        self.assertTrue(chart.parentWidget().rect().contains(chart.geometry()),
+                                        (key, chart.geometry(), chart.parentWidget().rect()))
+        self.assertEqual(d.selection, before)
+        d.host.screen = screen
+        d._fit_window()
+        d.resize(1140, 700)
+        self.app.processEvents()
+        self.assertFalse(d.readout.compact)
+        self.assertIs(d.readout.parentWidget(), d.splitter.widget(1))
+        self.assertTrue(d.spectrum.legend.isVisible())
+        self.assertTrue(d.readout.metric_labels[1].isVisible())
+
+    def test_reset_sweeps_without_overriding_selection_or_measurement(self):
+        from unittest.mock import patch
+        d = self.d
+        d.tools_tab.click()
+        d.methods.button(REGION).click()
+        wait_until(d.result_current)
+        anim = d.reset_sweep
+        with patch.object(style, "reduce_motion", False):
+            d.select_region((3, 20, 10, 72))
+            d.reset.click()
+            self.assertEqual(d.selection, d._full_box)
+            self.assertFalse(d.reset.isEnabled())
+            self.assertEqual(anim.state(), QtCore.QAbstractAnimation.Running)
+            self.assertEqual(anim.duration(), style.MOTION["sweep"])
+            first = d.reset.icon().pixmap(17, 17, QtGui.QIcon.Disabled).toImage()
+            anim.setCurrentTime(anim.duration()//3)
+            self.assertNotEqual(first, d.reset.icon().pixmap(17, 17, QtGui.QIcon.Disabled).toImage())
+            d.restyle()
+            d.select_region((4, 21, 11, 74))
+            anim.setCurrentTime(anim.duration())
+            self.assertTrue(d.reset.isEnabled())
+            d.reset.click()
+            wait_until(lambda: anim.state() == QtCore.QAbstractAnimation.Stopped)
+            self.assertFalse(d.reset.isEnabled())
+            d.select_region((3, 20, 10, 72))
+            d.reset.click()
+            d.methods.button(MEASURE).click()
+            self.assertEqual(anim.state(), QtCore.QAbstractAnimation.Stopped)
+            self.assertTrue(d.reset.icon().isNull())
+            d.pick((2, 25))
+            d.reset.click()
+            self.assertFalse(d.points)
+            self.assertEqual(d.reset.text(), "清除测点")
+            self.assertTrue(d.reset.icon().isNull())
+        with patch.object(style, "reduce_motion", True):
+            d.methods.button(REGION).click()
+            d.select_region((1, 14, 2, 43))
+            d.reset.click()
+            self.assertEqual(d.selection, d._full_box)
+            self.assertEqual(anim.state(), QtCore.QAbstractAnimation.Stopped)
+            self.assertFalse(d.reset.icon().isNull())
+
     def test_exact_gate_editor_and_single_trace(self):
         d = self.d
         d.correlation_tab.click()

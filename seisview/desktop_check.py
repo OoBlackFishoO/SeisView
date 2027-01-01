@@ -9,6 +9,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 
 def run(win, folder, splash=None):
+    from .analysis_export import matrix, write
+
     app = QtWidgets.QApplication.instance()
     folder = Path(folder)
     report = folder / "check.log"
@@ -22,8 +24,321 @@ def run(win, folder, splash=None):
         QtCore.QTimer.singleShot(ms, loop.quit)
         loop.exec()
 
+    def await_result():
+        deadline = perf_counter() + 6
+        while not inspector.result_current() and perf_counter() < deadline:
+            settle(20)
+        assert inspector.result_current(), inspector.message.text()
+
+    def await_tool(key):
+        # The first click can precede the cold asynchronous SciPy import.
+        deadline = perf_counter() + 15
+        while perf_counter() < deadline:
+            panel = getattr(win, f"_{key}_window", None)
+            if panel is not None:
+                return panel
+            settle(20)
+        raise AssertionError((key, win.status.text()))
+
+    def check_trace_headers():
+        from . import export, loaders, zero_offset
+        from .quality import grid_mismatch
+        from .volume import SeisVolume
+
+        cube = np.arange(1, 1537, dtype="f4").reshape(3, 8, 64)
+        base = folder / "原始固定接收.sgy"
+        export.export(base, cube, "sgy", dt_us=2000, dx=5, ds=10, geometry="fixed")
+        raw = bytearray(base.read_bytes())
+        raw[3504:3506] = (1).to_bytes(2, "big")
+        raw[3600:3600] = b"C 1 EXTENDED".ljust(3200)
+        extended = folder / "扩展文本头.sgy"
+        extended.write_bytes(raw)
+        v = SeisVolume("extended", loaders.load_array(extended, "seismic"),
+                       **loaders.load_meta(extended, "seismic"))
+        np.testing.assert_array_equal(v.data, cube)
+        assert (v.dx, v.ds) == (5, 10)
+        kept = folder / "保留道头.sgy"
+        export.export(kept, v.data, "sgy", geometry="original", source=extended,
+                      version=v.meta["header_version"])
+        assert kept.read_bytes() == raw
+        plan = zero_offset.header_plan(kept, loaders.source_version(kept), cube.shape)
+        np.testing.assert_array_equal(plan.receivers, [0, 2, 4])
+        for i in range(24):
+            off = 6800+i*(240+64*4)+108
+            raw[off:off+2] = (100).to_bytes(2, "big")
+        shifted = folder / "延时.sgy"
+        shifted.write_bytes(raw)
+        other = SeisVolume("shifted", cube, **loaders.load_meta(shifted, "seismic"))
+        assert "时间" in grid_mismatch(v, other)
+        log("SEG-Y extended header, original geometry, delay and zero-offset path passed")
+        # 0x0101 samples makes the trace length ambiguous in both byte orders.
+        long = np.arange(3*8*257, dtype="f4").reshape(3, 8, 257)
+        big = folder / "双字节同值.sgy"
+        su = folder / "双字节同值.su"
+        export.export(big, long, "sgy", dt_us=2000, dx=5, ds=10, geometry="fixed")
+        export.export(su, long, "su", geometry="original", source=big,
+                      version=loaders.source_version(big))
+        np.testing.assert_array_equal(loaders.load_array(su, "seismic"), long)
+        assert loaders.load_meta(su, "seismic")["dt"] == .002
+        z = long.astype("complex64") + 2j
+        copy = folder / "复数往返.npz"
+        export.export(copy, z, "npz")
+        np.testing.assert_array_equal(loaders.load_array(copy, loaders.list_variables(copy)[0].key), z)
+        from .wavefield import hyperbolic_radon
+        t = np.arange(440)*.002
+        tau = np.hypot(.5, (np.arange(41)-20)*.01)
+        data = np.exp(-((t[:, None]-tau)/.006)**2)
+        result = hyperbolic_radon(data[100:], (1000,5000), 20, 0, (20., .002), origin_samples=100)
+        i, j = np.unravel_index(result.stack.argmax(), result.stack.shape)
+        assert ((i+result.origin_samples)*2, result.parameters[j]) == (500, 2000)
+        log("SU 257 samples, complex NPZ and delayed Radon 2000 m/s at 500 ms passed")
+
+    def check_velocity():
+        from . import velocity, velocity_output
+        win.btn_velocity_sample.click()
+        panel = await_tool("velocity")
+
+        def ready():
+            deadline = perf_counter() + 8
+            while not panel.result_current() and perf_counter() < deadline:
+                settle(20)
+            assert panel.result_current(), panel.status.full_text()
+
+        ready()
+        settle(260)
+        assert panel.isVisible() and panel.picks == velocity.EXAMPLE_PICKS
+        assert not win.datasets
+        panel.grab().save(str(folder / "velocity.png"))
+        assert not panel.plots.spectrum.card.isVisible()
+        outer, scan = panel.geometry(), panel.spectrum
+        panel.adjust.click()
+        settle(70)
+        panel.adjust.click()
+        settle(50)
+        panel.adjust.click()
+        settle(320)
+        assert panel.plots.spectrum.card.isVisible()
+        assert panel.geometry() == outer and panel.spectrum is scan
+        assert panel.plots.split_progress == 1.0
+        panel.grab().save(str(folder / "velocity-picks.png"))
+        panel.help_button.click()
+        settle(160)
+        assert panel.help_button.popup.isVisible() and panel.help_button.guide.key == "velocity"
+        panel.help_button.popup.grab().save(str(folder / "velocity-guide.png"))
+        panel.help_button.popup.close()
+        assert panel.picks == velocity.EXAMPLE_PICKS and panel.result_current()
+        for t, speed in velocity.EXAMPLE_PICKS:
+            i = round(t/panel.geometry_spec.dt)
+            row = panel.spectrum.semblance[i]
+            assert panel.spectrum.velocity[np.nanargmax(row)] == speed
+            assert np.nanstd(panel.corrected.gather[i]) < .05
+        for ext in ("npz", "csv", "png"):
+            velocity_output.write(panel, folder / f"velocity-result.{ext}")
+        assert QtGui.QImage(str(folder / "velocity-result.png")).width() >= 3600
+        with np.load(folder / "velocity-result.npz", allow_pickle=False) as result:
+            np.testing.assert_array_equal(result["nmo"], panel.corrected.gather)
+        np.testing.assert_allclose(velocity_output.read_picks(folder / "velocity-result.csv", panel.spectrum),
+                                   panel.picks)
+        panel.plots.stack_button.click()
+        settle(200)
+        assert panel.plots.stack_button.isChecked()
+        panel.grab().save(str(folder / "velocity-stack.png"))
+        panel.plots.outputs.button(0).click()
+        panel.clear.click()
+        assert not panel.picks and not panel.actions["csv"].isEnabled()
+        panel.undo.click()
+        ready()
+        panel.close()
+        settle(100)
+        assert win._velocity_window is None and not win.datasets
+        log("CMP velocity 1600/2200/2800 m/s, NMO, undo, CSV, NPZ and HD PNG passed")
+
+    def check_migration():
+        from . import migration, section_output
+        win.btn_find.click()
+        popup = win.btn_find.popup
+        popup.query.setText("Stolt")
+        popup.run(example=True)
+        panel = await_tool("migration")
+
+        def ready():
+            deadline = perf_counter() + 8
+            while not panel.result_current() and perf_counter() < deadline:
+                settle(20)
+            assert panel.result_current(), panel.status.full_text()
+
+        ready()
+        settle(260)
+        assert panel.isVisible() and not win.datasets
+        panel.grab().save(str(folder / "migration.png"))
+        panel.plots.fields.button(1).click()
+        panel.units.button(1).click()
+        panel.example_point.click()
+        settle(180)
+        panel.grab().save(str(folder / "migration-envelope.png"))
+        for ext in ("png", "npz"):
+            section_output.write(panel, folder / f"migration-result.{ext}")
+        assert QtGui.QImage(str(folder / "migration-result.png")).width() >= 3600
+        with np.load(folder / "migration-result.npz", allow_pickle=False) as result:
+            assert result["pick_depth_m"] == 680.
+            for x, time in migration.EXAMPLE_POINTS:
+                i, j = round(time/panel.sampling.dt), round(x/panel.sampling.dx)
+                local = result["envelope"][i-24:i+25, j-12:j+13]
+                assert np.unravel_index(local.argmax(), local.shape) == (24, 12)
+        panel.speed.setValue(1600)
+        ready()
+        assert panel.plots.y[340] == 544.
+        panel.reference.click()
+        ready()
+        assert panel.plots.y[340] == 680.
+        panel.close()
+        settle(100)
+        assert win._migration_window is None and not win.datasets
+        log("Stolt migration, three point responses, depth, NPZ and HD PNG passed")
+
+    def check_shearlet():
+        from . import section_output
+        win.btn_shearlet_sample.click()
+        panel = await_tool("shearlet")
+
+        def ready():
+            deadline = perf_counter() + 8
+            while not panel.result_current() and perf_counter() < deadline:
+                settle(20)
+            assert panel.result_current(), panel.status.full_text()
+
+        ready()
+        settle(250)
+        assert panel.isVisible() and panel.component.band.slope == .5
+        assert panel.levels.marker.window() is panel
+        panel.grab().save(str(folder / "shearlet.png"))
+        assert not panel.controls.isVisible()
+        heights = []
+        anchor = panel.advanced.geometry()
+        panel.drawer.progress.connect(lambda t: heights.append(panel.drawer.height()))
+        panel.advanced.click()
+        settle(300)
+        assert panel.controls.isVisible() and panel.controls.y() == 0
+        assert panel.views.button(0).isVisible()
+        assert heights == sorted(heights) and heights[-1] == panel.drawer.height()
+        log("Shearlet opening heights", heights)
+        panel.advanced.click()
+        settle(85)
+        panel.advanced.click()
+        settle(300)
+        assert panel.advanced.geometry() == anchor and panel.controls.y() == 0
+        assert panel.views.button(0).isVisible() and panel.controls.isVisible()
+        panel.directions.button(3).click()
+        ready()
+        assert panel.component.band.slope == -.5
+        for ext in ("png", "npz"):
+            section_output.write(panel, folder / f"shearlet-result.{ext}")
+        assert QtGui.QImage(str(folder / "shearlet-result.png")).width() >= 3600
+        with np.load(folder / "shearlet-result.npz", allow_pickle=False) as result:
+            assert abs(result["energy_fraction"].sum()-1.) < 1.e-12
+            np.testing.assert_allclose(result["reconstructed"]+result["remainder"],
+                                       panel.frame.data, atol=1.e-13)
+        panel.views.button(2).click()
+        panel.common.click()
+        settle(150)
+        panel.grab().save(str(folder / "shearlet-remainder.png"))
+        panel.close()
+        settle(100)
+        assert win._shearlet_window is None and not win.datasets
+        log("Shearlet direction, residual, energy, NPZ and HD PNG passed")
+
+    def await_landing(size):
+        # QAbstractAnimation starts on the next Qt tick. Resizing the GL
+        # framebuffer can delay that tick even when the final geometry is right.
+        start = perf_counter()
+        while win.docking.overlay is not None and perf_counter()-start < 1.5:
+            settle(16)
+        overlay = win.docking.overlay
+        log("landing", win._layout_key(), "ms", round((perf_counter()-start)*1000, 1),
+            "window", size, "->", win.size(), "overlay", overlay is not None)
+        assert win.size() == size, (size, win.size(), win._layout_key())
+        assert overlay is None, (overlay.finish.state(), overlay.finish.currentTime(),
+                                 overlay.finish.duration())
+        assert win._drag is None
+
+    def check_spectral_pair():
+        p = inspector.pair
+        previous = inspector.source.currentIndex()
+        operation = p.operation.currentIndex()
+        inspector.source.setCurrentIndex(0)
+        p.toggle.click()
+        p.operation.setCurrentIndex(p.operation.findData("gain"))
+        await_result()
+        assert p.result.indices == (0, 1)
+        values, meta = matrix(inspector)
+        assert meta["comparison"] == "gain" and meta["value_unit"] == "dB"
+        assert np.isfinite(values).any()
+        np.testing.assert_allclose(values[np.isfinite(values)], 6.0206, atol=.001)
+        assert inspector.geometry() == analysis_geometry
+        settle(240)
+        inspector.grab().save(str(folder / "spectral-pair.png"))
+        check_png("spectral-pair")
+        p.swap.click()
+        await_result()
+        assert p.result.indices == (1, 0)
+        np.testing.assert_allclose(p.result.strongest, -6.0206, atol=.001)
+        p.toggle.click()
+        p.operation.setCurrentIndex(operation)
+        inspector.source.setCurrentIndex(previous)
+        await_result()
+        assert inspector.spectrum.comparison is None
+        log("A/B common gate, +6.02 dB, swapped -6.02 dB and PNG passed")
+
+    def check_field_pair():
+        d = inspector
+        p = d.wavefield
+        previous = d.source.currentIndex()
+        d.source.setCurrentIndex(0)
+        d.btn_find.click()
+        finder = d.btn_find.popup
+        finder.query.setText("Radon")
+        settle(160)
+        assert finder.isVisible() and finder.selected() == "radon_pair"
+        finder.grab().save(str(folder / "tool-finder.png"))
+        finder.run()
+        await_result()
+        assert not finder.isVisible() and d.pair.indices == (0, 1)
+        for tool in ("linear", "parabolic", "hyperbolic", "envelope", "phase", "frequency"):
+            d.navigate_to(tool)
+            await_result()
+            assert d.pair.field_active and d.geometry() == analysis_geometry
+            assert d.selection == saved and not p.previewing
+            if tool == "phase":
+                d.btn_find.help()
+                settle(160)
+                assert finder.notes.isVisible() and finder.selected() == finder.notes.key == "pair_phase"
+                finder.grab().save(str(folder / "tool-guide-phase.png"))
+                finder.close()
+                assert d.selection == saved and d.result_current()
+            pair = p.comparison
+            assert pair is not None and pair.scale(0) == pair.scale(1)
+            values, meta = matrix(d)
+            assert meta["target"] == d.names[1] and "B - A" in meta["comparison"]
+            assert np.isfinite(values).any()
+            if tool in ("phase", "frequency"):
+                np.testing.assert_allclose(values[np.isfinite(values)], 0., atol=1.e-9)
+            else:
+                np.testing.assert_allclose(values, pair.values(0), atol=1.e-9)
+            for i in (0, 1, 2):
+                p.views.button(i).click()
+                assert d.result_current() and p.comparison is pair
+                np.testing.assert_array_equal(p.image.image, pair.values(i))
+            settle(250)
+            d.grab().save(str(folder / f"field-pair-{tool}.png"))
+            if tool in ("parabolic", "envelope"):
+                check_png("field-pair-"+tool)
+        d.pair.field_toggle.click()
+        d.source.setCurrentIndex(previous)
+        await_result()
+        assert not d.pair.selecting and p.comparison is None
+        log("finder, three signed Radon pairs, three analytic attribute pairs and HD PNG passed")
+
     def check_png(name, kind="png"):
-        from .analysis_export import write
         target = folder / f"export-{name}.png"
         write(inspector, target, kind)
         exported = QtGui.QImage(str(target))
@@ -112,9 +427,10 @@ def run(win, folder, splash=None):
         assert win._drag["intent"] is None and overlay.plan.action == "放回原位"
         assert overlay.aim == overlay.origin
         win.grab().save(str(folder / f"trace-return-{len(before)}.png"))
+        size = win.size()
         win._finish_drag(start)
-        settle(240)
-        assert win.docking.overlay is None and before == win.docking._rects(False)
+        await_landing(size)
+        assert before == win.docking._rects(False)
         log("waveform return preview, panels", len(before))
 
     def exercise(three):
@@ -153,9 +469,9 @@ def run(win, folder, splash=None):
         win._finish_drag(dest)
         app.processEvents()
         log("commit", len(before), "ms", round((perf_counter()-start)*1000, 2))
-        settle(500)
-        assert win.docking.overlay is None and len(win._layout_vis()) == 2+int(three)
-        assert win.size() == size and win.docking._rects(False) != before
+        await_landing(size)
+        assert len(win._layout_vis()) == 2+int(three)
+        assert win.docking._rects(False) != before
         capture("docked3" if three else "docked2")
 
     try:
@@ -164,6 +480,17 @@ def run(win, folder, splash=None):
         assert win.btn_sample.isVisible() and win.btn_compare_sample.isVisible()
         assert win.welcome_settings.isVisible() and not win.body_split.isVisible()
         capture("welcome")
+        win.sample_tabs.button(1).click()
+        settle(300)
+        assert win.btn_velocity_sample.isVisible() and not win.btn_sample.isVisible()
+        capture("welcome-processing")
+        check_trace_headers()
+        check_velocity()
+        check_migration()
+        check_shearlet()
+        win.sample_tabs.button(0).click()
+        settle(300)
+        assert win.btn_compare_sample.isVisible() and not win.btn_migration_sample.isVisible()
         # Keep one read pending long enough to inspect the real native compositor.
         from .loading import LoadCard
         from .tasks import Cancelled
@@ -205,7 +532,11 @@ def run(win, folder, splash=None):
         assert any(label.text() == "v" + __version__ for label in about.findChildren(QtWidgets.QLabel))
         versions = list(history())
         assert about.versions.currentText() == versions[0]
-        for version, feature in (("v0.9.13", "质量分析"), ("v0.8.11", "四图对比"),
+        assert versions[:2] == ["v0.10.0", "v0.9.13"]
+        for feature in ("共用道号", "扩展文本头", "单速度试算", "鼠标位置联动"):
+            assert feature in about.details.toPlainText()
+        for version, feature in (("v0.10.0", "频谱对比"),
+                                 ("v0.9.13", "质量分析"), ("v0.8.11", "四图对比"),
                                  ("v0.7.8", "f-k"), ("v0.6.10", "Ctrl+N")):
             index = versions.index(version)
             about.versions.setCurrentIndex(index)
@@ -218,7 +549,7 @@ def run(win, folder, splash=None):
         log("offline about, stable history and bundled license passed")
         win.btn_compare_sample.click()
         settle(650)
-        assert len(win.datasets) == 2
+        assert len(win.datasets) == 2 and win.active == 0
         assert win.left_wrap.isVisible() and not win.slice_empty.isVisible()
         assert np.array_equal(win.datasets[0].vol.data * 2, win.datasets[1].vol.data)
         if win.tools.scale.isVisible():
@@ -416,7 +747,6 @@ def run(win, folder, splash=None):
             check_png(name)
             log(name, "single map, synchronized switch, shared dB, zoom, cursor and PNG passed")
             if kind == TIME_FREQ:
-                from .analysis_export import matrix
                 assert inspector.tf_method.currentData() == "stft"
                 inspector.tf_method.setCurrentIndex(inspector.tf_method.findData("cwt"))
                 deadline = perf_counter()+8
@@ -450,10 +780,7 @@ def run(win, folder, splash=None):
         inspector.links.clear.click()
         for kind, name in ((FX, "fx"), (BANDS, "frequency_bands")):
             inspector.kinds.button(kind).click()
-            deadline = perf_counter()+6
-            while not inspector.result_current() and perf_counter() < deadline:
-                settle(20)
-            assert inspector.result_current(), inspector.message.text()
+            await_result()
             values, meta = matrix(inspector)
             assert meta["kind"] == name and inspector.geometry() == analysis_geometry
             if kind == FX:
@@ -475,6 +802,8 @@ def run(win, folder, splash=None):
             settle(260)
             inspector.grab().save(str(folder / (name + ".png")))
             check_png(name)
+            if kind == FX:
+                check_spectral_pair()
         log("f-x spectrum, directional filtering, linked band views and export passed")
         inspector.kinds.button(AUTO_CORR).click()
         settle()
@@ -526,6 +855,28 @@ def run(win, folder, splash=None):
         assert inspector.selection == saved
         inspector.transform_tab.click()
         field = inspector.wavefield
+        await_result()
+        settle(180)
+        assert all(b.isVisible() and b.menu() is None for b in field.tools.items.values())
+        field.tools.items["shearlet"].click()
+        section = await_tool("shearlet")
+        assert section.window() is inspector
+        deadline = perf_counter()+8
+        while not section.result_current() and perf_counter() < deadline:
+            settle(25)
+        assert section.result_current()
+        section.advanced.click()
+        settle(350)
+        assert section.controls.isVisible() and section.controls.y() == 0
+        inspector.grab().save(str(folder / "transform-tools.png"))
+        inspector.processing.tabs.items["migration"].click()
+        migration = await_tool("migration")
+        assert migration.isVisible()
+        migration.close()
+        inspector.leave_processing()
+        settle(180)
+        assert field.isVisible() and inspector.processing is None
+        log("Direct transform tabs, embedded shearlet options and migration passed")
         for method, option, name in ((0, 0, "radon"), (0, 1, "parabolic"), (0, 2, "hyperbolic"),
                                      (1, 0, "lag"), (2, 0, "envelope"), (2, 1, "phase"),
                                      (2, 2, "frequency")):
@@ -640,6 +991,7 @@ def run(win, folder, splash=None):
             vb.scaleBy((8, 8))
             np.testing.assert_allclose(vb.viewRange(), field.plot.full)
         log("all seven heatmaps passed zoom bounds, live preview and full-resolution release")
+        check_field_pair()
         inspector.pages.button(1).click()
         assert field.overlay is None and not inspector.section.line.isVisible()
         log("linear, parabolic and hyperbolic Radon, fractional delay and instant attributes passed")
@@ -885,6 +1237,35 @@ def run(win, folder, splash=None):
         assert len({p.view._line.getXPos() for p in win.panels}) == 1
         assert all(np.allclose(p.view.viewRange(), views[0].viewRange()) for p in win.panels)
         capture("quad")
+        assert not win.chk_probe.isChecked() and not win.chk_highlight.isChecked()
+        assert not any(panel._selected for panel in win.panels)
+        before = win.active, [dict(ds.pos) for ds in win.datasets]
+        probe_view = win.panels[0].view
+        win._on_hover(0, 12, 94)
+        settle(65)
+        assert win.status.reading and len(win.status.reading.values) == 4
+        assert not any(hasattr(p, "_probe_target") for p in win.panels)
+        capture("quad-readings")
+        win.chk_highlight.click()
+        assert [i for i, p in enumerate(win.panels) if p._selected] == [win.active]
+        win.chk_probe.click()
+        move_mouse(probe_view, probe_view.image_rect().center())
+        settle(65)
+        reading = win.status.reading
+        assert reading and len(reading.values) == 4
+        for i, value, _ in reading.values:
+            assert value == win.datasets[i].vol.data[reading.indices]
+            if i != reading.source:
+                assert win.panels[i]._probe_target.isVisible()
+        assert before == (win.active, [ds.pos for ds in win.datasets])
+        capture("quad-probe")
+        win.chk_probe.click()
+        win.chk_highlight.click()
+        assert not any(p._selected or (hasattr(p, "_probe_target") and p._probe_target.isVisible())
+                       for p in win.panels)
+        probe_view.hover_left.emit()
+        assert win.status.reading is None
+        log("four raw amplitudes, linked marker positions and unchanged picks passed")
         log("four grid plot sizes", [(round(p.width()), round(p.height())) for p in plots])
         quad_geometry = win.geometry()
         assert grid.contentsRect() == grid.rect()
@@ -899,8 +1280,11 @@ def run(win, folder, splash=None):
             frames = []
             if win._window_anim_running():
                 win._layout_anim.valueChanged.connect(lambda _: frames.append(perf_counter()))
-            settle(style.MOTION["grid"] + 90)
-            assert win.work_host.layout().isEnabled()
+            deadline = perf_counter() + 3
+            while win._window_anim_running() and perf_counter() < deadline:
+                settle(16)
+            assert not win._window_anim_running() and win.work_host.layout().isEnabled()
+            settle(40)
             if len(frames) > 1:
                 intervals = np.diff(frames) * 1000
                 log("grid", grid.mode, "prepare ms", round((prepared-start)*1000, 1),
@@ -938,8 +1322,7 @@ def run(win, folder, splash=None):
         assert win._drag["intent"].order == (3, 1, 2, 0)
         win.grab().save(str(folder / "swap-quad.png"))
         win.docking.cancel()
-        settle(220)
-        assert win.docking.overlay is None
+        await_landing(win.size())
         win.open_analysis()
         four = win._analysis
         settle(300)
@@ -1222,9 +1605,8 @@ def run(win, folder, splash=None):
             settle(165)
             assert win._drag["intent"].preset == expected
             win._finish_drag(end)
-            settle(370)
+            await_landing(size)
             assert win._layout_key() == expected and root is win.work_tree
-            assert win.size() == size and win.docking.overlay is None
             verify_gl("move-"+name)
         win._toggle_content("right")
         settle()
@@ -1520,6 +1902,43 @@ def run(win, folder, splash=None):
         settle(400)
         assert chip.isVisible() and chip.isEnabled()
         log("four NPZ sections, disabled volume control, recent tree and mixed ranks passed")
+        win.clear_data()
+        settle(650)
+        win.btn_find.click()
+        finder = win.btn_find.popup
+        finder.query.setText("互相关时移")
+        settle(160)
+        assert finder.demo.isVisible()
+        finder.grab().save(str(folder / "try-delay.png"))
+        finder.help_button.click()
+        settle(160)
+        assert finder.notes.isVisible() and finder.notes.key == "correlation"
+        finder.grab().save(str(folder / "try-delay-guide.png"))
+        finder.demo.click()
+        settle(420)
+        inspector = win._analysis
+        await_result()
+        result = inspector.wavefield.result
+        np.testing.assert_array_equal(result.lags[result.best], 3)
+        inspector.grab().save(str(folder / "delay.png"))
+        inspector.wavefield.swap.click()
+        await_result()
+        result = inspector.wavefield.result
+        np.testing.assert_array_equal(result.lags[result.best], -3)
+        log("finder delayed example, +3 samples and swapped -3 samples passed")
+        win.btn_zero_offset.click()
+        await_result()
+        profile, meta = matrix(inspector)
+        shots = np.arange(win.vol.ns)
+        np.testing.assert_array_equal(profile, win.vol.data[shots, 2*shots, :].T)
+        assert meta["method"] == "spacing"
+        inspector.grab().save(str(folder / "zero-offset.png"))
+        write(inspector, folder / "zero-offset-section.png", "png")
+        inspector.zero_offset.rule.setCurrentIndex(0)
+        await_result()
+        np.testing.assert_array_equal(matrix(inspector)[0], win.vol.data[shots, shots, :].T)
+        inspector.close()
+        log("zero-offset extraction, spacing and same-index traces passed")
         log("PASS")
         app.exit(0)
     except BaseException:

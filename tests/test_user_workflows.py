@@ -376,8 +376,10 @@ class WorkflowTests(unittest.TestCase):
                           dx=10*multiplier, ds=20*multiplier, with_coords=True)
             # Force the materialized reader so Windows permits replacement of this file.
             with segyio.open(str(dest), "r+", ignore_geometry=True) as stream:
-                stream.header[0][segyio.TraceField.TraceNumber] = 2
-                stream.header[1][segyio.TraceField.TraceNumber] = 1
+                # Change physical record order, keeping coordinates with their
+                # trace numbers. Swapping labels alone creates a nonuniform grid.
+                first, second = dict(stream.header[0]), dict(stream.header[1])
+                stream.header[0], stream.header[1] = second, first
         self.assertTrue(w._import_paths([str(path)]))
         d = self.inspector()
         w.spin_dx.setValue(15)

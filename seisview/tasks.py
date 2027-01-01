@@ -55,8 +55,9 @@ class LatestTask(QtCore.QObject):
 
     finished = QtCore.Signal(object)
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, thread_name=None):
         super().__init__(parent)
+        self._thread_name = thread_name
         self.finished.connect(self._finish, QtCore.Qt.QueuedConnection)
         self._context = self._publish = self._waiting = None
 
@@ -83,7 +84,12 @@ class LatestTask(QtCore.QObject):
             except RuntimeError:
                 pass  # The window has been destroyed.
 
-        QtCore.QThreadPool.globalInstance().start(run)
+        if self._thread_name:
+            # First-time native module imports can require one continuous
+            # Python thread state, distinct from Qt's recycled callbacks.
+            threading.Thread(target=run, name=self._thread_name, daemon=False).start()
+        else:
+            QtCore.QThreadPool.globalInstance().start(run)
 
     @QtCore.Slot(object)
     def _finish(self, result):

@@ -77,6 +77,7 @@ from .dataset_service import DatasetService, restore_sources
 from .docking import DockingController
 from .display_pipeline import DisplayPipeline
 from .workspace_render import WorkspaceRenderer
+from .workspace_probe import SectionProbe, amplitude
 from .volume_faces import VolumeFaces
 from .playback import Playback
 from .layout_config import CAPSULE_KEY
@@ -90,7 +91,7 @@ from .view2d import SlicePanel
 from .view_trace import TraceView
 from .volume import (SLICE_LABELS, SeisVolume, can_render_face, compare_plan,
                      compare_refusal, compare_summary, volume_rank)
-from .workspace import Workspace, WorkspaceStatus, pane_header
+from .workspace import CompactReading, Workspace, WorkspaceStatus, pane_header
 from .widgets import (ActionButton, FoldCard, ImportIntentDialog,
                       PanelCapsule, ValueLabel, WheelSafeSpinBox, make_panel)
 
@@ -130,6 +131,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.src_path = ""                  # 变量表里当前列出的文件
         self.pipeline = DisplayPipeline()   # 色标、AGC、缓存与统计
         self.renderer = WorkspaceRenderer(self)
+        self.probe = SectionProbe(self)
         self.playback = Playback(self)
         self.dataset_service = DatasetService(self)
         self._export_service = None
@@ -137,6 +139,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_analysis = None
         self._analysis_loader = None
         self._open_when_ready = False
+        self._requested_tool = None
+        self._requested_example = False
         self._prepare_analysis = QtCore.QTimer(self, singleShot=True)
         self._prepare_analysis.timeout.connect(self._prepare_analysis_step)
         self.workspace_state = WorkspaceState(    # 分屏布局与面板停靠状态
@@ -462,8 +466,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.resize(*self.DESIRED_SIZE)
             return
         avail = screen.availableGeometry()
-        w = min(self.DESIRED_SIZE[0], max(640, int(avail.width() * 0.92)))
-        h = min(self.DESIRED_SIZE[1], max(480, int(avail.height() * 0.92)))
+        w, h = self._size_for_screen(avail)
         # 最小尺寸也不能超过屏幕，否则照样缩不进屏幕里
         self.setMinimumSize(min(self.MIN_SIZE[0], w), min(self.MIN_SIZE[1], h))
         self._auto_resize_depth += 1
@@ -485,10 +488,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _screen_changed(self, screen):
         if screen and self.isVisible() and not (self.isMaximized() or self.isFullScreen()):
-            bounds = screen.availableGeometry()
-            frame = self.frameGeometry()
-            if frame.width() > bounds.width() or frame.height() > bounds.height():
-                self._ensure_on_screen()
+            self._ensure_on_screen()
 
     def _first_layout(self) -> None:
         """窗口真正显示之后再来一遍：此时 splitter 的尺寸才是真实像素，
@@ -512,10 +512,12 @@ class MainWindow(QtWidgets.QMainWindow):
         screen = self.screen() or gui.primaryScreen()
         if screen is None:
             return self.DESIRED_SIZE
-        avail = screen.availableGeometry()
-        w = min(self.DESIRED_SIZE[0], max(640, int(avail.width() * 0.92)))
-        h = min(self.DESIRED_SIZE[1], max(480, int(avail.height() * 0.92)))
-        return (w, h)
+        return self._size_for_screen(screen.availableGeometry())
+
+    def _size_for_screen(self, avail):
+        # Reserve the window frame even on short high-DPI laptop screens.
+        return (min(self.DESIRED_SIZE[0], max(320, int(avail.width() * .92))),
+                min(self.DESIRED_SIZE[1], max(240, int(avail.height() * .92))))
 
     def _ensure_on_screen(self) -> None:
         """把整个窗口（含标题栏与边框）校正到当前屏幕的可用区域内。"""
@@ -528,10 +530,13 @@ class MainWindow(QtWidgets.QMainWindow):
         tm = geo.top() - frame.top()            # 标题栏高
         rm = frame.right() - geo.right()        # 右边框宽
         bm = frame.bottom() - geo.bottom()      # 下边框高
-        w = min(geo.width(), max(320, avail.width() - lm - rm))
-        h = min(geo.height(), max(240, avail.height() - tm - bm))
+        max_w = max(320, avail.width() - lm - rm)
+        max_h = max(240, avail.height() - tm - bm)
+        w, h = min(geo.width(), max_w), min(geo.height(), max_h)
         self._auto_resize_depth += 1
         try:
+            self.setMinimumSize(min(self.MIN_SIZE[0], max_w),
+                                min(self.MIN_SIZE[1], max_h, max(240, avail.height()-40)))
             self.setGeometry(
                 max(avail.left() + lm, min(geo.left(), avail.right() + 1 - w - rm)),
                 max(avail.top() + tm, min(geo.top(), avail.bottom() + 1 - h - bm)),
@@ -681,10 +686,12 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(14, 10, 12, 10)
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
+        row.setSpacing(8)
 
         bar.setObjectName("Chrome")
-        title = QtWidgets.QLabel("SeisView")
+        from .identity import WaveMark
+        row.addWidget(WaveMark())
+        title = self.brand_label = QtWidgets.QLabel("SeisView")
         title.setObjectName("Title")
         row.addWidget(title)
         self.version_label = ActionButton(f"v{__version__}")
@@ -694,7 +701,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.version_label.setToolTip("关于 SeisView · 更新日志与检查更新")
         self.version_label.clicked.connect(lambda: show_about(self))
         row.addWidget(self.version_label, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-        row.addSpacing(10)
+        row.addSpacing(4)
 
         self.file_label = SourceTitle("")
         self.file_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
@@ -703,6 +710,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.file_label.setObjectName("SourceName")
         row.addWidget(self.file_label, 1)
 
+        from .tool_finder import FinderButton
+        self.btn_find = FinderButton(self)
+        row.addWidget(self.btn_find)
         self.btn_open = open_button(self)
 
         # 「最近」：下拉菜单里是最近打开过的文件；会话恢复的开关也放在这个菜单底部
@@ -756,6 +766,14 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.btn_export)
         lay.addLayout(row)
         return bar
+
+    def _fit_topbar(self):
+        # Preserve room for the active file at narrow widths. The wave mark
+        # remains visible if a wide fallback font leaves no space for the name.
+        empty = not self.datasets
+        self.btn_find.fit_width(self.width())
+        self.version_label.setVisible(empty or self.width() >= 810)
+        self.brand_label.setVisible(empty or self.width() >= 650 + self.brand_label.sizeHint().width())
 
     # ------------------------------------------------------------ 左侧控制
     # 分组顺序 = 使用链路：拿到数据 → 决定切哪一刀 → 决定怎么画 → 决定怎么比。
@@ -927,6 +945,8 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setSpacing(6)
         self.slice_header, self.slice_head, self.slice_title = pane_header(
             "剖面", handle=True)
+        self.slice_title.setToolTip("点击选道，拖动平移，滚轮缩放，双击复位。\n"
+                                    "同步时悬停查看同网格的原始振幅。按 Ctrl+C 复制索引和原值。")
         lay.addWidget(self.slice_header)
         self.slice_frame = wrap
 
@@ -959,9 +979,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.target_index.setAccelerated(True)
         self.target_index.valueChanged.connect(self._edit_target)
         self.trace_head.insertWidget(2, self.target_index)
-        self.trace_info = ValueLabel("—")
-        self.trace_info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.trace_info.setMinimumWidth(0)
+        self.trace_info = CompactReading()
+        self.trace_info.setObjectName("Value")
+        self.trace_info.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.trace_head.addWidget(self.trace_info, 2)
         # 紧凑图例：只有对比模式才出现，小色条 + 数据序号，替代屏上那块大图例
         self.trace_legend = QtWidgets.QWidget()
@@ -981,6 +1001,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lay2.addWidget(self.trace_view, 1)
         th.addWidget(wrap2)
         self.trace_frame = wrap2
+        self.trace_frame.installEventFilter(self)
         self.trace_holder = holder
 
     # ------------------------------------------------ 内容面板显隐 + 布局预设
@@ -1072,6 +1093,7 @@ class MainWindow(QtWidgets.QMainWindow):
         非换构图动画）才更新 ``_user_size``；换构图只在这个锚点放不下时才扩容。
         """
         super().resizeEvent(ev)
+        self._fit_topbar()
         if (self._auto_resize_depth == 0
                 and getattr(self, "_place_done", False)
                 and not self._window_anim_running()
@@ -1115,12 +1137,29 @@ class MainWindow(QtWidgets.QMainWindow):
                               QtWidgets.QComboBox)):
             super().keyPressEvent(ev)
             return
+        if ev.matches(QtGui.QKeySequence.Copy) and not ev.isAutoRepeat():
+            text = self.probe.copy_text()
+            if text:
+                QtWidgets.QApplication.clipboard().setText(text)
+                self.status.notify("已复制采样位置与原始振幅，可直接粘贴到表格。", 1400)
+                ev.accept()
+                return
         if (ev.key() == QtCore.Qt.Key_Z and mod == QtCore.Qt.ControlModifier
                 and self._cleared and not self.datasets):
             self.restore_cleared()
             return
         if mod == QtCore.Qt.KeyboardModifier.NoModifier:
             key = ev.key()
+            if self.datasets and self.btn_play.isVisible() and not (self._import_busy or self._restoring):
+                if key == QtCore.Qt.Key_Space:
+                    if not ev.isAutoRepeat():
+                        self._toggle_play()
+                    ev.accept()
+                    return
+                if key in (QtCore.Qt.Key_PageUp, QtCore.Qt.Key_PageDown):
+                    self._step(-1 if key == QtCore.Qt.Key_PageUp else 1)
+                    ev.accept()
+                    return
             if key in (QtCore.Qt.Key.Key_1, QtCore.Qt.Key.Key_2, QtCore.Qt.Key.Key_3):
                 # ① 单道 ② 剖面 ③ 三维（按维度 1 → 2 → 3，与胶囊一致）
                 self._focus_panel(("trace", "slice", "right")[key - QtCore.Qt.Key.Key_1])
@@ -1225,6 +1264,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.right_wrap = wrap
         hh.addWidget(wrap)
 
+    def _workspace_busy(self):
+        """Let interaction and visible transitions finish before warming hidden UI."""
+        return bool(self._import_busy or self._restoring or self._timer.isActive()
+                    or self.playback.requested is not None or self.tools.seek_timer.isActive()
+                    or self._window_anim_running() or self._layout_animating() or self._left_animating
+                    or self._group_anim is not None or any(c.in_motion() for c in self.cards.values())
+                    or self.isMinimized() or QtWidgets.QApplication.activeModalWidget()
+                    or QtWidgets.QApplication.mouseButtons())
+
     def _warm_gl(self):
         if not self._gl_ready:
             self._prepare_gl()
@@ -1233,10 +1281,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 or not self.section_grid.quad or self._content_shown["right"]
                 or "right" not in self._available_panels() or not self.isVisible()):
             return
-        if (self._import_busy or self._restoring or self._timer.isActive() or self.playback.requested is not None
-                or self._window_anim_running() or self._layout_animating() or self._left_animating
-                or self.isMinimized() or QtWidgets.QApplication.activeModalWidget()
-                or QtWidgets.QApplication.mouseButtons() or self.tools.seek_timer.isActive()):
+        if self._workspace_busy():
             self._gl_warmup.start(350)
             return
         # A QOpenGLWidget and its context must stay on the GUI thread.
@@ -1553,6 +1598,15 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.docking._swap_panel_order(*args, **kwargs)
 
     def eventFilter(self, obj, ev) -> bool:            # noqa: N802 （Qt 接口名）
+        if ev.type() == QtCore.QEvent.Resize and obj is self.trace_header:
+            self._fit_trace_legend()
+        elif ev.type() == QtCore.QEvent.Resize and obj is self.trace_frame:
+            layout = obj.layout()
+            tight = ev.size().height() < 125
+            if tight != (layout.spacing() == 2):
+                pad = 4 if tight else 8
+                layout.setContentsMargins(8, pad, 8, pad)
+                layout.setSpacing(2 if tight else 6)
         return self.docking.event_filter(obj, ev)
 
     # ============================================================ 侧栏/主题（转发）
@@ -1700,24 +1754,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def prepare_numerics(self):
         """Load SciPy after the first paint, independent of the GL and UI tasks."""
-        self._analysis_loader = tasks.LatestTask(self)
+        if self._analysis_loader is not None:
+            return
+        # On Windows the first FFT could fault when the Qt worker that
+        # imported SciPy was reused. Initialise the backend on a one-shot
+        # Python thread and keep all subsequent computations in the pool.
+        self._analysis_loader = tasks.LatestTask(self, thread_name="seisview-numerics")
 
         def load(check):
             check()
             from . import analysis
+            check()
+            analysis.fft.rfft(np.zeros(8))
             return analysis
 
         def loaded(result):
             loader, self._analysis_loader = self._analysis_loader, None
             loader.deleteLater()
             requested, self._open_when_ready = self._open_when_ready, False
+            tool, self._requested_tool = self._requested_tool, None
+            example, self._requested_example = self._requested_example, False
             if isinstance(result, Exception):
                 _LOG.warning("分析模块预加载失败: %s", result)
                 if requested:
                     self.status.notify("分析模块加载失败，请重试。")
+            elif requested and example:
+                if self.isVisible() and not self.datasets:
+                    self.open_section_tool(tool, sample=True)
             elif self.datasets and self.isVisible():
                 if requested:
-                    self.open_analysis()
+                    self.open_analysis(tool=tool)
                 elif self._analysis is None:
                     self._prepare_analysis.start(160)
 
@@ -1728,11 +1794,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if self._analysis is not None or not self.datasets or not self.isVisible():
             return
-        if not immediate and (self._import_busy or self._restoring or self._timer.isActive()
-                              or self._window_anim_running() or self._layout_animating() or self._left_animating
-                              or self.playback.requested is not None or self.tools.seek_timer.isActive()
-                              or self.isMinimized() or QtWidgets.QApplication.activeModalWidget()
-                              or QtWidgets.QApplication.mouseButtons()):
+        if not immediate and self._workspace_busy():
             self._prepare_analysis.start(200)
             return
         if self._pending_analysis is None:
@@ -1760,6 +1822,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _drop_analysis(self):
         self._open_when_ready = False
+        self._requested_tool = None
+        self._requested_example = False
         self._prepare_analysis.stop()
         if self._pending_analysis is not None:
             self._pending_analysis.cancel_preparation()
@@ -1773,14 +1837,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self._analysis.deleteLater()
             self._analysis = None
 
-    def open_analysis(self):
+    def open_velocity(self, inspector=None, *, sample=False):
+        return self.open_section_tool("velocity", inspector, sample=sample)
+
+    def _defer_analysis(self, tool, sample=False):
+        if self._analysis_loader is None:
+            return False
+        self._open_when_ready = True
+        self._requested_tool = tool
+        self._requested_example = sample
+        self.status.notify("正在准备分析模块…")
+        return True
+
+    def open_section_tool(self, key, inspector=None, *, sample=False):
+        if self._import_busy or self._restoring or self._drag:
+            return
+        if inspector is None and self._defer_analysis(key, sample):
+            return
+        from .section_tools import open_tool
+        if key == "velocity":
+            from .velocity_dialog import create_velocity as factory
+        elif key == "migration":
+            from .migration_dialog import MigrationDialog as factory
+        elif key == "shearlet":
+            from .shearlet_dialog import ShearletDialog as factory
+        else:
+            raise KeyError(key)
+        return open_tool(self, key, factory, inspector, sample=sample)
+
+    def open_analysis(self, *, tool=None):
+        from .tool_catalog import SECTION_TOOLS
         if not self.datasets or self._import_busy or self._restoring:
             return
+        if tool in SECTION_TOOLS:
+            return self.open_section_tool(tool)
         self.tools.flush_seek()
         self._stop()
-        if self._analysis_loader is not None:
-            self._open_when_ready = True
-            self.status.notify("正在准备分析模块…")
+        if self._defer_analysis(tool):
             return
         self._warm_analysis()
         dialog = self._analysis
@@ -1792,6 +1885,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if not dialog.parked:
                 dialog.bind_sources()
             dialog.show()
+        if tool:
+            if tool == "zero_offset":
+                with QtCore.QSignalBlocker(dialog.source):
+                    dialog.source.setCurrentIndex(self.active)
+            dialog.navigate_to(tool)
         dialog.raise_()
         dialog.activateWindow()
 
@@ -1957,6 +2055,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.gain.set_range(10, 250, 100)
         self.chk_norm.setChecked(False)
         self.chk_sync.setChecked(True)
+        self.chk_probe.setChecked(False)
+        self.chk_highlight.setChecked(False)
         self.chk_common.setChecked(False)
         self.speed_combo.setCurrentIndex(1)
         self.chk_loop.setChecked(True)
@@ -2261,7 +2361,7 @@ class MainWindow(QtWidgets.QMainWindow):
             swatch.setPixmap(view2d.line_swatch_pixmap(style_pair, 18, 10))
             lay.addWidget(swatch)
             ds = self.datasets[k]
-            name = QtWidgets.QLabel()
+            name = CompactReading(str(k+1))
             name.setTextFormat(QtCore.Qt.PlainText)
             if limits[k]:
                 name.setToolTip(ds.hint)
@@ -2275,6 +2375,19 @@ class MainWindow(QtWidgets.QMainWindow):
             name.setStyleSheet(f"color: {style_pair[0]}; font-size: 11px;")
             lay.addWidget(name)
         self.trace_legend.setVisible(True)
+        self._fit_trace_legend()
+
+    def _fit_trace_legend(self):
+        if self.trace_legend.isHidden():
+            return
+        # Keep the peak and index legible by switching all legend entries to
+        # numbered swatches together. Don't rebuild the row on every resize.
+        pad = getattr(self, "_head_pads", {}).get("trace")
+        width = self.trace_header.width() - (pad.sizeHint().width() if pad else 0)
+        need = self._trace_legend_lay.sizeHint().width() + 350
+        target = self._trace_legend_lay.minimumSize().width() if width < need else 16777215
+        if self.trace_legend.maximumWidth() != target:
+            self.trace_legend.setMaximumWidth(target)
 
     def _edit_target(self, value):
         if self.datasets:
@@ -2299,8 +2412,7 @@ class MainWindow(QtWidgets.QMainWindow):
         traces, peaks, (s, r) = self._traces(settings)
         self.trace_view.set_traces(traces)
         unknown = any(not calibration.step(ds.vol, "time") for ds in self.datasets)
-        self.trace_view.plot.setLabel("bottom", "采样点 T" if unknown else "时间 T (s)",
-                                      color=style.TEXT_DIM)
+        self.trace_view.set_time_axis(not unknown)
         self.renderer.trace_key = key
         label = "归一化" if self.chk_norm.isChecked() else "原幅"
         peak = f"{peaks[self.active]:.3g}" if np.isfinite(traces[self.active][1]).any() else "无有效值"
@@ -2313,8 +2425,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.target_index.setPrefix("R  " if axis == "recv" else "S  ")
                 self.target_index.setAccessibleName("检波点索引" if axis == "recv" else "炮点索引")
                 self.target_index.setValue(r if axis == "recv" else s)
+        self.trace_info.short = f"峰值 {peak}"
         self.trace_info.setText(f"{label}   峰值 {peak}")
-        self.trace_info.setToolTip(f"S={s}　R={r}")
+        self.trace_info.setToolTip(f"S={s}　R={r}　{self.trace_info.text()}")
 
     def _update_slice_info(self) -> None:
         """索引已有独立输入框，补充选中道的位置。"""
@@ -2329,9 +2442,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slice_info.setVisible(self.mode == "time")
         self.slice_info.setText(f"目标道 S = {ds.pos['shot']}  R = {ds.pos['recv']}")
 
+    def _sync_section_highlight(self) -> None:
+        enabled = len(self.datasets) > 1 and self.chk_highlight.isChecked()
+        for k, panel in enumerate(self.panels):
+            panel.set_selected(enabled and k == self.active)
+
     def _sync_controls(self) -> None:
         """让左侧各控件与**当前数据**的状态对齐（全部屏蔽信号，避免循环触发）。"""
         self._update_slice_info()
+        self._sync_section_highlight()
+        from .zero_offset import available
+        self.btn_zero_offset.setVisible(bool(self.datasets) and available(self.vol))
         if not self.datasets:
             return
         vol = self.vol
@@ -2390,6 +2511,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_sync.setEnabled(n > 1)
         self.btn_add.setEnabled(n + len(self.recovery.items) < MAX_DATASETS)
         self.chk_sync.setVisible(n > 1)
+        self.chk_probe.setVisible(n > 1)
+        self.chk_highlight.setVisible(n > 1)
         self.chk_common.setVisible(n > 1 and self.chk_sync.isChecked()
                                    and len(set(self._moving_lengths())) > 1)
         self.btn_add.setText("＋ 添加对比数据" if n == 1 else "＋ 添加数据")
@@ -2565,10 +2688,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playback.move(value)
 
     def _step(self, delta: int) -> None:
-        if not self.datasets:
-            return
-        n = self._navigation_count()
-        self._on_slice_index((self._shown_pos(self.mode) + delta) % n)
+        self.playback.step(delta)
 
     def _sync_scale_origins(self):
         v = self.vol
@@ -2911,10 +3031,16 @@ class MainWindow(QtWidgets.QMainWindow):
         r = ds.pos["recv"] if mode == "recv" else col
         t = ds.pos["time"] if mode == "time" else row
         raw = vol.data[s, r, t] if 0 <= s < vol.ns and 0 <= r < vol.nr and 0 <= t < vol.nt else np.nan
-        amp = f"{raw:+.6g}" if np.isfinite(raw) else "缺失 / 无效"
-        if np.isfinite(raw) and 0 < abs(raw) < .01:
-            amp = f"{raw:+.5e}"
-        self.panels[k].set_hover(f"{left}\n{right}\n原值  {amp}")
+        amp = amplitude(raw) if np.isfinite(raw) else "缺失 / 无效"
+        panel = self.panels[k]
+        area = panel.view.image_rect()
+        compact = ((area.height() < 135 or area.width() < 160)
+                   and self.status.can_show_coordinates())
+        coords = f"{left}    {right}" if compact else ""
+        if self.probe.move(k, (s, r, t), coords):
+            panel.reset_hover()
+        else:
+            panel.set_hover(f"{left}\n{right}\n原值  {amp}")
 
     def _focus_face(self, key: str) -> None:
         """切到某个面的切片模式，并把三维相机转到正视该面的方位。"""
@@ -2931,13 +3057,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._show_live_workspace()
             self.tools.flush_seek()
             self._timer.start(int(self.speed_combo.currentData()))
-            self.btn_play.setText("暂停")
+            self.tools.show_play_state(True)
 
     def _stop(self) -> None:
         self.docking.paused = False
         self._timer.stop()
         self.playback.cancel()
-        self.btn_play.setText("播放")
+        if self.btn_play.text() != "播放":
+            self.tools.show_play_state(False)
 
     def _on_speed(self) -> None:
         """播放中改速度立刻生效。
@@ -2959,9 +3086,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if ev.mimeData().hasUrls() and any(
                 self._is_supported(u.toLocalFile()) for u in ev.mimeData().urls()):
+            if self.slice_empty.isVisible():
+                self.slice_empty.highlight_drop(True)
             ev.acceptProposedAction()
         else:
             ev.ignore()
+
+    def dragLeaveEvent(self, ev) -> None:
+        self.slice_empty.highlight_drop(False)
+        super().dragLeaveEvent(ev)
 
     def dragMoveEvent(self, ev) -> None:                # noqa: N802 （Qt 接口名）
         if ev.mimeData().hasUrls() and not self._import_busy:
@@ -2978,6 +3111,7 @@ class MainWindow(QtWidgets.QMainWindow):
         表现就是"连资源管理器窗口都拖不动了"。``singleShot(0)`` 让 dropEvent 先返回，
         拖放循环彻底结束，再开始读文件 / 弹框。
         """
+        self.slice_empty.highlight_drop(False)
         if self._import_busy:
             ev.ignore()
             return
@@ -2986,7 +3120,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not paths:
             return                      # 不支持的类型：保持原有的"静默忽略"，不弹意图框
         ev.acceptProposedAction()
-        QtCore.QTimer.singleShot(0, lambda items=list(paths): self._import_paths(items))
+        QtCore.QTimer.singleShot(0, self, lambda items=list(paths): self._import_paths(items))
 
     def open_selections(self, paths, specs):
         """Restore an explicit new-window handoff without a second axis prompt."""
@@ -3500,6 +3634,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                  scales=calibration.values(ds.vol),
                                  scale_sources=calibration.origins(ds.vol),
                                  scale_roles=tuple(ds.vol.meta.get("source_roles", ())),
+                                 component=ds.vol.meta.get("complex_component", ""),
                                  fingerprint=ds.vol.meta.get("file_version", ""))
                    for ds in self.datasets]
         state = self.recovery.snapshot(entries, self.active, display_state(self))

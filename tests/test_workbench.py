@@ -163,6 +163,22 @@ class WorkspaceChecks(unittest.TestCase):
         for view in dlg.views:
             np.testing.assert_allclose(view.viewRange(), [[0, 64], [0, 128]])
 
+    def test_difference_requires_explicit_index_comparison_for_shifted_origins(self):
+        dlg = self._compare_three()
+        a, b, c = self.win.datasets
+        a.vol.meta["delay_ms"], b.vol.meta["delay_ms"], c.vol.meta["delay_ms"] = 100, 0, 20
+        dlg._select()
+        self.assertIsNone(dlg.delta)
+        self.assertIn("起始时间", dlg.reason.text())
+        dlg.index_button.click()
+        np.testing.assert_equal(dlg.delta, 2)
+        dlg.minuend.setCurrentIndex(2)
+        self.assertIsNone(dlg.delta)
+        c.vol.dt *= 2
+        dlg._select()
+        self.assertTrue(dlg.index_button.isHidden())
+        self.assertIsNone(dlg.delta)
+
     def test_slice_alignment_changes_only_selected_pair(self):
         w = self.win
         dlg = self._compare_three()

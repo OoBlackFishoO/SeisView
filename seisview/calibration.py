@@ -154,6 +154,8 @@ def share_missing(volumes, coordinates=Coordinates()):
                     continue
                 if sources[i] == "reference" and v.meta.get("header_scales", (None,)*3)[i] is not None:
                     continue
+                if field in v.meta.get("uncertain_axes", ()):
+                    continue  # A peer cannot establish a uniform pitch on an irregular line.
                 if ambiguous:
                     new, source = DEFAULTS[i], "unknown"
                 elif value is not None:
@@ -237,6 +239,21 @@ def summary(vol):
         return text
     info = [f"{vol.ns} 炮 × {vol.nr} 道 × {vol.nt} 采样"]
     info.append("　".join(descriptions(vol)))
+    notes = []
+    if vol.meta.get("feet"):
+        notes.append("英尺已换算为米")
+    if vol.meta.get("linear") is False:
+        notes.append("非长度坐标")
+    elif set(vol.meta.get("uncertain_axes", ())) & {"dx","ds"}:
+        notes.append("采集间距不规则，请核对标尺")
+    if vol.meta.get("dt_conflict"):
+        notes.append("文件采样间隔有冲突，请核对")
+    if vol.meta.get("varying_delay"):
+        notes.append("各道起始时间不同")
+    elif vol.meta.get("delay_ms"):
+        notes.append(f"起点 {vol.meta['delay_ms']:g} ms · 图中时间为相对值")
+    if notes:
+        info.append("　".join(notes))
     return "\n".join(info)
 
 

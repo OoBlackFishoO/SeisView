@@ -69,6 +69,7 @@ class ResultTable(QtWidgets.QTableWidget):
     def __init__(self):
         super().__init__()
         self.export_rows = []
+        self._last_display = None
         self.setHorizontalHeader(StatisticsHeader(Qt.Horizontal, self))
         self.verticalHeader().hide()
         self.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
@@ -79,7 +80,12 @@ class ResultTable(QtWidgets.QTableWidget):
         self.horizontalHeader().setMinimumSectionSize(64)
         self.setAlternatingRowColors(True)
 
+    def restyle(self):
+        if self._last_display is not None:
+            self.display(*self._last_display)
+
     def display(self, headers, data, indices, ref, hints):
+        self._last_display = headers, data, indices, ref, hints
         keys = list(dict.fromkeys(k for column in data for k in column))
         # Keep row selection and scroll position as the ROI moves.
         if self.columnCount() != len(headers):

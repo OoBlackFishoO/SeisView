@@ -9,6 +9,10 @@ import numpy as np
 
 from . import style
 
+# The centre of signed palettes is almost white. Preserve a distinct grey
+# for excluded samples on screen and paper, including phase differences.
+GATED_COLOR = GAIN_GAP = "#C3C9CD"
+
 # 非有限值（NaN / Inf）不画成"某个取值"，而是留成一个**洞**：面板底色 + 全透明。
 # 2D 下透出背景，3D 贴图若不混合也与背景同色，两种情况都不会跟真实取值混淆
 # —— 尤其不会像"取色标的 0 值"那样，和真正的零振幅数据分不开。
@@ -22,10 +26,24 @@ def missing_rgba() -> tuple[int, int, int, int]:
 # ==================================================================== colormap
 # 用锚点插值定义，避免依赖 matplotlib。
 PHASE_COLORS = ("#444390", "#226eaa", "#1dab9e", "#f4da60", "#ea7c45", "#a23e6f", "#444390")
+# Phase differences have a neutral zero, with blue for negative and warm
+# tones for positive shifts. The two half-turns are the same direction.
+_PHASE_DELTA = ("#482568", "#3456a4", "#2687c1", "#8ecfe1", "#fffefd",
+                "#fcb584", "#df6747", "#a7375b", "#482568")
 
 _ANCHORS: dict[str, list[tuple[float, tuple[float, float, float]]]] = {
     "phase": [(i/6, tuple(v/255 for v in bytes.fromhex(c[1:]))) for i, c in enumerate(PHASE_COLORS)],
+    "phase_delta": [(i/8, tuple(v/255 for v in bytes.fromhex(c[1:]))) for i, c in enumerate(_PHASE_DELTA)],
     "gray": [(0.0, (0, 0, 0)), (1.0, (1, 1, 1))],
+    # Signed changes. A neutral midpoint separates negative blue from positive
+    # coral without confusing the extremes with the section's red/blue peaks.
+    "balance": [
+        (0.00, (0.11, 0.24, 0.46)),
+        (0.25, (0.34, 0.64, 0.78)),
+        (0.50, (0.93, 0.94, 0.92)),
+        (0.75, (0.93, 0.56, 0.43)),
+        (1.00, (0.61, 0.14, 0.22)),
+    ],
     "seismic": [
         (0.00, (0.0, 0.0, 0.30)),
         (0.25, (0.0, 0.0, 1.00)),

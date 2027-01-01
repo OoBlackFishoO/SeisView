@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 
-from . import analysis, calibration, style, tasks
+from . import __version__, analysis, calibration, style, tasks
 from .analysis_png import PNG_KINDS, save_image, write_png
 from .safe_write import staged
 
@@ -51,13 +51,16 @@ def plot_file(path, plots, titles):
 def _completed_field(d):
     panel = d.wavefield
     if (panel.result is None or panel.pending or panel.previewing or d._scrubbing
-            or d._ready_generation != d.generation or d._drawn != d.index.value()):
+            or d._ready_generation != d.generation or d._drawn != d.index.value()
+            or d.pair.field_active != (panel.comparison is not None)):
         raise ValueError("请等待当前切片的完整分析结果。")
     return panel
 
 
 def matrix(d):
     from .analysis_dialog import DIFFERENCE
+    if d.pair.active:
+        _validate(d)
     data, meta = _matrix(d)
     vol = d.difference.sources[d.difference.indices[0]].vol if d.page == DIFFERENCE else d.vol
     if "preset" in calibration.origins(vol):
@@ -96,9 +99,11 @@ def _component_matrix(d, *, bands=False):
 
 
 def _matrix(d):
-    from .analysis_dialog import DIFFERENCE, FK, FX, BANDS, WAVEFIELD, DIAGNOSTIC
+    from .analysis_dialog import DIFFERENCE, FK, FX, BANDS, WAVEFIELD, DIAGNOSTIC, ZERO_OFFSET
     if not d.result_current():
         raise ValueError("请等待当前切片和标尺的完整分析结果。")
+    if d.page == ZERO_OFFSET:
+        return d.zero_offset.matrix()
     if d.page == DIAGNOSTIC:
         from .diagnostic_panel import SHOTS
         p = d.diagnostic
@@ -131,6 +136,18 @@ def _matrix(d):
                     selection_xy_inclusive=list(map(int, d.selection)), sampling_ms=p.dt_ms,
                     spacing_m=calibration.axes(d.vol, d.mode)[0], y=p.y.tolist(), x=p.x.tolist(),
                     y_unit="ms" if p.dt_ms else "sample")
+        if p.comparison:
+            meta.update(target=d.names[d.pair.indices[1]], comparison="B - A",
+                        reference_is="A", target_is="B", common_display_limits=list(p.comparison_scale(0)[0]),
+                        display_limits=list(p.comparison_scale(2)[0]))
+            if p.attributes:
+                meta.update(validity="finite in both fields after independent trace gating",
+                            missing_traces_definition="no jointly valid sample in selected gate")
+                if p.comparison.phase:
+                    meta.update(comparison="wrapped B - A", wrap_degrees=[-180, 180],
+                                half_turn="retain sign of unwrapped difference")
+            else:
+                meta.update(value_unit="amplitude", quantity="signed stack difference", normalization="none")
         if p.attributes:
             units = {"envelope": "amplitude", "phase": "degree",
                      "frequency": "Hz" if p.dt_ms else "cycles/sample"}
@@ -163,7 +180,8 @@ def _matrix(d):
             else:
                 meta.update(kind="hyperbolic_radon", axes=["tau", "velocity"], x_unit="m/s",
                             trajectory="t_ms = hypot(tau_ms, 1000*(index-apex_index)*spacing_m/velocity)",
-                            time_origin_ms=0)
+                            time_origin_ms=result.origin_samples * (p.dt_ms or 1.),
+                            tau_basis="recording delay" if result.origin_samples else "first sample")
                 if p.reference:
                     meta.update(reference_only=True, assumed_spacing_m=p.reference[0],
                                 assumed_sampling_ms=p.reference[1]*1000,
@@ -182,6 +200,11 @@ def _matrix(d):
         ds = p.sources[i]
         dx, dy = calibration.axes(ds.vol, ds.mode)
         return p.delta, dict(kind="difference", operation="minuend - reference",
+                             alignment="index", origin_warning=p.origin_note,
+                             header_check="all trace coordinates and timing" if all(
+                                 p.sources[n].vol.meta.get("coordinate_digest") for n in (i, j)) else "partial",
+                             origins=[{k: p.sources[n].vol.meta.get(k) for k in
+                                       ("grid_origin", "delay_ms", "varying_delay")} for n in (i, j)],
                              minuend=d.names[j], reference=d.names[i], mode=ds.mode,
                              position=p.position, axes=list(reversed(p.axes)),
                              sampling_yx=[dy or 1, dx or 1],
@@ -200,16 +223,29 @@ def _matrix(d):
                 frequency=spec.freq.tolist(), frequency_unit=unit,
                 x=spec.x.tolist(), x_unit=xunit or "sample", x_label=axis,
                 dt=d.dt, dt_unit="s" if unit=="Hz" else "sample",
-                dx=dx or 1, dx_unit="m" if dx else "index",
-                value_unit="dB", normalization="20 log10(amplitude / reference_peak)",
-                peak=spec.peak, reference_peak=max(item.peak for item in d.spectrum.samples),
-                floor_db_relative_to_local_peak=-120, sources=[d.names[k] for k in d.regions])
+                dx=dx or 1, dx_unit="m" if dx else "index", sources=[d.names[k] for k in d.regions])
+    if d.pair.active:
+        pair = d.pair.result
+        a, b = pair.indices
+        meta.update(comparison=pair.operation, value_unit="dB" if pair.operation == "gain" else "amplitude",
+                    reference=d.names[a], target=d.names[b], common_peak=pair.peak,
+                    formula=pair.formula, normalization="none", valid_bins=pair.valid,
+                    display_limits={name: d.pair.scale(pair, i)[0]
+                                    for i, name in enumerate(("A", "B", "result"))})
+        if pair.operation == "gain":
+            meta.update(normalization="20 log10(magnitude_B / magnitude_A)",
+                        minimum_db_relative_to_common_peak=-pair.floor_db,
+                        missing="NaN if either magnitude is zero or below the common threshold")
+    else:
+        meta.update(value_unit="dB", normalization="20 log10(amplitude / reference_peak)",
+                    peak=spec.peak, reference_peak=max(item.peak for item in d.spectrum.samples),
+                    floor_db_relative_to_local_peak=-120)
     if d.kind == FX:
         meta.update(kind="fx", x_unit="index", axes=["frequency", "shot" if d.mode == "recv" else "receiver"],
                     window=["periodic Hann"], window_samples=[d.selection[3]-d.selection[2]+1],
                     detrend="mean per trace", transform="one-sided rfft(time)",
-                    per_trace=d.per_trace.isChecked())
-        if d.per_trace.isChecked():
+                    per_trace=not d.pair.active and d.per_trace.isChecked())
+        if meta["per_trace"]:
             meta.update(normalization="20 log10(amplitude / trace_peak)")
     elif d.morlet_omega:
         _, scales = analysis.morlet_grid(len(spec.x), d.morlet_omega)
@@ -226,7 +262,7 @@ def _matrix(d):
             meta["transform"] = "rfft(time), ifft(space), fftshift(space)"
         else:
             meta["hop_samples"] = round((spec.x[1]-spec.x[0])/d.dt)
-    return spec.db, meta
+    return (pair.values if d.pair.active else spec.db), meta
 
 
 def _validate(d):
@@ -276,6 +312,16 @@ def write(d, path, kind):
             elif d.page == REGION:
                 writer.writerow(d.table_headers)
                 writer.writerows(d.table.export_rows)
+            elif d.pair.active:
+                pair = d.pair.result
+                a, b = pair.indices
+                label = {"delta": "magnitude_B_minus_magnitude_A",
+                         "residual": "magnitude_of_B_minus_A",
+                         "gain": f"gain_B_over_A_dB_floor_minus_{pair.floor_db}_dB"}[pair.operation]
+                writer.writerow(["Frequency_Hz" if d.unit == "Hz" else "Frequency_cycles_per_sample",
+                                 f"A {d.names[a]}", f"B {d.names[b]}", label])
+                writer.writerows((f, x, y, v if np.isfinite(v) else "")
+                                 for f, x, y, v in zip(pair.a.freq, pair.a.values, pair.b.values, pair.values))
             else:
                 lines, unit = d.spectrum.sample_data
                 writer.writerow(["Frequency_Hz" if unit == "Hz" else "Frequency_cycles_per_sample",
@@ -283,7 +329,28 @@ def write(d, path, kind):
                 writer.writerows(zip(lines[0][1], *(amp for _, _, amp in lines)))
     elif kind in ("npy", "component_npy"):
         array, meta = matrix(d) if kind == "npy" else _component_matrix(d)
-        meta.update(shape=list(array.shape), dtype=str(array.dtype))
+        from .analysis_dialog import DIFFERENCE, DIAGNOSTIC, WAVEFIELD
+        primary = d.difference.indices[0] if d.page == DIFFERENCE else d.source.currentIndex()
+        slots = [primary]
+        if d.page == DIFFERENCE:
+            slots = list(d.difference.indices)
+        elif d.pair.selecting and d.pair.indices:
+            slots = list(d.pair.indices)
+        elif d.page == WAVEFIELD and d.wavefield.paired:
+            slots.append(d.wavefield.target.currentData())
+        elif d.page == DIAGNOSTIC and d.diagnostic.paired:
+            slots.append(d.diagnostic.target.currentData())
+        meta.update(shape=list(array.shape), dtype=str(array.dtype), app_version=__version__)
+        meta["inputs"] = []
+        for i in slots:
+            ds = d.host.datasets[i]
+            v = ds.vol
+            meta["inputs"].append(dict(name=ds.display_name, file=Path(ds.path).name if ds.path else None,
+                                       variable=ds.key, shape=list(v.shape), component=v.meta.get("complex_component"),
+                                       scale_sources=dict(zip(calibration.FIELDS, calibration.origins(v))),
+                                       dt_s=calibration.step(v, "time"), dx_m=calibration.step(v, "recv"),
+                                       ds_m=calibration.step(v, "shot"), delay_ms=v.meta.get("delay_ms"),
+                                       first_trace_xy_m=v.meta.get("grid_origin")))
         with staged(path, path.with_suffix(".json")) as (draft, sidecar):
             with draft.open("wb") as out:
                 np.save(out, array, allow_pickle=False)
@@ -294,7 +361,7 @@ def write(d, path, kind):
 
 
 def suggested_name(d, name):
-    from .analysis_dialog import DIFFERENCE, MEASURE
+    from .analysis_dialog import DIFFERENCE, MEASURE, ZERO_OFFSET
     if d.page == DIFFERENCE:
         a, b = d.difference.indices
         ds = d.difference.sources[b]
@@ -308,6 +375,8 @@ def suggested_name(d, name):
             and Path(ds.path).suffix.lower() in (".mat", ".npz") and ds.key != stem):
         stem += "_" + ds.key
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem)[:72].strip(" .")
+    if d.page == ZERO_OFFSET:
+        return f"{stem}_{name}_全部炮"
     axis = {"shot": "S", "recv": "R", "time": "T"}[mode]
     label, sep, source = name.partition("_数据")
     suffix = ""
@@ -364,12 +433,12 @@ def save(d, kind):
 
 
 def _save_as(d, kind, generation, parent, image=None):
-    from .analysis_dialog import DIFFERENCE, MEASURE, REGION, WAVEFIELD, DIAGNOSTIC
+    from .analysis_dialog import DIFFERENCE, MEASURE, REGION, WAVEFIELD, DIAGNOSTIC, ZERO_OFFSET
     if d.generation != generation or not d.result_current():
         QtWidgets.QMessageBox.warning(parent, "导出失败", "分析条件已变化，请关闭预览后重新导出。")
         return False
     page = d.page
-    name = {MEASURE:"两点测量", REGION:"区域统计",
+    name = {MEASURE:"两点测量", REGION:"区域统计", ZERO_OFFSET:"零偏移距剖面",
             DIFFERENCE:"差值对比" if kind == "triple" else "差值"}.get(page)
     if page == DIAGNOSTIC:
         name = d.diagnostic.name + f"_数据{d.source.currentIndex()+1}"
@@ -379,12 +448,18 @@ def _save_as(d, kind, generation, parent, image=None):
         name = d.wavefield.name
         if d.wavefield.paired:
             name += f"_数据{d.source.currentIndex()+1}与{d.wavefield.target.currentData()+1}"
+        elif d.pair.field_active:
+            a, b = d.pair.indices
+            name += f"_差值_数据{b+1}减{a+1}"
     if not name:
         tf = "时频图_Morlet-CWT" if d.morlet_omega else "时频图_STFT"
         name = ("振幅谱", tf, "f-k谱", "单道自相关", "f-x谱", "频带分解")[d.kind]
         if kind in ("component", "component_npy"):
             name += "_筛选分量"
-        if d.source.count() > 1 and (d.kind or not d.overlay.isChecked()):
+        if d.pair.active:
+            a, b = d.pair.indices
+            name += f"_{d.pair.operation.currentText().split()[0]}_数据{a+1}与{b+1}"
+        elif d.source.count() > 1 and (d.kind or not d.overlay.isChecked()):
             name += f"_数据{d.source.currentIndex()+1}"
     ext = "png" if kind in PNG_KINDS else "npy" if kind == "component_npy" else kind
     if kind == "attributes":

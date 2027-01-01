@@ -304,6 +304,53 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(child.datasets[0].alias, "输入记录")
         self.assertEqual(child.datasets[0].key, "y")
 
+    def test_geometry_choice_defaults_to_the_original_for_seismic_sources(self):
+        from seisview import export, loaders
+        from seisview.volume import SeisVolume
+        path = self.root / "固定排列.sgy"
+        export.export(path, self.data, "sgy", geometry="fixed", dx=10, ds=20)
+        v = SeisVolume("固定排列", self.data, **loaders.load_meta(path, "seismic"))
+        w = self.w
+        w._install_primary(v, str(path), "seismic")
+        d = ExportDialog([dict(label=v.name, vol=v, pos=w.datasets[0].pos)], 0,
+                         self.root, "output", source_path=str(path), parent=w)
+        self.addCleanup(d.close)
+        d.studio.bind(w.export_service.preview_figure, w.render_slots())
+        d.content_ctl.set_value("volume")
+        d._on_content()
+        d.combo_fmt.setCurrentIndex(d.combo_fmt.findData("sgy"))
+        self.assertEqual(d.geometry_mode(), "original")
+        self.assertTrue(d.spin_dt_us.isHidden())
+        self.assertIn("原始道头", d.receipt.note.text())
+        d.geometry_choice.setCurrentIndex(d.geometry_choice.findData("fixed"))
+        self.assertIn("S1 → R2", d.geometry_hint.text())
+        self.assertFalse(d.spin_dt_us.isHidden())
+        d.geometry_choice.setCurrentIndex(d.geometry_choice.findData("rolling"))
+        self.assertIn("每炮取 R0", d.summary())
+        self.assertIn("随炮移动", d.receipt.note.text())
+
+    def test_replaced_source_requires_a_decision_even_with_matching_size_and_time(self):
+        import os
+        from unittest.mock import Mock
+        self.load()
+        figure_project.save(self.form(), self.project)
+        old = self.path.stat()
+        source = figure_project.reference(self.w.datasets[0])
+        np.savez(self.path, x=self.data, y=7*self.data)
+        os.utime(self.path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(self.path.stat().st_size, old.st_size)
+        with self.assertRaisesRegex(ValueError, "变化"):
+            figure_project.parse(self.project)
+        with self.assertRaisesRegex(ValueError, "变化"):
+            figure_project._read_source(source, Mock(), None)
+        with self.assertRaises(figure_project.tasks.Cancelled):
+            figure_project.parse(self.project, changed=lambda _: None)
+        data = figure_project.parse(self.project, changed=lambda p: p)
+        ctx = Mock()
+        ctx.cancelled.return_value = False
+        vol, _ = figure_project._read_source(data["sources"][0], ctx, ("auto", 1.))
+        np.testing.assert_equal(vol.data, (7*self.data).transpose(1, 0, 2))
+
     def test_relative_paths_and_custom_axes(self):
         self.load()
         d = self.form()

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 
 from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
@@ -72,6 +72,41 @@ class WorkspaceDrag(unittest.TestCase):
                 for k, rect in plan.rects.items():
                     self.assertLessEqual(max(abs(a-b) for a,b in zip(rect.getRect(), actual[k].getRect())),
                                          7, (src, expected, k, plan.rects, actual))
+
+    def test_animated_axis_change_does_not_resize_views_through_intermediate_slots(self):
+        self.load(1)
+        w = self.w
+        w._apply_layout("B")
+        wait_until(lambda: not w._window_anim_running())
+        QTest.qWait(60)
+        root, geometry = w.work_tree, w.geometry()
+        seen = {w: [] for w in (w.right_frame, w.slice_wrap, w.trace_frame)}
+
+        class Watch(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Resize:
+                    seen[obj].append(event.size())
+                return False
+
+        monitor = Watch()
+        for widget in seen:
+            widget.installEventFilter(monitor)
+        for src, expected in (("right", "AL"), ("trace", "BT")):
+            end = w.work_host.mapToGlobal(QPoint(25, 46))
+            plan = self.begin(src, end)
+            self.assertEqual(plan.preset, expected)
+            for resizes in seen.values():
+                resizes.clear()
+            w._finish_drag(end)
+            wait_until(lambda: w.docking.overlay is None, timeout=1500)
+            self.assertIsNone(w._drag)
+            self.assertEqual(w.geometry(), geometry)
+            self.assertIs(w.work_tree, root)
+            self.assertEqual(w._layout_key(), expected)
+            for widget, resizes in seen.items():
+                self.assertTrue(widget.isVisible())
+                self.assertTrue(widget.parentWidget().layout().isEnabled())
+                self.assertLessEqual(len(resizes), 1, (src, widget, resizes))
 
     def test_return_hint_is_visual_only_for_each_workspace_panel(self):
         self.load(1)

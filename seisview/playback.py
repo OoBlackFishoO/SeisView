@@ -58,7 +58,7 @@ def _prepare(pipeline, datasets, settings, visible, missing, check):
 
 
 class Playback:
-    """At most one frame in progress. Only dragging may skip intermediate indices."""
+    """One frame in flight. Keep every playback frame and combine rapid user seeks."""
 
     def __init__(self, host):
         self.host = host
@@ -76,6 +76,20 @@ class Playback:
     def finish_seek(self):
         if self.requested is not None and not self.playing:
             self.move(self.queued if self.queued is not None else self.requested)
+
+    def step(self, delta, *, wrap=True):
+        """Advance from the latest requested slice even if the plot is one frame behind."""
+        h = self.host
+        if not h.datasets:
+            return
+        h._show_live_workspace()
+        if h._timer.isActive():
+            h._stop()
+        if h.tools.pending is not None:
+            h.tools.flush_seek()
+        current = self.queued if self.queued is not None else self.requested
+        target = (h._shown_pos(h.mode) if current is None else current) + delta
+        self.request(target % h._navigation_count() if wrap else target)
 
     def tick(self):
         h = self.host

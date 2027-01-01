@@ -37,6 +37,18 @@ class AnalysisNavigationTests(unittest.TestCase):
     def wait_for_frame(self, ready):
         wait_until(ready, message=self.d.feedback.text)
 
+    def test_track_keyboard_seeks_stay_local(self):
+        self.open()
+        track = self.nav.track
+        previous = [ds.pos.copy() for ds in self.w.datasets]
+        for key, index in ((QtCore.Qt.Key_Home, 0), (QtCore.Qt.Key_Right, 1),
+                           (QtCore.Qt.Key_End, 8), (QtCore.Qt.Key_Left, 7)):
+            QtTest.QTest.keyClick(track, key)
+            self.wait_for_frame(self.d.result_current)
+            self.assertEqual(self.d._drawn, index)
+            self.assertEqual(track.position(), index)
+        self.assertEqual([ds.pos for ds in self.w.datasets], previous)
+
     def test_calibration_updates_local_spectrum_and_export_without_moving_roi(self):
         from seisview import analysis_export
         self.open(1, shape=(9, 32, 200))

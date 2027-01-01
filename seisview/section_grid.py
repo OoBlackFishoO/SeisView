@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from .motion import PaneSplitter
 
-class SectionGrid(QtWidgets.QSplitter):
+
+class SectionGrid(PaneSplitter):
     """Keep each plot alive when switching between one row and a 2 × 2 grid."""
 
     def __init__(self, host):
@@ -25,7 +27,7 @@ class SectionGrid(QtWidgets.QSplitter):
         self._before_grid = None
         self.setChildrenCollapsible(False)
         self.setHandleWidth(3)
-        self.rows = [QtWidgets.QSplitter(QtCore.Qt.Horizontal) for _ in range(2)]
+        self.rows = [PaneSplitter(QtCore.Qt.Horizontal) for _ in range(2)]
         for index, row in enumerate(self.rows):
             row.setChildrenCollapsible(False)
             row.setHandleWidth(3)
@@ -91,54 +93,52 @@ class SectionGrid(QtWidgets.QSplitter):
         h.status.notify("已显示「单道波形」。" if shown else "已收起「单道波形」。")
 
     def _transition(self, next_mode, panes):
-        from .workspace import GridPreview
+        from .workspace import GridPreview, defer_plot_layouts
         h = self.host
         reflow = next_mode != self.mode
         before = GridPreview.capture(h, panes)
         h._stop_layout_anim()
-        # Splitters may resize each plot several times while moving its siblings.
-        # Let the empty holders take those intermediate sizes.
-        layouts = [w.layout() for w in h.panel_holders if w.layout().isEnabled()]
-        for layout in layouts:
-            layout.setEnabled(False)
         h.work_host.setUpdatesEnabled(False)
         h._suppress_window_resize = True
         try:
-            previous = None
-            if reflow:
-                self.restore()
-                previous = self._other_split
-                self._other_split = self._split_sizes() if self._custom_split else None
-                self.mode = next_mode
-                self.sync(h.render_slots())
-                self.apply_defaults()
-            else:
-                h._content_shown["trace"] = panes["trace"]
-            h._sync_layout_for_count()
-            if h._content_shown["right"]:
-                h._ensure_view3d()
-                h._refresh_faces()
-            self.sync_axes()
-            h._relayout_content(animate=False, keep_window=self.quad)
-            if previous:
-                self._custom_split = True
-                self._set_split_sizes(previous)
+            # The preview sizes the splitter to its final width as well. Keep
+            # the live axes still until both operations have finished.
+            with defer_plot_layouts([*h.panel_holders, h.trace_holder]):
+                self._arrange(next_mode, panes, reflow)
+                width = h.layout_engine.four_switch_width() if reflow else h.width()
+                height = h.height()
+                if not self.quad and h._window_target is not None:
+                    width, height = h._window_target
+                if before is not None:
+                    GridPreview(h, before, reflow=reflow, width=width, height=height)
         finally:
-            for layout in layouts:
-                layout.setEnabled(True)
-                layout.invalidate()
-                layout.activate()
             h._suppress_window_resize = False
             h.work_host.setUpdatesEnabled(True)
-        width = h.layout_engine.four_switch_width() if reflow else h.width()
-        height = h.height()
-        if not self.quad and h._window_target is not None:
-            width, height = h._window_target
-        if before is not None:
-            GridPreview(h, before, reflow=reflow, width=width, height=height)
-        elif (width, height) != (h.width(), h.height()):
+        if before is None and (width, height) != (h.width(), h.height()):
             h._resize_keeping_anchor(width, height)
             h._ensure_on_screen()
+
+    def _arrange(self, next_mode, panes, reflow):
+        h = self.host
+        previous = None
+        if reflow:
+            self.restore()
+            previous = self._other_split
+            self._other_split = self._split_sizes() if self._custom_split else None
+            self.mode = next_mode
+            self.sync(h.render_slots())
+            self.apply_defaults()
+        else:
+            h._content_shown["trace"] = panes["trace"]
+        h._sync_layout_for_count()
+        if h._content_shown["right"]:
+            h._ensure_view3d()
+            h._refresh_faces()
+        self.sync_axes()
+        h._relayout_content(animate=False, keep_window=self.quad)
+        if previous:
+            self._custom_split = True
+            self._set_split_sizes(previous)
 
     def _mark_custom(self, *_):
         self._custom_split = True

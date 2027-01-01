@@ -208,7 +208,7 @@ def collapse_all(size: int = 18, ink=None) -> QtGui.QPixmap:
     return _end(p, pm)
 
 
-def chevron(size: int = 12, ink=None, down: bool = True) -> QtGui.QPixmap:
+def chevron(size: int = 12, ink=None, down: bool = True, *, rotation=0.) -> QtGui.QPixmap:
     """分组折叠用的**细线条箭头**：展开指向下、收起指向右。
 
     刻意与"面板级"的停靠图标长得完全不一样（细线条 vs 方框+实心条），
@@ -216,6 +216,10 @@ def chevron(size: int = 12, ink=None, down: bool = True) -> QtGui.QPixmap:
     """
     ink = style.TEXT_MUTE if ink is None else ink
     pm, p = _begin(size)
+    if rotation:
+        p.translate(9., 9.)
+        p.rotate(rotation)
+        p.translate(-9., -9.)
     p.setPen(_pen(ink, 1.6))
     p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
     if down:
@@ -257,15 +261,125 @@ def gear(size: int = 18, ink=None) -> QtGui.QPixmap:
     pm, p = _begin(size)
     p.setPen(_pen(ink, 1.3))
     p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-    cx, cy, r_out, r_in = size / 2.0, size / 2.0, size * 0.36, size * 0.18
+    cx, cy, r_out, r_in = DESIGN / 2, DESIGN / 2, DESIGN * 0.36, DESIGN * 0.18
     for i in range(8):                                   # 8 颗齿
         ang = i * math.pi / 4.0
         p.drawLine(QtCore.QPointF(cx + math.cos(ang) * r_out,
                                   cy + math.sin(ang) * r_out),
-                   QtCore.QPointF(cx + math.cos(ang) * (r_out + size * 0.10),
-                                  cy + math.sin(ang) * (r_out + size * 0.10)))
+                   QtCore.QPointF(cx + math.cos(ang) * (r_out + DESIGN * 0.10),
+                                  cy + math.sin(ang) * (r_out + DESIGN * 0.10)))
     p.drawEllipse(QtCore.QPointF(cx, cy), r_out * 0.86, r_out * 0.86)
     p.drawEllipse(QtCore.QPointF(cx, cy), r_in, r_in)
+    return _end(p, pm)
+
+
+def tool(key: str, size: int, ink) -> QtGui.QPixmap:
+    """Compact glyphs for the finder. Coordinates use the common 18 px grid."""
+    if key in ("settings", "focus", "reset"):
+        return {"settings": gear, "focus": expand, "reset": reset_view}[key](size, ink)
+    if key in ("volume", "trace"):
+        return kind("side3d" if key == "volume" else key, size, ink, ink)
+    pm, p = _begin(size)
+    p.setPen(_pen(ink, 1.35))
+    point, rect = QtCore.QPointF, QtCore.QRectF
+
+    def stroke(*points):
+        p.drawPolyline(_poly(*points))
+
+    if key == "open":
+        stroke((2, 14), (2, 3.5), (7, 3.5), (9, 5.5), (15, 5.5), (15, 7))
+        p.drawPolygon(_poly((2, 14.5), (4.5, 8.5), (16.5, 8.5), (14, 14.5)))
+    elif key in ("demo", "demo_pair", "demo_delay", "attribute_pair", "correlation"):
+        pair = key != "demo"
+        for row in range(1 + int(pair)):
+            y, h = (5.5 + row*7, 2.7) if pair else (9., 5.5)
+            shift = 2*row-1 if key in ("demo_delay", "correlation") else 0
+            stroke((2, y), (5+shift, y), (7+shift, y-h), (9+shift, y+h),
+                   (11+shift, y-h*.6), (13+shift, y), (16, y))
+            p.setPen(_pen(_col(ink, .6)))
+    elif key in ("project", "analysis"):
+        _frame(p, _pen(ink, 1.3))
+        stroke((4, 12), (7, 8), (10, 10), (14, 5.5))
+    elif key == "export":
+        stroke((2, 11), (2, 15), (16, 15), (16, 11))
+        stroke((9, 12), (9, 2))
+        stroke((5, 6), (9, 2), (13, 6))
+    elif key == "grid":
+        for x in (2, 10.5):
+            for y in (2, 10.5):
+                p.drawRoundedRect(rect(x, y, 5.5, 5.5), 1, 1)
+    elif key == "rename":
+        p.drawPolygon(_poly((3, 11), (12, 2), (16, 6), (7, 15), (2, 16)))
+        stroke((10, 4), (14, 8))
+    elif key == "shearlet":
+        for x, y in ((14, 2), (16, 8), (16, 14)):
+            p.drawLine(point(2, 15), point(x, y))
+        p.setPen(_pen(_col(ink, .7)))
+        stroke((8, 3), (11.6, 6), (13, 9.5), (13, 15))
+    elif key == "migration":
+        p.drawLine(point(2, 3), point(16, 3))
+        stroke((2, 6), (9, 14), (16, 6))
+        p.setBrush(QtGui.QColor(ink))
+        p.drawEllipse(point(9, 14), 1.6, 1.6)
+        p.setPen(_pen(_col(ink, .65)))
+        p.drawLine(point(9, 6), point(9, 10))
+    elif key == "velocity":
+        stroke((5, 2), (5, 5), (10, 9), (13, 13), (13, 16))
+        p.setBrush(QtGui.QColor(ink))
+        for x, y in ((5, 5), (10, 9), (13, 13)):
+            p.drawEllipse(point(x, y), 1.4, 1.4)
+    elif key in ("linear", "parabolic", "hyperbolic", "radon_pair"):
+        for offset in (0., 4.5):
+            path = QtGui.QPainterPath(point(2, 11+offset))
+            if key == "linear":
+                path.lineTo(16, 2+offset)
+            elif key == "parabolic":
+                path.quadTo(9, -5+offset, 16, 11+offset)
+            else:
+                path.cubicTo(9, .25+offset, 9, .25+offset, 16, 11+offset)
+            p.drawPath(path)
+            p.setPen(_pen(_col(ink, .65)))
+    elif key == "measure":
+        for n in (4, 14):
+            p.drawEllipse(point(n, 18-n), 2, 2)
+        stroke((5.5, 12.5), (12.5, 5.5))
+    elif key == "region":
+        _frame(p, _pen(ink, 1.25))
+        for x, top in ((5, 10), (9, 6), (13, 8)):
+            stroke((x, top), (x, 12))
+    elif key == "phase":
+        p.drawEllipse(point(9, 9), 6.75, 6.75)
+        stroke((13.5, 4.5), (9, 9), (16, 9))
+    elif key in ("envelope", "cwt", "frequency", "autocorr"):
+        def height(x):
+            return 5.8*math.exp(-(x/4.8)**2)
+
+        if key == "envelope":
+            for sign in (-1, 1):
+                stroke(*[(9+x, 9+sign*height(x)) for x in range(-7, 8)])
+        else:
+            wave = [(9+x, 9+(height(x) if key != "frequency" else 4.5)
+                     * math.cos(1.42*x + (.08*x*x if key == "frequency" else 0)))
+                    for x in (i/4 for i in range(-28, 29))]
+            stroke(*wave)
+    elif key == "fk":
+        stroke((2, 3), (9, 15), (16, 3))
+        stroke((9, 2), (9, 15))
+    elif key in ("stft", "fx", "bands"):
+        for x, y in ((2, 10), (6, 7), (10, 3), (14, 5)):
+            p.setPen(_pen(_col(ink, .5), 2))
+            stroke((x, 3), (x, 15))
+            p.setPen(_pen(ink, 2))
+            stroke((x, y), (x, y+4))
+    elif key in ("spectral", "amplitude", "snr", "psnr"):
+        for x, y in ((2, 11), (5.5, 7), (9, 2.5), (12.5, 5.5), (16, 9)):
+            stroke((x, y), (x, 15))
+    elif key in ("difference", "ssim", "pearson"):
+        for x in (6, 12):
+            p.drawEllipse(point(x, 9), 4.75, 4.75)
+    else:
+        stroke((2, 2), (2, 15), (16, 15))
+        stroke((5, 11), (8, 7), (11, 9), (16, 3))
     return _end(p, pm)
 
 
@@ -316,7 +430,10 @@ def reset_view(size: int = 18, ink=None, angle: float = 70.0) -> QtGui.QPixmap:
     cy = 9.0 - math.sin(a) * 5.0
     p.setPen(QtCore.Qt.PenStyle.NoPen)
     p.setBrush(QtGui.QColor(ink))
-    p.drawPolygon(_poly((cx + 0.4, cy - 2.0), (cx + 2.2, cy + 1.4), (cx - 1.9, cy + 1.0)))
+    # Keep the arrowhead tangent to the arc at every point of the sweep.
+    p.translate(cx, cy)
+    p.rotate(90.0 - angle)
+    p.drawPolygon(_poly((2.5, 0), (-1.3, -2.3), (-1.3, 2.3)))
     return _end(p, pm)
 
 
@@ -333,6 +450,33 @@ def swap(size: int = 14, ink=None) -> QtGui.QPixmap:
     p.drawPolygon(_poly((13.2, 3.9), (13.2, 8.9), (16.2, 6.4)))
     p.drawPolygon(_poly((4.8, 9.1), (4.8, 14.1), (1.8, 11.6)))
     return _end(p, pm)
+
+
+def close(size: int = 14, ink=None) -> QtGui.QPixmap:
+    """A consistent close glyph at all font sizes and Windows scale factors."""
+    pm, painter = _begin(size)
+    painter.setPen(_pen(ink or style.TEXT_DIM, 1.7))
+    painter.drawLine(QtCore.QLineF(4.5, 4.5, 13.5, 13.5))
+    painter.drawLine(QtCore.QLineF(4.5, 13.5, 13.5, 4.5))
+    return _end(painter, pm)
+
+
+def transport(action: str, size: int = 16) -> QtGui.QPixmap:
+    """Play, pause and adjacent-slice symbols share a fixed logical box."""
+    pm, painter = _begin(size)
+    if action in ("prev", "next"):
+        painter.setPen(_pen(style.TEXT_DIM, 2.))
+        x, tip = (11., 6.) if action == "prev" else (7., 12.)
+        painter.drawPolyline(_poly((x, 4.), (tip, 9.), (x, 14.)))
+    else:
+        painter.setBrush(QtGui.QColor(style.PLAY_TEXT))
+        painter.setPen(QtCore.Qt.NoPen)
+        if action == "play":
+            painter.drawPolygon(_poly((4.5, 2.), (16., 9.), (4.5, 16.)))
+        else:
+            for x in (3.5, 10.5):
+                painter.drawRoundedRect(QtCore.QRectF(x, 2., 4., 14.), 1., 1.)
+    return _end(painter, pm)
 
 
 def grab(size: int = 14, ink=None) -> QtGui.QPixmap:

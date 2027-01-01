@@ -46,9 +46,11 @@ class AboutTests(unittest.TestCase):
     def test_local_history(self):
         d = self.dialog
         self.assertIsNone(d.manager)
-        self.assertEqual(list(history())[:4], ["v0.9.13", "v0.8.11", "v0.7.8", "v0.6.10"])
+        self.assertEqual(list(history())[:5], ["v0.10.0", "v0.9.13", "v0.8.11", "v0.7.8", "v0.6.10"])
+        for feature in ("共用道号", "扩展文本头", "单速度试算", "鼠标位置联动"):
+            self.assertIn(feature, d.details.toPlainText())
         for i, (previous, feature) in enumerate((
-            ("v0.8.11", "质量分析"), ("v0.7.8", "四图对比"),
+            ("v0.9.13", "频谱对比"), ("v0.8.11", "质量分析"), ("v0.7.8", "四图对比"),
             ("v0.6.10", "f-k"), ("v0.5.0", "Ctrl+N"),
         )):
             d.versions.setCurrentIndex(i)

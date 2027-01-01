@@ -24,6 +24,7 @@ class Stroke:
     symbol: str = ""
     outline: bool = False
     key: str = ""
+    phase: bool = False
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Panel:
     integer_x: bool = False
     integer_y: bool = False
     image_x: tuple = ()
+    missing_color: str = ""
 
 
 @dataclass
@@ -90,6 +92,25 @@ def _points(x, y, width):
     indices = (pairs + np.arange(blocks)[:, None]*stride).ravel()
     indices = np.r_[0, indices, np.arange(blocks*stride, len(x)), len(x)-1].astype(int)
     return x[indices], y[indices]
+
+
+def _phase_points(x, y):
+    """Break a wrapped phase curve at the half-turn, not across zero."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    valid = np.isfinite(y[:-1]) & np.isfinite(y[1:])
+    i = np.flatnonzero(valid & (np.abs(np.diff(y)) > 180.))
+    if not len(i):
+        return x, y
+    edge = np.copysign(180., y[i])
+    before = np.abs(edge - y[i])
+    total = before + np.abs(-edge - y[i+1])
+    # +180 and -180 at consecutive samples are the same direction. Split
+    # their constant segment midway to preserve both signed endpoint values.
+    fraction = np.divide(before, total, out=np.full_like(total, .5), where=total > 1e-10)
+    crossing = x[i] + (x[i+1] - x[i])*fraction
+    at = np.repeat(i+1, 3)
+    angles = np.column_stack((edge, np.full_like(edge, np.nan), -edge))
+    return np.insert(x, at, np.repeat(crossing, 3)), np.insert(y, at, angles.ravel())
 
 
 def _raster(values, palette, levels, background):
@@ -222,7 +243,8 @@ class Canvas:
             # Preserve sample boundaries and avoid averaging across missing values.
             values = item.values() if callable(item.values) else item.values
             sy_step, sx_step = (max(1, math.ceil(n/3600)) for n in values.shape)
-            im = _raster(values[::sy_step, ::sx_step], item.palette, item.levels, self.s.paper)
+            im = _raster(values[::sy_step, ::sx_step], item.palette, item.levels,
+                         item.missing_color or self.s.paper)
             target = Rect(frame)
             if item.image_x:
                 target.setLeft(l+(item.image_x[0]-x0)*sx)
@@ -235,7 +257,10 @@ class Canvas:
                 self.line(u, t, u, b, self.rule, 1)
             self.line(u, b, u, b+12, self.s.muted)
             self.text(Rect(u-100, b+14, 200, 53), label, 31, self.s.muted, Qt.AlignCenter)
-        for value, label in _ticks(y0, y1, max(2, int((b-t)/119)), item.integer_y):
+        ticks = _ticks(y0, y1, max(2, int((b-t)/119)), item.integer_y)
+        if any(s.phase for s in item.strokes):
+            ticks = ((v, str(v)) for v in (-180, -90, 0, 90, 180))
+        for value, label in ticks:
             v = t+(value-y0)*sy
             if item.values is None:
                 self.line(l, v, r, v, self.rule, 1)
@@ -270,13 +295,14 @@ class Canvas:
     def stroke(self, stroke, frame, x0, y0, sx, sy):
         x, y = np.asarray(stroke.x), np.asarray(stroke.y)
         if not stroke.symbol and not stroke.outline:
-            # Long sampled curves have increasing x. Clip before reducing, so a
-            # narrow zoom still gets the entire pixel budget.
-            if len(x) > frame.width()*3:
+            # Clip increasing x only. A vertical stack trace is ordered by y.
+            if len(x) > frame.width()*3 and np.all(x[1:] >= x[:-1]):
                 first, end = np.searchsorted(x, [x0, x0+frame.width()/sx])
                 visible = slice(max(0, first-1), end+1)
                 x, y = x[visible], y[visible]
             x, y = _points(x, y, int(frame.width()))
+            if stroke.phase:
+                x, y = _phase_points(x, y)
         u = frame.left()+(x.astype(float)-x0)*sx
         v = frame.top()+(y.astype(float)-y0)*sy
         path = QtGui.QPainterPath()

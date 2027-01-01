@@ -1,11 +1,12 @@
 """Wavefield inspection on the analysis dialog's current raw time section."""
 import numpy as np
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import analysis, calibration, render, style
-from .analysis_controls import ROW_HEIGHT, SourcePicker, swap_button
-from .analysis_plots import HeatmapPlot, PlotKey
+from .analysis_controls import ROW_HEIGHT, SourcePicker, TransformTabs, swap_button
+from .analysis_plots import HeatmapPlot, PlotKey, restyle_colorbar
+from .field_compare import FieldPair, compare_fields
 from .live_analysis import LivePreview
 from .quality import grid_mismatch
 from .volume import display_face
@@ -17,6 +18,13 @@ from .widgets import (ElidedLabel, MarkedCheckBox, AnalysisComboBox,
 Qt = QtCore.Qt
 LINEAR, PARABOLIC, HYPERBOLIC = range(3)
 ATTRIBUTES = ("envelope", "phase", "frequency")
+
+# One hollow symbol with a light band and dark edges stays visible on both
+# ends of a diverging map, including flat white differences and dark ridges.
+_PICK_RING = QtGui.QPainterPath()
+_PICK_RING.addEllipse(QtCore.QPointF(), .5, .5)
+_PICK_RING.addEllipse(QtCore.QPointF(), .30, .30)
+_PICK_EDGE = "#132a41"
 
 
 class WavefieldPanel(QtWidgets.QWidget):
@@ -39,6 +47,9 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.follow_center = True
         self.attribute_pick = None
         self._attribute_cache = None
+        self._target_cache = self._delta_limits = None
+        self.comparison = None
+        self._slant = None
         self.result = self.overlay = None
         self.previewing = False
         self.last_frame = None
@@ -53,17 +64,24 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.heading.setObjectName("SectionTitle")
         modes.addWidget(self.heading)
         modes.addStrut(ROW_HEIGHT)
-        self.tools = QtWidgets.QFrame()
+        self.tools = TransformTabs(dialog)
         dialog.method_tabs.addWidget(self.tools)
-        row = QtWidgets.QHBoxLayout(self.tools)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
-        self.curve = segments(row, ("线性", "抛物线", "双曲线"))
+        self.curve = self.tools.group
         self.attribute = segments(modes, ("瞬时振幅", "瞬时相位", "瞬时频率"), role="AnalysisOption")
         self.attribute.button(0).setToolTip("瞬时振幅（解析信号的包络）")
-        for btn in self.curve.buttons():
-            btn.setAccessibleName(btn.text()+" Radon")
         modes.addStretch()
+        self.views = segments(modes, ("A", "B", "B − A"))
+        self.views.button(2).setChecked(True)
+        for item, tip in zip(self.views.buttons(), ("基准 A · 共同色标", "对比 B · 共同色标", "差值 B − A")):
+            item.setToolTip(tip)
+            item.setAccessibleName(tip)
+            item.hide()
+        self.views.idClicked.connect(self._change_view)
+        self.origin = MarkedCheckBox("道头起点")
+        self.origin.setChecked(True)
+        self.origin.setToolTip("选中时按记录起点计算绝对走时 τ，左图仍是相对记录时间。取消后将首样点视为 0。")
+        self.origin.toggled.connect(self._change_limit)
+        modes.addWidget(self.origin)
         self.trajectory = MarkedCheckBox("显示轨迹")
         self.trajectory.setChecked(True)
         self.trajectory.setToolTip("在原剖面上用黄虚线显示当前参数对应的叠加路径。")
@@ -72,10 +90,11 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.peak = button("定位主峰")
         modes.addWidget(self.peak)
         self._build_options(layout)
+        # Keep the comparison action at the trailing edge on every domain.
+        dialog.compare_row.addWidget(dialog.pair.field_toggle)
         self._build_plot(layout)
         self.readout = QtWidgets.QStackedWidget()
         self.readout.setObjectName("FieldReading")
-        self.readout.setStyleSheet(f"QStackedWidget#FieldReading {{background:{style.CARD};border-radius:5px;}}")
         self.readout.setFixedHeight(ROW_HEIGHT)
         self.reading, self.hover = hint(), hint()
         for label in (self.reading, self.hover):
@@ -102,6 +121,8 @@ class WavefieldPanel(QtWidgets.QWidget):
         from .analysis_dialog import button, hint, spin
         self.parameters = QtWidgets.QFrame()
         self.d.compare_row.addWidget(self.parameters)
+        self.parameter_line = QtWidgets.QHBoxLayout()
+        self.d.toolbar.addLayout(self.parameter_line)
         row = QtWidgets.QHBoxLayout(self.parameters)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
@@ -158,6 +179,13 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.depth.setCurrentIndex(self.depth.findData(40))
         self.depth.currentIndexChanged.connect(self._update_depth)
         row.addWidget(self.depth)
+        self.clip = AnalysisComboBox()
+        self.clip.setAccessibleName("叠加振幅色限")
+        self.clip.setToolTip("A、B 按共同绝对峰值取色限，差值按自身绝对峰值。只影响着色。")
+        for value in (100, 50, 25, 10, 5, 2, 1):
+            self.clip.addItem(f"色限 {value}%", value)
+        self.clip.currentIndexChanged.connect(self._change_view)
+        row.addWidget(self.clip)
 
         self.vertex_row = QtWidgets.QWidget()
         self.vertex_row.setObjectName("FieldVertex")
@@ -198,13 +226,26 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.image = pg.ImageItem(axisOrder="row-major")
         self.plot.addItem(self.image)
         self.bar = pg.ColorBarItem(values=(-40, 0), width=12, interactive=False)
+        self.bar.axis.enableAutoSIPrefix(False)
         self.bar.axis.setTextPen(style.TEXT_DIM)
         self.bar.axis.setPen(style.LINE_HI)
         self.bar.setImageItem(self.image, insert_in=self.plot.getPlotItem())
         self.ridge = self.plot.plot(pen=None, symbol="o", symbolSize=5,
                                     symbolPen="#172e48", symbolBrush="w")
-        self.marker = self.plot.plot(pen=None, symbol="o", symbolSize=14,
-                                     symbolPen=pg.mkPen("w", width=2), symbolBrush="#13273999")
+        self.marker = self.plot.plot(pen=None, symbol=_PICK_RING, symbolSize=14,
+                                     symbolPen=pg.mkPen(_PICK_EDGE, width=1.2), symbolBrush="w")
+
+    def _marker_style(self, automatic=False):
+        self.marker.setSymbol("o" if automatic else _PICK_RING)
+        self.marker.setSymbolBrush("#ffcf47" if automatic else "w")
+
+    def restyle(self):
+        restyle_colorbar(self.bar)
+        self._trajectory_key(self.trajectory.isChecked())
+        if self.pair_view is not None:
+            self.pair_view.restyle()
+        if isinstance(self.overlay, pg.PlotDataItem) and self.overlay.opts.get("symbol") is _PICK_RING:
+            self.overlay.setSymbolBrush(style.ACCENT)
 
     @property
     def paired(self):
@@ -234,7 +275,7 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.d.source.setCurrentIndex(i)
 
     def _update_depth(self):
-        if self.radon is not None and self.result is not None:
+        if self.radon is not None and self.result is not None and self.comparison is None:
             self.bar.setLevels((-self.depth.currentData(), 0))
 
     def _change_limit(self, value):
@@ -276,7 +317,7 @@ class WavefieldPanel(QtWidgets.QWidget):
     def bind(self, target=None):
         d = self.d
         # A cached lag map must never be labelled as a Radon/attribute result.
-        method = self.name, id(d.vol), d.mode
+        method = self.name, id(d.vol), d.mode, d.pair.field_active
         if method != self._bound_method:
             self.cancel()
             self._bound_method = method
@@ -284,6 +325,9 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.reference = (calibration.reference_pitch(d.vol, d.mode)
                           if self.radon == HYPERBOLIC and not self.pitch else None)
         self.velocity_label = "参考速度" if self.reference else "速度"
+        self.delay_ms = d.vol.meta.get("delay_ms") or 0.
+        self.origin.setVisible(self.radon == HYPERBOLIC and bool(self.delay_ms) and d._time_known())
+        self.origin.setText(f"起点 {self.delay_ms:+g} ms")
         self.dt_ms = float(d.vol.dt)*1000 if d._time_known() else None
         self.axis = "炮" if d.mode == "recv" else "道"
         self.p_unit = "ms/km" if self.pitch else f"点/{self.axis}"
@@ -298,6 +342,8 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.target.setCurrentIndex(max(0, self.target.findData(previous)))
         self.pair_controls.setVisible(paired)
         self.tools.setVisible(self.radon is not None)
+        if self.radon is not None:
+            self.tools.sync()
         self.parameters.setVisible(not paired)
         self.swap.setEnabled(bool(self.target.count()))
         self._set_options()
@@ -319,11 +365,14 @@ class WavefieldPanel(QtWidgets.QWidget):
 
     def _set_options(self):
         curve = self.radon
+        comparing = self.d.pair.field_active
+        for btn in self.views.buttons():
+            btn.setVisible(comparing)
         for btn in self.curve.buttons():
             btn.setVisible(curve is not None)
         for btn in self.attribute.buttons():
             btn.setVisible(self.attributes)
-        self.heading.setVisible(not self.attributes)
+        self.heading.setVisible(not self.attributes and not comparing)
         self.heading.setText("互相关系数" if self.paired else "Radon")
         self.slow.setVisible(curve == LINEAR and bool(self.pitch))
         self.slope.setVisible(curve == LINEAR and not self.pitch)
@@ -337,18 +386,23 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.range_label.setVisible(not envelope and not self.paired)
         self.units.setVisible(not envelope and not self.paired)
         self.scale.setVisible(curve == LINEAR or self.attributes)
-        self.depth.setVisible(curve is not None)
-        self.scale.setText("峰值 0 dB" if curve == LINEAR else "完整道计算")
+        self.depth.setVisible(curve is not None and not comparing)
+        self.clip.setVisible(curve is not None and comparing)
+        self.scale.setText(("带符号振幅" if comparing else "峰值 0 dB") if curve == LINEAR else "完整道计算")
         self.trajectory.setVisible(curve is not None)
-        self.peak.setText("最强相关" if self.paired else ("清除拾取" if self.attributes else "定位主峰"))
+        self.peak.setText("最强相关" if self.paired else ("清除" if comparing else "清除拾取")
+                          if self.attributes else "定位主峰")
         if self.paired:
             label, unit = "时移 ±", "点"
             tip = "点击选道。正时移表示对比数据较晚。白点为估计时移，r 和增益取整数峰。"
         elif self.attributes:
             label, unit = "振幅门限", "%"
             tip = "空心圈对应两图中的同一采样点。"
+            if comparing:
+                tip = ("最短角差，白色为零，±180° 同为紫色。" if self.attribute_kind == "phase"
+                       else "A、B 共用色标，差值为 B − A。")
             if not envelope:
-                tip += "低于逐道包络门限的采样留空。"
+                tip += ("灰色为无效值。差值要求两侧均通过门限。" if comparing else "灰色为低于门限或无效的采样。")
             self._attribute_tip = tip
         elif curve == PARABOLIC:
             label, unit = "边缘时差 ±", self.t_unit
@@ -370,6 +424,29 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.key.setToolTip(self.heading.toolTip())
             self._trajectory_key(self.trajectory.isChecked())
         self.help.setText(tip)
+        self.fit_parameters()
+
+    def fit_parameters(self):
+        """Keep the six actions readable when the velocity and vertex fields need more room."""
+        row, extra = self.d.compare_row, self.parameter_line
+        margins = self.d.regular.layout().contentsMargins()
+        available = self.d.width()-margins.left()-margins.right()
+        # One shared threshold for all curves, including two five-digit speeds
+        # and the vertex controls. Let the combo boxes shrink to their minimum
+        # hints before wrapping. Hysteresis avoids reflow near the threshold.
+        fm = self.parameters.fontMetrics()
+        reserve = (self.vmin.minimumWidth() + self.vmax.minimumWidth()
+                   + self.depth.minimumSizeHint().width() + self.vertex_row.minimumSizeHint().width()
+                   + fm.horizontalAdvance("速度 – m/s") + 6*self.parameters.layout().spacing())
+        needed = (self.tools.sizeHint().width() + self.d.pair.field_toggle.sizeHint().width()
+                  + max(reserve, self.parameters.minimumSizeHint().width()) + 4*row.spacing())
+        wrap = self.radon is not None and needed + (10 if extra.count() else 0) > available
+        if wrap and not extra.count():
+            row.removeWidget(self.parameters)
+            extra.addWidget(self.parameters, 0, Qt.AlignLeft)
+        elif not wrap and extra.count():
+            extra.removeWidget(self.parameters)
+            row.insertWidget(row.indexOf(self.pair_controls), self.parameters)
 
     def _trajectory_key(self, checked):
         items = [("point", "#ffcf47", "自动主峰"), ("ring", style.TEXT, "手动拾取")]
@@ -383,6 +460,7 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.overlay.setVisible(checked)
 
     def _clear_pick(self):
+        self._slant = None
         self.plot.clear_cursor()
         self.marker.setData([], [])
         if self.overlay is not None:
@@ -394,6 +472,7 @@ class WavefieldPanel(QtWidgets.QWidget):
         self._refining = False
         self.worker.cancel()
         self.result = None
+        self.comparison = None
         self.pending = False
         self.previewing = False
         self._gate_generation = None
@@ -401,6 +480,7 @@ class WavefieldPanel(QtWidgets.QWidget):
             self._clear_pick()
         if not keep_image:
             self._attribute_cache = None
+            self._target_cache = self._delta_limits = None
             self.last_frame = None
             self.image.clear()
             self.ridge.setData([], [])
@@ -408,6 +488,7 @@ class WavefieldPanel(QtWidgets.QWidget):
     def error(self, message):
         self.last_frame = None
         self.result = None
+        self.comparison = None
         self.previewing = False
         self._clear_pick()
         self.image.clear()
@@ -490,22 +571,63 @@ class WavefieldPanel(QtWidgets.QWidget):
                 image = display_face(other, mode, position,
                                      max_side=min(1500, settings.decimation or 1500), agc_window=agc)
                 return result, target_face, image
-        elif self.attributes:
-            kind = self.attribute_kind
-            floor = self.floor.value()/100.
-            dt = self.dt_ms/1000 if self.dt_ms else None
-            key = (id(d.vol), d.mode, position, kind, dt, floor)
-            block = levels = None
-            if self._attribute_cache and self._attribute_cache[0] == key:
-                _, block, previous = self._attribute_cache
-                if preview and d.section.drag is not None:
-                    levels = previous  # Hold the color scale until mouse release.
+            return work
 
-            def work(check):
-                result, cached = attribute_region(face, (a, b, c, e), kind, dt, floor, check,
-                                                  block=block, levels=levels)
-                return result, (key, cached, result.levels)
-        elif self.radon == PARABOLIC:
+        comparing = d.pair.field_active
+        if comparing and d.pair.reason:
+            raise ValueError(d.pair.reason)
+        if comparing and self.reference:
+            other = d.host.datasets[d.pair.indices[1]].vol
+            # Otherwise swapping A and B could change the entire velocity scan.
+            if not np.allclose(self.reference, calibration.reference_pitch(other, d.mode),
+                               rtol=1e-9, atol=0):
+                raise ValueError("双曲线扫描所用的参考标尺不同。请先统一时间和空间间隔。")
+        jobs = []
+        for k, i in enumerate(d.pair.indices if comparing else (d.source.currentIndex(),)):
+            vol = d.host.datasets[i].vol
+            section = vol.slice_view(d.mode, position) if k else face
+            if self.attributes:
+                cache = self._target_cache if k else self._attribute_cache
+                jobs.append(self._attribute_job(vol, section, position, cache, preview))
+            else:
+                initial = seed.view(k) if isinstance(seed, FieldPair) else seed
+                jobs.append(self._radon_job(section[c:e+1, a:b+1], preview, initial))
+        if not comparing:
+            return jobs[0]
+        attributes = self.attributes
+        limits = self._delta_limits if attributes and preview and d.section.drag is not None else None
+
+        def compare(check):
+            first = jobs[0](check)
+            check()
+            second = jobs[1](check)
+            if attributes:
+                pair = compare_fields(first[0], second[0], check, limits=limits)
+                return pair, (first[1], second[1])
+            return compare_fields(first, second, check)
+        return compare
+
+    def _attribute_job(self, vol, face, position, cache, preview):
+        kind = self.attribute_kind
+        floor = self.floor.value()/100.
+        dt = self.dt_ms/1000 if self.dt_ms else None
+        key = (id(vol), self.d.mode, position, kind, dt, floor)
+        bounds = self.d.selection
+        block = levels = None
+        if cache and cache[0] == key:
+            _, block, previous = cache
+            if preview and self.d.section.drag is not None:
+                levels = previous  # Hold the color scale until mouse release.
+
+        def work(check):
+            result, cached = attribute_region(face, bounds, kind, dt, floor, check,
+                                              block=block, levels=levels)
+            return result, (key, cached, result.levels)
+        return work
+
+    def _radon_job(self, ref, preview, seed):
+        a, _, c, _ = self.d.selection
+        if self.radon == PARABOLIC:
             limit = self.moveout.value()/(self.dt_ms or 1.)
             apex = self.apex.value()-a
 
@@ -514,9 +636,16 @@ class WavefieldPanel(QtWidgets.QWidget):
         elif self.radon == HYPERBOLIC:
             speeds = (self.vmin.value(), self.vmax.value())
             apex, pitch = self.apex.value()-a, self.pitch or self.reference
+            meta = self.d.vol.meta
+            if meta.get("varying_delay"):
+                raise ValueError("各道记录起点不同，请统一时间基准后再做双曲线扫描。")
+            if meta.get("dt_conflict") and not self.dt_ms:
+                raise ValueError("文件采样间隔有冲突，请先核对时间标尺。")
+            origin = self.delay_ms/self.dt_ms if self.dt_ms and self.origin.isChecked() else 0.
 
             def work(check):
-                return hyperbolic_radon(ref, speeds, apex, c, pitch, check, preview=preview, seed=seed)
+                return hyperbolic_radon(ref, speeds, apex, c, pitch, check, preview=preview, seed=seed,
+                                        origin_samples=origin)
         else:
             self.factor = 1e6*self.pitch[1]/self.pitch[0] if self.pitch else 1.
             limit = self.slow.value()/self.factor if self.pitch else self.slope.value()
@@ -524,6 +653,7 @@ class WavefieldPanel(QtWidgets.QWidget):
             def work(check):
                 return linear_radon(ref, limit, check, preview=preview, seed=seed)
         return work
+
 
     def preview_region(self):
         """Coalesce moving gates separately from the full result and slider."""
@@ -596,7 +726,7 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.refinement.stop()
         bins = VELOCITY_BINS if self.radon == HYPERBOLIC else SLOPE_BINS
         if self.result.stack.shape[1] == bins:
-            self.display(self.result)
+            self.display(self.comparison or self.result)
         else:
             self.reading.setText("正在补全扫描参数…    ·    " + self.last_frame)
             self._refine()
@@ -617,7 +747,7 @@ class WavefieldPanel(QtWidgets.QWidget):
             self._refining = self.pending = False
             self.display(result, preview=d._scrubbing)
 
-        self.worker.submit(self.work_for(d._drawn, seed=seed), publish)
+        self.worker.submit(self.work_for(d._drawn, seed=self.comparison or seed), publish)
 
     def compute(self):
         d = self.d
@@ -644,8 +774,18 @@ class WavefieldPanel(QtWidgets.QWidget):
             return
         self._clear_pick()
         self.previewing = preview
-        self.marker.setSymbolBrush(None)
-        self.marker.setSymbolPen(pg.mkPen("w", width=2))
+        if self.attributes:
+            result, cache = result
+            if isinstance(result, FieldPair):
+                self._attribute_cache, self._target_cache = cache
+                self._delta_limits = result.limits
+            else:
+                self._attribute_cache = cache
+        self.comparison = result if isinstance(result, FieldPair) else None
+        if self.comparison:
+            # Keep the numerical result independent of which preview is visible.
+            result = self.comparison.delta
+        self._marker_style()
         if not self.paired:
             self.ridge.setData([], [])
         a, b, c, e = bounds or self.d.selection
@@ -670,7 +810,6 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.pair_view.set_summary(summary, len(valid), edge)
             self.strongest = int(valid[np.argmax(np.abs(values[result.best[valid], valid]))])
         elif self.attributes:
-            result, self._attribute_cache = result
             self.x = np.arange(a, b+1)
             self.y = np.arange(c, e+1)*dt
             values, levels = result.values, result.levels
@@ -681,12 +820,15 @@ class WavefieldPanel(QtWidgets.QWidget):
                 self.plot.axes(self.axis+"号", f"时间 ({self.t_unit})" if self.dt_ms else "采样点")
                 self.bar.axis.setLabel(self.value_unit or "振幅", color=style.TEXT_DIM)
             if not preview:
-                self.overlay = pg.PlotDataItem(pen=None, symbol="o", symbolSize=12,
-                                               symbolPen=pg.mkPen(style.ACCENT, width=2),
-                                               symbolBrush=None)
+                self.overlay = pg.PlotDataItem(pen=None, symbol=_PICK_RING, symbolSize=14,
+                                               symbolPen=pg.mkPen(_PICK_EDGE, width=1.2),
+                                               symbolBrush=style.ACCENT)
             if not preview:
-                self.help.setText(f"含缺失值的 {result.missing_traces} 道已留空。点击右图查看原始振幅与属性值。"
-                                  if result.missing_traces else self._attribute_tip)
+                if self.comparison and result.missing_traces:
+                    self.help.setText(f"{result.missing_traces} 道无共同有效值。"+self._attribute_tip)
+                else:
+                    self.help.setText(f"含缺失值的 {result.missing_traces} 道已留空。点击右图查看原始振幅与属性值。"
+                                      if result.missing_traces else self._attribute_tip)
         else:
             if self.radon == LINEAR:
                 self.x = result.slopes*self.factor
@@ -699,18 +841,22 @@ class WavefieldPanel(QtWidgets.QWidget):
                 xlabel = self.velocity_label + " (m/s)"
             if self.radon in (PARABOLIC, HYPERBOLIC):
                 unit = "条曲线" if self.radon == PARABOLIC else "个速度"
-                self.vertex_label.setToolTip(f"{len(self.x)} {unit}  ·  峰值 0 dB")
+                scale = "带符号振幅" if self.comparison else "峰值 0 dB"
+                self.vertex_label.setToolTip(f"{len(self.x)} {unit}  ·  {scale}")
             self.y = np.arange(c, e+1)*dt
-            values = np.abs(result.stack)
-            self.strongest = np.unravel_index(values.argmax(), values.shape)
-            peak = values[self.strongest]
-            if not peak:
-                self.error("叠加振幅全为零，请调整选区或扫描范围。")
-                return
-            values = 20*np.log10(np.maximum(values/peak, 1.e-6))
-            levels, palette = (-self.depth.currentData(), 0), "viridis"
+            if self.radon == HYPERBOLIC:
+                self.y = self.y + result.origin_samples * dt
+            if not self.comparison:
+                values = np.abs(result.stack)
+                self.strongest = np.unravel_index(values.argmax(), values.shape)
+                peak = values[self.strongest]
+                if not peak:
+                    self.error("叠加振幅全为零，请调整选区或扫描范围。")
+                    return
+                values = 20*np.log10(np.maximum(values/peak, 1.e-6))
+                levels, palette = (-self.depth.currentData(), 0), "viridis"
             self.plot.axes(xlabel, f"τ ({self.t_unit})")
-            self.bar.axis.setLabel("dB", color=style.TEXT_DIM)
+            self.bar.axis.setLabel("振幅" if self.comparison else "dB", color=style.TEXT_DIM)
             if not preview:
                 self.overlay = pg.PlotDataItem(pen=pg.mkPen("#ffcf47", width=2.5, style=Qt.DashLine),
                                                shadowPen=pg.mkPen("#17384e", width=4))
@@ -721,27 +867,24 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.result = result
         if self.paired:
             self.pair_view.ridge()
-        if palette != self._palette:
-            if palette == "phase":
-                # Both ends represent the same phase. Avoid a color seam at ±180°.
-                cmap = pg.ColorMap(np.linspace(0, 1, 7), list(render.PHASE_COLORS))
-            else:
-                cmap = pg.ColorMap(np.linspace(0, 1, 256), render.lut(palette))
-            self.bar.setColorMap(cmap)
-            self._palette = palette
-        self.bar.setLevels(levels)
-        self.image.setImage(values, autoLevels=False, levels=levels)
+        if self.comparison:
+            self._paint_comparison()
+        else:
+            self._paint_map(values, levels, palette)
         dx = 1 if self.radon is None else (self.x[-1]-self.x[0])/(len(self.x)-1)
         left, top = self.x[0]-dx/2, self.y[0]-dt/2
         self.image.setRect(QtCore.QRectF(left, top, len(self.x)*dx, len(self.y)*dt))
         self.stack.setCurrentWidget(self.plot)
         bins = VELOCITY_BINS if self.radon == HYPERBOLIC else SLOPE_BINS
         full_dx = 1 if self.radon is None else (self.x[-1]-self.x[0])/(bins-1)
-        key = (self.d.mode, self.radon, self.paired, self.p_unit, self.t_unit)
+        key = (self.d.mode, self.radon, self.paired, self.p_unit, self.t_unit,
+               getattr(result, "origin_samples", 0.))
         self.plot.bind_grid(key, self.x, self.y, full_dx, dt)
         self._frame_slots = (self.d.source.currentIndex(),)
         if self.paired:
             self._frame_slots += (self.target.currentData(),)
+        elif self.comparison:
+            self._frame_slots = self.d.pair.indices
         source = self._source_label(self._frame_slots)
         self.last_frame = f"{self.name} · {source} · {self.d.slice_label.text()} {self.d._drawn}"
         if self.radon is not None or bounds is not None:
@@ -771,6 +914,46 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.locate_peak()
         self.d._mark_ready()
 
+    def _paint_map(self, values, levels, palette):
+        gap = render.GATED_COLOR if self.attributes else None
+        if self.plot.vb.state["background"] != gap:
+            self.plot.vb.setBackgroundColor(gap)
+        if palette != self._palette:
+            if palette == "phase":
+                # Both ends represent the same phase. Avoid a color seam at ±180°.
+                cmap = pg.ColorMap(np.linspace(0, 1, 7), list(render.PHASE_COLORS))
+            else:
+                cmap = pg.ColorMap(np.linspace(0, 1, 256), render.lut(palette))
+            self.bar.setColorMap(cmap)
+            self._palette = palette
+        self.bar.setLevels(levels)
+        self.image.setImage(values, autoLevels=False, levels=levels)
+
+    def comparison_scale(self, index):
+        levels, palette = self.comparison.scale(index)
+        if not self.attributes:
+            levels = tuple(v*self.clip.currentData()/100. for v in levels)
+        return levels, palette
+
+    def _paint_comparison(self):
+        index = self.views.checkedId()
+        values = self.comparison.values(index)
+        if not self.attributes:
+            magnitude = np.abs(values)
+            peak = np.unravel_index(magnitude.argmax(), values.shape)
+            self.strongest = peak if magnitude[peak] else None
+        self._paint_map(values, *self.comparison_scale(index))
+
+    def _change_view(self, *_):
+        # Purely a display change. Never launch another transform or reset zoom.
+        if self.comparison is None or self.result is None:
+            return
+        self._paint_comparison()
+        if not self.previewing and not self.attributes:
+            self.peak.setEnabled(self.strongest is not None)
+            if not self._slant or self._slant[2]:
+                self.locate_peak()
+
     def locate_peak(self):
         if self.result is None or self.previewing:
             return
@@ -782,7 +965,14 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.overlay.setData([], [])
             self.marker.setData([], [])
             self.peak.setEnabled(False)
-            self.reading.setText("悬停查看属性值，点击右图固定拾取点。")
+            self.reading.setText("悬停查看 A、B 和差值，点击右图固定拾取点。" if self.comparison
+                                 else "悬停查看属性值，点击右图固定拾取点。")
+        elif self.strongest is None:
+            self.overlay.setData([], [])
+            self.marker.setData([], [])
+            self._slant = None
+            self.peak.setEnabled(False)
+            self.reading.setText("当前差值全为零。" if self.views.checkedId() == 2 else "当前叠加振幅全为零。")
         else:
             self.select_slant(*self.strongest, automatic=True)
 
@@ -809,10 +999,13 @@ class WavefieldPanel(QtWidgets.QWidget):
         else:
             param = (f"p {x:+.5g} {self.p_unit}", f"Δt {x:+.5g} {self.t_unit}",
                      f"{self.velocity_label} {x:g} m/s")[self.radon]
-            db = self.image.image[row, col]
-            level = f"{db:.2f} dB" if db > -120 else "≤ −120 dB"
-            text = (f"{param}    ·    τ {y:g} {self.t_unit}    ·    "
-                    f"振幅 {self.result.stack[row, col]:.4g}    ·    {level}")
+            if self.comparison:
+                text = f"{param}  ·  τ {y:g} {self.t_unit}  ·  {self._pair_reading(row, col)}"
+            else:
+                db = self.image.image[row, col]
+                level = f"{db:.2f} dB" if db > -120 else "≤ −120 dB"
+                text = (f"{param}    ·    τ {y:g} {self.t_unit}    ·    "
+                        f"振幅 {self.result.stack[row, col]:.4g}    ·    {level}")
         self.hover.setText(text)
         self.readout.setCurrentWidget(self.hover)
 
@@ -850,8 +1043,17 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.overlay.setData([x], [t])
         self.reading.setText(self._attribute_reading(row, col))
 
+    def _pair_reading(self, row, col):
+        def number(index):
+            value = self.comparison.values(index)[row, col]
+            return f"{value:.4g}" if np.isfinite(value) else "—"
+        unit = self.value_unit if self.attributes else ""
+        return f"A {number(0)}   B {number(1)}   Δ {number(2)} {unit}".rstrip()
+
     def _attribute_reading(self, row, col):
         x = int(self.x[col])
+        if self.comparison:
+            return f"{self.axis}号 {x}  ·  {self.y[row]:g} {self.t_unit}  ·  {self._pair_reading(row, col)}"
         raw = self.d.face[self.d.selection[2]+row, x]
         value = self.result.values[row, col]
         reading = f"{value:.5g} {self.value_unit}" if np.isfinite(value) else "无效"
@@ -861,9 +1063,15 @@ class WavefieldPanel(QtWidgets.QWidget):
 
     def select_slant(self, row, col, *, automatic=False):
         a, b, c, e = self.d.selection
-        self.marker.setSymbolBrush("#ffcf47" if automatic else None)
-        self.marker.setSymbolPen(pg.mkPen("#172e48" if automatic else "w", width=2))
+        self._slant = row, col, automatic
+        self._marker_style(automatic)
         label = "主峰" if automatic else "手动拾取"
+        if self.comparison:
+            label = "主峰" if automatic else "拾取"
+            param = (f"p {self.x[col]:+.5g} {self.p_unit}", f"Δt {self.x[col]:+.5g} {self.t_unit}",
+                     f"{self.x[col]:g} m/s")[self.radon]
+            self.reading.setText(f"{label} · {param} · τ {self.y[row]:g} {self.t_unit}"
+                                 f"  ·  {self._pair_reading(row, col)}")
         if self.radon != LINEAR:
             # Include the apex itself, including at the first/last time in the gate.
             x = np.r_[np.linspace(0, self.result.apex, 401),
@@ -874,8 +1082,9 @@ class WavefieldPanel(QtWidgets.QWidget):
             self.marker.setData([self.x[col]], [self.y[row]])
             param = (f"Δt {self.x[col]:+.5g} {self.t_unit}" if self.radon == PARABOLIC
                      else f"{self.velocity_label} {self.x[col]:g} m/s")
-            self.reading.setText(f"{label} · {param}    ·    τ {self.y[row]:g} {self.t_unit}"
-                                 f"    ·    振幅 {self.result.stack[row, col]:.4g}")
+            if not self.comparison:
+                self.reading.setText(f"{label} · {param}    ·    τ {self.y[row]:g} {self.t_unit}"
+                                     f"    ·    振幅 {self.result.stack[row, col]:.4g}")
             return
         mid = (a+b)/2
         slope = self.result.slopes[col]
@@ -886,6 +1095,8 @@ class WavefieldPanel(QtWidgets.QWidget):
         self.overlay.setData(xs, c+row+slope*(xs-mid))
         p, tau = self.x[col], self.y[row]
         self.marker.setData([p], [tau])
+        if self.comparison:
+            return
         speed = f"    ·    视速度 {1e6/abs(p):.0f} m/s" if p and self.pitch else ""
         self.reading.setText(f"{label} · p {p:+.5g} {self.p_unit}    ·    τ {tau:g} {self.t_unit}{speed}"
                              f"    ·    振幅 {self.result.stack[row, col]:.4g}")
@@ -904,9 +1115,6 @@ class WavefieldPanel(QtWidgets.QWidget):
         available = np.isfinite(estimate)
         delay = estimate if available else lag
         self.pair_view.select(x, delay)
-        # A white ring disappears against the near-white cells around r = 0.
-        ink = "#17384e" if abs(self.result.coefficient[row, col]) < .5 else "w"
-        self.marker.setSymbolPen(pg.mkPen(ink, width=2))
         self.marker.setData([x], [delay*(self.dt_ms or 1.)])
         r = self.result.coefficient[row, col]
         at_limit = abs(lag) == self.lag.value()

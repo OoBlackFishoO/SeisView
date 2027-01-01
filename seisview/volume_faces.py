@@ -82,10 +82,11 @@ class VolumeFaces:
                 view.face_keys = keys
                 if view.isHidden():
                     from .motion import Reveal
-                    frame = Reveal.capture(h._view3d_placeholder)
+                    arriving = h._view3d_placeholder.isVisible()
                     h._view3d_placeholder.hide()
                     view.show()
-                    Reveal.start(h._view3d_slot, frame, duration=style.MOTION["reveal"])
+                    if arriving:
+                        Reveal.tint(h._view3d_slot, style.PANEL, .42, style.MOTION["reveal"])
                     h.status.notify("三维视图已就绪。")
             self.ready.clear()
             h._update_face_info()

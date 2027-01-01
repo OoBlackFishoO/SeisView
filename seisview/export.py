@@ -5,28 +5,13 @@
 统一按内部约定 ``(S, R, T)`` = ``(炮点, 检波器, 时间)`` 写出，而且**只写数据本身**：
 
 * 不写 dt / dx / ds 等元信息（标尺信息会丢，下游要自己知道采样间隔）；
-* 缺道位置以 **0** 填充（因此"真 0"和"缺道"在下游无法区分）。
-
-换来的是一个纯矩阵，喂给任何算法都最省事。
+* 缺道位置保留 NaN，以区别真实零振幅。
 
 写出 SEG-Y / SU
 ---------------
-立方体是个抽象网格，而 SEG-Y 是"每道自带道头"的扁平道列表，所以要**合成一套最小
-但正确的道头**：
-
-===================== ========================================
-道头字段                写入值
-===================== ========================================
-FieldRecord           炮号 + 1
-TraceNumber           炮内道号 + 1
-TRACE_SAMPLE_COUNT    每道采样数
-TRACE_SAMPLE_INTERVAL 采样间隔 (µs)
-SourceX / GroupX（可选）s·ds / s·ds + r·dx（按坐标标量放大成整数）
-offset（可选）          r·dx（取整，按惯例不乘坐标标量）
-===================== ========================================
-
-几何自洽（``GroupX - SourceX == offset``），因此任何软件都能正确定位与分选，
-读回来也能还原出同样的 dt / dx / ds。
+可沿用原始道头及道序，或按索引重建固定接收排列、随炮移动排列、无坐标道头。
+重建模式中 S、R 从零起算。炮点 X = S·ds，检波点 X 为 R·dx 或 S·ds + R·dx。
+偏移距使用两者的有符号差值，按整米写入。
 
 **为什么要写坐标标量**：SEG-Y 的坐标字段是 32 位整数，道距 12.5 m 这种小数一旦直接
 取整（12.5 → 13），读回来的道距就变成 13，几何就毁了。所以发现 dx/ds 带小数时，
@@ -113,7 +98,8 @@ def default_name(stem: str, fmt: str) -> str:
 
 def export(path: str | os.PathLike, cube: np.ndarray, fmt: str, *,
            dt_us: int | None = None, dx: float = 12.5, ds: float = 25.0,
-           with_coords: bool = True, progress: Progress | None = None,
+           with_coords: bool = True, geometry: str | None = None, source=None, version=None,
+           progress: Progress | None = None,
            cancel: Cancel | None = None) -> str:
     """把 ``(S, R, T)`` 立方体导出成指定格式，返回写出的路径。
 
@@ -131,9 +117,17 @@ def export(path: str | os.PathLike, cube: np.ndarray, fmt: str, *,
             if fmt in MATRIX_KEYS:
                 _export_matrix(str(draft), cube, fmt, progress, cancel)
             elif fmt in SEISMIC_KEYS:
-                _write_seismic(str(draft), cube, fmt, dt_us=1000 if dt_us is None else dt_us,
-                               dx=dx, ds=ds, with_coords=with_coords,
-                               progress=progress, cancel=cancel)
+                if np.iscomplexobj(cube):
+                    raise ExportError("复数数据请保存为 NPY、NPZ 或 MAT。地震道格式不能无损保存虚部。")
+                mode = geometry or ("rolling" if with_coords else "none")
+                if mode == "original":
+                    _original(str(draft), cube, fmt, source, version, progress, cancel)
+                elif mode in ("none", "fixed", "rolling"):
+                    _write_seismic(str(draft), cube, fmt, dt_us=1000 if dt_us is None else dt_us,
+                                   dx=dx, ds=ds, with_coords=mode != "none", fixed=mode == "fixed",
+                                   progress=progress, cancel=cancel)
+                else:
+                    raise ExportError("未知的道头生成方式。")
             else:
                 raise ExportError(f"不支持的导出格式：{fmt}")
             _tick(cancel)
@@ -163,7 +157,7 @@ def _native_dtype(arr: np.ndarray) -> np.dtype:
     下游读起来容易踩坑，所以一律换成 ``=f4``。
     """
     dtype = np.dtype(arr.dtype)
-    if dtype.kind not in "fiu":
+    if dtype.kind not in "fiuc":
         dtype = np.dtype(np.float32)
     return dtype.newbyteorder("=")
 
@@ -433,7 +427,7 @@ def describe_slices(cube: np.ndarray, mode: str, fmt: str,
 
 
 # ====================================================================== SEG-Y
-# 道头里的坐标是 32 位整数，超出范围就截断（宁可少点几何，也不能写出坏文件）
+# 生成坐标前检查整卷范围，不能静默截断。
 _INT32_MAX = 2_147_483_647
 
 
@@ -455,7 +449,7 @@ def _coord_scalar(dx: float, ds: float, max_k: int = 4) -> int:
 
 
 def _text_header(cube: np.ndarray, dt_us: int, dx: float, ds: float,
-                 with_coords: bool, scalar: int) -> str:
+                 with_coords: bool, scalar: int, fixed=False) -> str:
     """3200 字节文本头：让人打开文件就知道这份数据是怎么来的。"""
     n_shot, n_r, n_t = cube.shape
     lines = [
@@ -467,17 +461,82 @@ def _text_header(cube: np.ndarray, dt_us: int, dx: float, ds: float,
     ]
     if with_coords:
         lines += [
-            "C 6 GEOMETRY: SOURCE X = SHOT * DS   GROUP X = SOURCE X + TRACE * DX",
+            "C 6 GEOMETRY: SOURCE X = SHOT * DS   GROUP X = " + ("" if fixed else "SOURCE X + ") + "TRACE * DX",
             f"C 7 DX (GROUP SPACING) = {dx:g}   DS (SHOT SPACING) = {ds:g}",
             f"C 8 SOURCEGROUPSCALAR = -{scalar} APPLIES TO SOURCE X / GROUP X ONLY",
-            "C 9 OFFSET = TRACE * DX (COORDINATE UNITS, NOT SCALED)",
+            "C 9 OFFSET = GROUP X - SOURCE X (METRES, NOT SCALED)",
         ]
     lines.append("C END")
     return "\n".join(lines)
 
 
+def _original(path, cube, fmt, source, version, progress, cancel):
+    """Keep actual records, including unsorted trace order and holes in the cube."""
+    from pathlib import Path
+    from . import loaders
+
+    if not source or not version or loaders.source_version(source) != version:
+        raise ExportError("无法核对原始道头，源文件已改变或不可用。请重新导入。")
+    p = Path(source)
+    if p.suffix.lower() not in loaders.SEISMIC_SUFFIXES:
+        raise ExportError("当前数据没有可保留的原始道头。")
+    info = loaders._scan_seismic(p)
+    if cube.shape != (info["n_shot"], info["n_r"], info["ns"]):
+        raise ExportError("数据与原始道头的轴序或尺寸不同，请重新导入。")
+    if fmt == "su" and info["dt_conflict"]:
+        raise ExportError("文件采样间隔有冲突，无法保留到 SU。请先核对采样时间。")
+    if fmt == "su" and info["feet"]:
+        raise ExportError("SU 无法记录原始英尺单位。请保留为 SEG-Y，或按米重新生成道头。")
+    endian = info["endian"]
+    order = "little" if endian == "<" else "big"
+    offset = info["first_sample"] - 240
+    n, ns = info["n_traces"], info["ns"]
+    # Invert the same mapping that placed each physical record into the cube.
+    rows = np.empty(n, dtype=np.int64)
+    for s, (kind, block) in enumerate(info["blocks"]):
+        if kind == "range":
+            start, stop, first = block
+            rows[start:stop] = s * cube.shape[1] + first + np.arange(stop-start)
+        else:
+            indices, channels = block
+            rows[indices] = s * cube.shape[1] + channels
+    size = info["trace_bytes"]
+    step = max(1, min(4096, 8_388_608 // max(size, 240+4*ns)))
+    with p.open("rb") as inp, open(path, "wb") as out:
+        if fmt == "sgy":
+            if offset:
+                header = bytearray(inp.read(offset))
+            else:
+                header = bytearray(3600)
+                header[:3200] = b"C 1 SEISVIEW - ORIGINAL SU TRACE HEADERS".ljust(3200)
+                header[3216:3218] = info["dt_us"].to_bytes(2, order)
+                header[3220:3222] = ns.to_bytes(2, order)
+                header[3254:3256] = (1).to_bytes(2, order)
+            header[3224:3226] = (5).to_bytes(2, order)
+            out.write(header)
+        else:
+            inp.seek(offset)
+        for first in range(0, n, step):
+            _tick(cancel)
+            count = min(step, n-first)
+            raw = np.frombuffer(inp.read(count*size), np.uint8).reshape(count, size)
+            records = np.empty((count, 240+4*ns), np.uint8)
+            records[:, :240] = raw[:, :240]
+            if fmt == "su" and info["dt_us"] and info["blank_intervals"]:
+                # SU has no binary file header. Preserve the effective interval.
+                us = records[:, 116:118].view(endian+"u2")
+                us[us == 0] = info["dt_us"]
+            shots, receivers = np.divmod(rows[first:first+count], cube.shape[1])
+            records[:, 240:].view(endian+"f4")[:] = cube[shots, receivers, :]
+            out.write(records)
+            if progress:
+                progress((first+count)/n, f"保留原始道头　{first+count}/{n} 道")
+    if loaders.source_version(p) != version:
+        raise ExportError("写出期间原始文件已变化，已取消转换。")
+
+
 def _write_seismic(path: str, cube: np.ndarray, fmt: str, *,
-                   dt_us: int, dx: float, ds: float, with_coords: bool,
+                   dt_us: int, dx: float, ds: float, with_coords: bool, fixed: bool,
                    progress: Progress | None, cancel: Cancel | None) -> None:
     """合成道头并写成 SEG-Y（大端，带 3600 字节文件头）或 SU（小端，无文件头）。"""
     su = fmt == "su"
@@ -490,12 +549,17 @@ def _write_seismic(path: str, cube: np.ndarray, fmt: str, *,
     if n_t > 65535:
         raise ExportError(f"每道 {n_t} 个采样超出道头 16 位上限（65535），无法写入。")
     # 坐标标量：dx = 12.5 这类小数必须放大成整数，否则读回来变成 12.5→13
+    if with_coords and not (np.isfinite(dx) and np.isfinite(ds) and dx >= 0 and ds >= 0):
+        raise ExportError("道距与炮距必须为非负有限数。")
     scale = _coord_scalar(dx, ds) if with_coords else 1
+    far = (n_shot-1)*ds, (n_r-1)*dx
+    if with_coords and (max(far) if fixed else sum(far))*scale > _INT32_MAX:
+        raise ExportError("整卷坐标超出 32 位范围，请调整间距或坐标精度。")
     scalar_field = -scale if scale > 1 else 0        # 负数表示"除"，0 等同"×1"
 
     if su:
         _write_su(path, cube, dt_us=dt_us, dx=dx, ds=ds, with_coords=with_coords,
-                  scale=scale, scalar_field=scalar_field,
+                  scale=scale, scalar_field=scalar_field, fixed=fixed,
                   progress=progress, cancel=cancel)
         return
 
@@ -513,13 +577,12 @@ def _write_seismic(path: str, cube: np.ndarray, fmt: str, *,
     TF = segyio.TraceField
     cursor = 0
     with segyio.create(path, spec) as f:
-        try:
-            f.bin[segyio.BinField.Interval] = dt_us
-            f.bin[segyio.BinField.Samples] = n_t
-            f.bin[segyio.BinField.Format] = 5
-            f.text[0] = _text_header(cube, dt_us, dx, ds, with_coords, scale)
-        except Exception:                                    # pragma: no cover
-            pass                                             # 文件头写不进去也不影响数据
+        f.bin[segyio.BinField.Interval] = dt_us
+        f.bin[segyio.BinField.Samples] = n_t
+        f.bin[segyio.BinField.Format] = 5
+        if with_coords:
+            f.bin[segyio.BinField.MeasurementSystem] = 1
+        f.text[0] = _text_header(cube, dt_us, dx, ds, with_coords, scale, fixed)
         for s in range(int(n_shot)):
             _tick(cancel)
             shot = np.ascontiguousarray(cube[s], dtype=np.float32)
@@ -535,8 +598,10 @@ def _write_seismic(path: str, cube: np.ndarray, fmt: str, *,
                 if with_coords:
                     hdr[TF.SourceGroupScalar] = scalar_field
                     hdr[TF.SourceX] = sx
-                    hdr[TF.GroupX] = _clamp32((s * ds + r * dx) * scale)
-                    hdr[TF.offset] = _clamp32(r * dx)     # 惯例：offset 不乘坐标标量
+                    hdr[TF.CoordinateUnits] = 1
+                    gx = r * dx if fixed else s * ds + r * dx
+                    hdr[TF.GroupX] = _clamp32(gx * scale)
+                    hdr[TF.offset] = _clamp32(gx - s * ds)
                 f.header[cursor] = hdr
                 cursor += 1
             # 整炮一次性写数据比逐道写快得多
@@ -563,6 +628,7 @@ _SU_FIELDS = {
     "SourceGroupScalar": (71, "<i2"),
     "SourceX": (73, "<i4"),
     "GroupX": (81, "<i4"),
+    "CoordinateUnits": (89, "<i2"),
     "TRACE_SAMPLE_COUNT": (115, "<u2"),
     "TRACE_SAMPLE_INTERVAL": (117, "<u2"),
 }
@@ -575,7 +641,7 @@ _SU_HEADER_DTYPE = np.dtype({
 
 
 def _write_su(path: str, cube: np.ndarray, *, dt_us: int, dx: float, ds: float,
-              with_coords: bool, scale: int, scalar_field: int,
+              with_coords: bool, scale: int, scalar_field: int, fixed: bool,
               progress: Progress | None, cancel: Cancel | None) -> None:
     n_shot, n_r, n_t = (int(v) for v in cube.shape)
     idx = np.arange(n_r, dtype=np.int64)
@@ -585,9 +651,7 @@ def _write_su(path: str, cube: np.ndarray, *, dt_us: int, dx: float, ds: float,
     hdr["TRACE_SAMPLE_INTERVAL"] = dt_us
     if with_coords:
         hdr["SourceGroupScalar"] = scalar_field
-        hdr["offset"] = np.clip(np.round(idx * dx), -_INT32_MAX, _INT32_MAX).astype("<i4")
-        hdr["GroupX"] = np.clip(np.round(idx * dx * scale),
-                                -_INT32_MAX, _INT32_MAX).astype("<i4")
+        hdr["CoordinateUnits"] = 1
 
     with open(path, "wb") as fp:
         for s in range(n_shot):
@@ -597,8 +661,9 @@ def _write_su(path: str, cube: np.ndarray, *, dt_us: int, dx: float, ds: float,
             if with_coords:
                 sx = _clamp32(s * ds * scale)
                 hdr["SourceX"] = sx
-                hdr["GroupX"] = np.clip(np.round((s * ds + idx * dx) * scale),
-                                        -_INT32_MAX, _INT32_MAX).astype("<i4")
+                gx = idx * dx if fixed else s * ds + idx * dx
+                hdr["GroupX"] = np.rint(gx * scale).astype("<i4")
+                hdr["offset"] = np.rint(gx - s * ds).astype("<i4")
             shot = np.ascontiguousarray(cube[s], dtype="<f4")
             # 把 240 字节道头与样点交错排成"每道一条记录"，整炮一次写出
             rec = np.empty((n_r, _SU_HEADER_BYTES + n_t * 4), dtype=np.uint8)
@@ -621,7 +686,7 @@ def size_text(nbytes: int) -> str:
 
 def describe(cube: np.ndarray, fmt: str) -> str:
     """导出前的规模说明，用于在对话框里提示大致要写多少数据。"""
-    nbytes = int(cube.size) * 4          # 统一按 float32 估，避免 int32 溢出
+    nbytes = int(cube.size) * (4 if fmt in SEISMIC_KEYS else _native_dtype(cube).itemsize)
     size = size_text(nbytes)
     text = f"{cube.shape[0]} 炮 × {cube.shape[1]} 道 × {cube.shape[2]} 采样"
     if fmt in ("npy", "mat", "npz"):

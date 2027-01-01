@@ -238,6 +238,29 @@ class FourSections(unittest.TestCase):
             self.assertFalse(w._window_anim_running())
             self.assertIs(root, w.work_tree)
 
+    def test_resize_caches_leave_the_filename_and_playhead_live_and_release_on_interruption(self):
+        from seisview import style
+        from seisview.workspace import _FixedControls
+        w = self.w
+        self.load()
+        with patch.object(style, "reduce_motion", False):
+            w.capsule.grid_btn.click()
+            anim = w._layout_anim
+            anim.setCurrentTime(anim.duration()//3)
+            caches = [v for v in w.findChildren(_FixedControls) if v.isVisible()]
+            self.assertIn(w.file_label, [v.stretch for v in caches])
+            self.assertIn(w.playhead, [v.stretch for v in caches])
+            for layer in caches:
+                self.assertTrue(layer.testAttribute(QtCore.Qt.WA_TransparentForMouseEvents))
+                if layer.stretch is not None:
+                    center = layer.stretch.mapTo(layer.parentWidget(), layer.stretch.rect().center())
+                    self.assertFalse(layer.mask().contains(center))
+            w.capsule.grid_btn.click()
+            self.assertTrue(all(v.isHidden() for v in caches))
+            w.tools.seek(1)
+            self.assertFalse(any(v.isVisible() for v in w.findChildren(_FixedControls)))
+            self.assertTrue(w.work_host.layout().isEnabled())
+
     def test_auto_width_tracks_grid_motion_without_moving_the_left_edge(self):
         from seisview import style
         w = self.w
@@ -249,12 +272,20 @@ class FourSections(unittest.TestCase):
                 start = prev = w.width()
                 w.capsule.grid_btn.click()
                 anim = w._layout_anim
+                preview = w.work_host._preview
+                preview._begin_motion()
+                first = preview.elapsed
+                preview._interpolate_start()
+                self.assertEqual(preview.elapsed > first, direction < 0)
+                self.assertEqual(w.width(), start)
                 for step in range(1, 11):
                     anim.setCurrentTime(anim.duration()*step//10)
                     self.assertGreaterEqual(direction*(w.width()-prev), 0)
                     self.assertEqual(w.geometry().topLeft(), original.topLeft())
                     self.assertEqual(w.height(), original.height())
                     self.assertEqual(w.width()-w.btn_export.mapTo(w, QtCore.QPoint()).x(), right)
+                    if (direction > 0 and step > 5) or (direction < 0 and step <= 5):
+                        self.assertEqual(w.width(), prev, "vertical reflow must leave the native width alone")
                     prev = w.width()
                 self.assertGreater(abs(w.width()-start), 100)
                 self.assertIsNone(w._user_size)
@@ -299,6 +330,31 @@ class FourSections(unittest.TestCase):
                 anim.setCurrentTime(anim.duration())
                 self.app.processEvents()
                 self.assertEqual(geometry(), initial)
+
+    def test_first_grid_frame_defers_the_new_waveform_and_can_reverse_immediately(self):
+        from seisview import style
+        w = self.w
+        self.load()
+        with patch.object(style, "reduce_motion", False):
+            w.capsule.grid_btn.click()
+            opening = w.work_host._preview
+            self.assertIsNone(opening.trace_image)
+            self.assertFalse(opening.grab().isNull())
+            w.capsule.grid_btn.click()
+            backward = w.work_host._preview
+            self.assertIsNone(backward.trace_image)
+            self.assertFalse(backward.grab().isNull())
+            backward.finish()
+            self.assertTrue(w.work_host.layout().isEnabled())
+            self.assertTrue(w.section_grid.two_rows)
+            w.capsule.grid_btn.click()
+            opening = w.work_host._preview
+            w._layout_anim.setCurrentTime(16)
+            self.assertFalse(opening.trace_image.isNull())
+            self.assertEqual(len(opening.destination), 0)
+            w._layout_anim.setCurrentTime(32)
+            self.assertEqual(len(opening.destination), 1)
+            opening.finish()
 
     def test_waveform_moves_with_grid_and_reverses_from_the_visible_frame(self):
         from seisview import style

@@ -6,7 +6,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
 from . import render, style
-from .analysis_plots import HeatmapPlot
+from .analysis_plots import HeatmapPlot, restyle_colorbar
 from .quality import grid_mismatch
 from .seismic_metrics import local_map, shot_curves
 from .tasks import LatestTask
@@ -178,7 +178,7 @@ class DiagnosticPanel(QtWidgets.QWidget):
         self.graphs = []
         for color in (style.ACCENT, "#f7ae58"):
             plot = HeatmapPlot()
-            plot.setMinimumHeight(96)
+            plot.setMinimumHeight(86)
             plot.getAxis("left").setWidth(57)
             stroke = plot.plot(pen=pg.mkPen(color, width=1.7), connect="finite")
             marker = pg.InfiniteLine(angle=90, pen=pg.mkPen(style.TEXT_DIM, width=1, style=Qt.DashLine))
@@ -200,6 +200,12 @@ class DiagnosticPanel(QtWidgets.QWidget):
         self._display_key = None
         self._preview_key = self._scale_key = self._curve_key = None
         self.previewing = False
+
+    def restyle(self):
+        restyle_colorbar(self.bar)
+        self.graphs[0][1].setPen(pg.mkPen(style.ACCENT, width=1.7))
+        for _, _, marker in self.graphs:
+            marker.setPen(pg.mkPen(style.TEXT_DIM, width=1, style=Qt.DashLine))
 
     @property
     def kind(self):

@@ -14,21 +14,55 @@ from .view2d import FitButton
 from .volume import SLICE_LABELS, face_shape, shared_clim
 
 
-def mismatch(a, b):
+def origin_warning(a, b):
+    am, bm = a.meta, b.meta
+    notes = []
+    if am.get("varying_delay") or bm.get("varying_delay"):
+        notes.append("道间记录起始时间不统一")
+    elif am.get("delay_ms") is not None and bm.get("delay_ms") is not None:
+        x, y = am["delay_ms"], bm["delay_ms"]
+        if not math.isclose(x, y, abs_tol=1e-6):
+            notes.append(f"起始时间不同（A {x:g} ms，B {y:g} ms）")
+    x, y = am.get("grid_origin"), bm.get("grid_origin")
+    if x is not None and y is not None and not np.allclose(x, y, rtol=0, atol=1e-5):
+        notes.append("首道炮点或检波点坐标不同")
+    elif am.get("grid_anchors") and bm.get("grid_anchors"):
+        anchors = {row[:2]: row[2:] for row in am["grid_anchors"]}
+        for row in bm["grid_anchors"]:
+            key, coords = row[:2], row[2:]
+            if key in anchors and coords != anchors[key]:
+                notes.append(f"抽查坐标不同（炮 {key[0]}，道 {key[1]}）")
+                break
+    x, y = am.get("coordinate_digest"), bm.get("coordinate_digest")
+    if x and y and not any("坐标" in s for s in notes):
+        if am.get("trace_grid") != bm.get("trace_grid"):
+            notes.append("完整道号或缺道分布不同")
+        elif x != y:
+            notes.append("逐道炮检坐标不同")
+    return "，".join(notes)
+
+
+def mismatch(a, b, *, index_only=False):
     if a.mode != b.mode or a.pos[a.mode] != b.pos[b.mode]:
         return "切面或位置不同，请先同步切片。"
-    return grid_mismatch(a.vol, b.vol)
+    return grid_mismatch(a.vol, b.vol, index_only=index_only)
 
 
-def grid_mismatch(a, b, *, operation="相减"):
+def grid_mismatch(a, b, *, operation="相减", index_only=False):
     if a.shape != b.shape:
         return f"网格形状不同。可按索引并排查看，暂不能{operation}。"
+    if any(v.meta.get("dt_conflict") and calibration.origins(v)[0] != "manual" for v in (a,b)):
+        return "卷头或各道采样间隔有冲突，请核实文件并统一时间采样。"
     for attr, needed, sa, sb in zip(calibration.FIELDS, calibration.relevant(a),
                                     calibration.origins(a), calibration.origins(b)):
-        if sa in calibration.PENDING and sb in calibration.PENDING:
-            continue  # Placeholder values are not grid metadata.
+        if not needed or (sa in calibration.PENDING and sb in calibration.PENDING):
+            continue  # Both axes are indexed. Placeholder values are not grid metadata.
+        if sa in calibration.PENDING or sb in calibration.PENDING:
+            missing = "A" if sa in calibration.PENDING else "B"
+            return (f"{missing} 的 {attr} 仅为参考值，另一个标尺已确认。\n"
+                    f"请先核对并统一标尺，再{operation}。")
         left, right = getattr(a, attr), getattr(b, attr)
-        if needed and not math.isclose(left, right, rel_tol=1e-9):
+        if not math.isclose(left, right, rel_tol=1e-9):
             factor, unit = (1000, "ms") if attr == "dt" else (1, "m")
             return (f"{attr} 不同　A {left*factor:g} {unit}　B {right*factor:g} {unit}\n"
                     "若仅标尺填写有误，可统一标尺。\n实际采样不同请先重采样。")
@@ -37,11 +71,15 @@ def grid_mismatch(a, b, *, operation="相减"):
         return f"道头不足以确认网格，暂不能{operation}。"
     if a.meta.get("time_known", True) != b.meta.get("time_known", True):
         return f"时间标尺不一致，暂不能{operation}。"
+    if a.meta.get("index_coordinates", False) != b.meta.get("index_coordinates", False):
+        return f"坐标模式不一致，暂不能{operation}。"
+    if not index_only and (warning := origin_warning(a, b)):
+        return f"{warning}。请先核对物理位置，暂不能{operation}。"
     return ""
 
 
-def difference(a, b, *, position=None):
-    reason = mismatch(a, b)
+def difference(a, b, *, position=None, index_only=False):
+    reason = mismatch(a, b, index_only=index_only)
     if reason:
         raise ValueError(reason)
     if position is None:
@@ -81,6 +119,8 @@ def _stats_labels(delta, bounds):
     if not valid.size:
         return ("视窗内无有效样本",) * 2
     summary = f"差值 RMS {np.sqrt(np.mean(valid**2)):.6g}    最大绝对差 {np.max(np.abs(valid)):.6g}"
+    if not np.any(valid):
+        summary += "    ·    有效样点差值全为 0"
     details = f"横轴 {x0}–{x1-1}    纵轴 {y0}–{y1-1}    有效点 {valid.size} / {region.size}    {summary}"
     return summary, details
 
@@ -309,6 +349,14 @@ class DifferencePanel(QtWidgets.QFrame):
         self.align.setAutoDefault(False)
         self.align.clicked.connect(self._align_pair)
         center.addWidget(self.align, 0, QtCore.Qt.AlignHCenter)
+        self.index_button = ActionButton("仍按索引比较")
+        self.index_button.setAutoDefault(False)
+        self.index_button.setObjectName("Ghost")
+        self.index_button.clicked.connect(self._allow_index)
+        self.index_button.hide()
+        self._accepted_pair = None
+        self.origin_note = ""
+        center.addWidget(self.index_button, 0, QtCore.Qt.AlignHCenter)
         center.addStretch()
 
         # The analysis dialog places this row beside Export. Standalone panels
@@ -337,7 +385,6 @@ class DifferencePanel(QtWidgets.QFrame):
         bottom.addWidget(self.alignment_note)
         self.details = QtWidgets.QFrame()
         self.details.setObjectName("DifferenceDetails")
-        self.details.setStyleSheet(f"QFrame#DifferenceDetails {{background:{style.CARD};border-radius:5px;}}")
         details = QtWidgets.QHBoxLayout(self.details)
         details.setContentsMargins(10, 6, 10, 6)
         self.stats = QtWidgets.QLabel()
@@ -352,6 +399,11 @@ class DifferencePanel(QtWidgets.QFrame):
         self._show_stats(False)
         if not prepare:
             self._select()
+
+    def restyle(self):
+        for label, value, slot in zip(self.labels, self.amplitudes, self.indices):
+            label.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
+            value.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
 
     def _show_stats(self, expanded):
         self.details.setVisible(expanded)
@@ -479,6 +531,9 @@ class DifferencePanel(QtWidgets.QFrame):
         with QtCore.QSignalBlocker(self.preset), QtCore.QSignalBlocker(self.limit):
             self.preset.setCurrentIndex(index)
             levels = self.original_levels if index == 0 or not value else (-value, value)
+            if not self._limits[1] and index != 4:
+                value = max(map(abs, self.original_levels)) or 1.
+                levels = -value, value
             value = value or self.peak
             lo, hi = levels
             symmetric = lo == -hi
@@ -519,6 +574,8 @@ class DifferencePanel(QtWidgets.QFrame):
             base = shared_clim((x, y), "auto") if raw else None
             levels = DisplayPipeline.scale_window(base, settings) if raw else shared
             half = manual if index == 4 else limits.get(index)
+            if not limits[1] and index != 4:
+                half = max(map(abs, levels)) or 1.
             delta_levels = (-half, half) if half else levels
             images = []
             for data, scale in ((x, levels), (y, levels), (delta, delta_levels)):
@@ -591,13 +648,17 @@ class DifferencePanel(QtWidgets.QFrame):
             value = data[y, x]
             item.setText(f"{value:.6g}" if np.isfinite(value) else "—")
 
+    def _allow_index(self):
+        self._accepted_pair = tuple(self.sources[i].vol for i in self.indices)
+        self._select()
+
     def _align_pair(self):
         # The first displayed panel is the reference even after swapping.
         i, j = self.indices
         a, b = self.sources[i], self.sources[j]
         host = self.host
         if (max(i, j) >= len(host.datasets) or host.datasets[i] is not a
-                or host.datasets[j] is not b or grid_mismatch(a.vol, b.vol)):
+                or host.datasets[j] is not b or grid_mismatch(a.vol, b.vol, index_only=True)):
             return
         host.tools.flush_seek()
         host._stop()
@@ -617,11 +678,10 @@ class DifferencePanel(QtWidgets.QFrame):
         operation = f"数据 {j+1} − 数据 {i+1}"
         formula = f"{j+1} · {b.display_name}  −  {i+1} · {a.display_name}"
         self.heading.setText(f"A 基准  {i+1} · {a.display_name}     B 对比  {j+1} · {b.display_name}")
-        for label, value, slot, role in zip(self.labels, self.amplitudes, self.indices, ("A 基准", "B 对比")):
+        self.restyle()
+        for label, slot, role in zip(self.labels, self.indices, ("A 基准", "B 对比")):
             name = self.sources[slot].display_name
             label.setText(role if self.selectable else f"{role}   {slot+1} · {name}")
-            label.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
-            value.setStyleSheet(f"color:{style.SCREEN_LINES[slot]};")
             label.setToolTip(self.sources[slot].hint)
         self.labels[2].setText(f"B − A    {operation}")
         self.labels[2].setToolTip(formula)
@@ -637,10 +697,23 @@ class DifferencePanel(QtWidgets.QFrame):
         self.arrays = None
         i, j = self.indices
         a, b = self.sources[i], self.sources[j]
-        reason = grid_mismatch(a.vol, b.vol)
+        reason = grid_mismatch(a.vol, b.vol, index_only=True)
+        self.origin_note = origin_warning(a.vol, b.vol)
+        if self._accepted_pair and any(x is not y for x, y in zip(self._accepted_pair, (a.vol, b.vol))):
+            self._accepted_pair = None
         if not reason and math.prod(face_shape(a.vol, a.mode)) > 8_000_000:
             reason = "差值图限 800 万点以内，请先裁剪输入数据。"
         different_slice = a.mode != b.mode or a.pos[a.mode] != b.pos[b.mode]
+        pending = bool(not reason and not different_slice and self.origin_note and not self._accepted_pair)
+        self.index_button.setVisible(pending)
+        if pending:
+            reason = self.origin_note + "。\n按索引比较会直接相减相同下标的样点，不做时间平移或空间插值。"
+        verified = a.vol.meta.get("coordinate_digest") and b.vol.meta.get("coordinate_digest")
+        self.alignment_note.setText("仅按索引 · 基准不同" if self.origin_note else
+                                    "已核对道头 · 按索引" if verified else "按索引对齐")
+        self.alignment_note.setToolTip(self.origin_note or ("已逐道核对炮检坐标和记录时间。请另行确认坐标系与振幅单位。" if
+            a.vol.meta.get("coordinate_digest") and b.vol.meta.get("coordinate_digest")
+            else "按索引比较，缺少完整的坐标核验依据。"))
         self.align.setVisible(not reason and different_slice)
         self.alignment_note.setVisible(bool(a.path or b.path) and not reason and not different_slice)
         if reason or different_slice:
@@ -666,7 +739,7 @@ class DifferencePanel(QtWidgets.QFrame):
             return
 
         self.position = self.navigation.bind(a, a.mode) if self.navigation else a.pos[a.mode]
-        self.arrays = arrays = difference(a, b, position=self.position)
+        self.arrays = arrays = difference(a, b, position=self.position, index_only=bool(self._accepted_pair))
         self.delta = arrays[2]
         rows, cols = self.delta.shape
         self._raw_base = self._colors = None

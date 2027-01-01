@@ -33,6 +33,7 @@ class WorkspaceRenderer:
         self.stats_key = None
 
     def reset(self):
+        self.host.probe.invalidate()
         self.frames.clear()
         self.deferred.clear()
         self.trace_deferred = False
@@ -41,6 +42,7 @@ class WorkspaceRenderer:
 
     def draw(self, settings, *, colors_only=False, colors=None):
         h = self.host
+        h.probe.invalidate()
         pipeline = h.pipeline
         pipeline.ensure_clim_count(len(h.datasets))
         pipeline.begin_frame(h.datasets, settings)

@@ -156,6 +156,37 @@ class WorkspaceInteraction(unittest.TestCase):
             self.assertGreater(narrow[0], 340)
             self.assertLess(narrow[1], 660)
 
+    def test_three_panels_fit_a_dense_section_on_a_short_screen(self):
+        from seisview import style
+        from seisview.volume import SeisVolume
+
+        class ShortScreen:
+            def availableGeometry(self):
+                return QtCore.QRect(0, 0, 1280, 688)
+
+        w = self.win
+        w.screen = lambda: ShortScreen()
+        w._size_mode, w._user_size = "smart", None
+        face = np.linspace(-1, 1, 1024, dtype="f4")[None, :]
+        with patch.object(style, "reduce_motion", True):
+            install(w, SeisVolume("dense", np.broadcast_to(face, (9, 601, 1024))))
+            if "right" not in w._layout_vis():
+                w._toggle_content("right")
+            self.app.processEvents()
+            self.assertEqual(set(w._layout_vis()), {"slice", "right", "trace"})
+            plot = w.panels[0].view.image_rect()
+            self.assertLessEqual(w.height(), 688)
+            self.assertGreaterEqual(plot.height(), 200)
+            self.assertTrue(.93 <= plot.width()/plot.height() <= 1.10, plot.size())
+            self.assertGreaterEqual(w.playhead.width(), 120)
+            w._toggle_content("right")
+            self.app.processEvents()
+            self.assertGreater(w._head_pads["slice"].geometry().width(), 0)
+            w._toggle_content("right")
+            self.app.processEvents()
+            self.assertEqual(w._head_pads["slice"].geometry().width(), 0)
+            self.assertGreaterEqual(w.slice_title.width(), w.slice_title.sizeHint().width())
+
     def test_analysis_manual_size_and_split_survive_recreate(self):
         w = self.win
         w.open_analysis()

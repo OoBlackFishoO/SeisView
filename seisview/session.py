@@ -50,6 +50,7 @@ class Entry:
     alias: str = ""
     scale_sources: tuple = ()
     scale_roles: tuple = ()
+    component: str = ""
 
     def label(self) -> str:
         """菜单里显示的名字：文件名 + 变量名（同一文件多个变量时才加）。"""
@@ -96,7 +97,7 @@ def _entry_from_dict(raw) -> Entry | None:
     if not (isinstance(roles, list) and 1 <= len(roles) <= 3 and all(r in SLICE_MODES for r in roles)):
         roles = []
     return Entry(path=path, key=key or "", name=name or "", scales=tuple(scales),
-                 scale_roles=tuple(roles),
+                 scale_roles=tuple(roles), component=str(raw.get("component") or ""),
                  alias=raw["alias"].strip()[:48] if isinstance(raw.get("alias"), str) else "",
                  fingerprint=str(raw.get("fingerprint", "")),
                  scale_sources=valid_sources(raw.get("scale_sources")) if scales else (),
@@ -104,7 +105,7 @@ def _entry_from_dict(raw) -> Entry | None:
 
 
 def _entry_to_dict(entry: Entry) -> dict:
-    return {"path": entry.path, "key": entry.key, "alias": entry.alias, "name": entry.name,
+    return {"path": entry.path, "key": entry.key, "alias": entry.alias, "name": entry.name, "component": entry.component,
             "mode": entry.mode, "pos": _clip_pos(entry.pos),
             "scale_sources": list(entry.scale_sources), "scale_roles": list(entry.scale_roles),
             "scales": list(entry.scales), "fingerprint": entry.fingerprint}

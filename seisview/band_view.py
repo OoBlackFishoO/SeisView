@@ -65,7 +65,7 @@ class BandGrid(QtWidgets.QFrame):
         self._drag = None
         for i in range(4):
             plot = Plot()
-            plot.setMinimumSize(180, 112)
+            plot.setMinimumSize(180, 100)
             plot.vb.invertY(True)
             image = pg.ImageItem(axisOrder="row-major")
             plot.addItem(image)
@@ -91,7 +91,7 @@ class BandGrid(QtWidgets.QFrame):
             grid.addWidget(plot, i//2, i%2)
         self.message = QtWidgets.QLabel(self)
         self.message.setAlignment(Qt.AlignCenter)
-        self.message.setStyleSheet(f"background:{style.PANEL}; color:{style.TEXT_DIM};")
+        self.message.setObjectName("BandMessage")
         self.message.hide()
 
     def resizeEvent(self, ev):

@@ -296,6 +296,13 @@ class SliceView(pg.PlotWidget):
         super().__init__(parent, background=style.GL_BG, enableMenu=False)
         self.setMouseEnabled(x=True, y=True)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        # The very first time tick is centered on the image's upper edge.
+        # Give half a line of type room above it, including in the shared grid.
+        self.getPlotItem().layout.setContentsMargins(2, 9, 6, 2)
+        # Section labels already include their calibrated units. A resize
+        # should only lay out new ticks, not rebuild four rich-text titles.
+        for side in ("top", "bottom", "left", "right"):
+            self.getAxis(side).enableAutoSIPrefix(False)
 
         vb = self.getViewBox()
         vb.setDefaultPadding(0.0)
@@ -547,6 +554,13 @@ class SliceView(pg.PlotWidget):
         tag.setVisible(True)
 
     def keyPressEvent(self, ev) -> None:                # noqa: N802 （Qt 接口名）
+        if ev.matches(QtGui.QKeySequence.Copy):
+            ev.ignore()  # Copy raw samples from the workspace, never plot pixels.
+            return
+        if (ev.modifiers() == QtCore.Qt.NoModifier and ev.key() in
+                (QtCore.Qt.Key_Space, QtCore.Qt.Key_PageUp, QtCore.Qt.Key_PageDown)):
+            ev.ignore()  # Let the main window operate playback instead of scrolling the scene.
+            return
         if (ev.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier
                 and ev.key() in (QtCore.Qt.Key.Key_Left, QtCore.Qt.Key.Key_Right)
                 and self._line.isVisible()):
@@ -575,10 +589,14 @@ class SliceView(pg.PlotWidget):
                        if self._on_reference_line(ev.position())
                        else QtCore.Qt.CursorShape.ArrowCursor)
         cell = self._to_cell(self.mapToView(ev.position()))
-        if cell is not None:
+        if (cell is not None and not ev.buttons()
+                and self.image_rect().contains(ev.position().toPoint())):
             self.hovered.emit(cell[0], cell[1])
+        else:
+            self.hover_left.emit()
 
     def mousePressEvent(self, ev) -> None:
+        self.hover_left.emit()
         is_left = ev.button() == QtCore.Qt.MouseButton.LeftButton
         self._picked_on_release = self._skip_release = False
         if is_left and self._on_reference_line(ev.position()):
@@ -702,7 +720,7 @@ class SlicePanel(QtWidgets.QFrame):
     """一个数据集对应的剖面面板：标题行（抓手 + 线型图例 + 数据源名）+ 剖面视图。
 
     多数据对比时并排出现若干块，每块标题带数据源识别色，方便一眼对上哪块是哪份数据。
-    单份数据时不显示标题文字（只保留图例），避免和上方面板标题重复。
+    单份数据时收起整行标题，留出更多高度给剖面和坐标轴。
 
     **坐标读数不在标题行**，而是浮在剖面右下角（见 :attr:`hover`）：标题行要放
     "哪份数据 + 当前切片"，读数要放"光标处的索引与物理量"，两者的长度互不相干，
@@ -720,6 +738,9 @@ class SlicePanel(QtWidgets.QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("Panel")
+        self._accent = None
+        self._line_style = None
+        self._selected = False
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(4)
@@ -736,7 +757,7 @@ class SlicePanel(QtWidgets.QFrame):
         head.addWidget(self.grab_handle)
         # 线型小图例：一眼看出这块面板上的曲线是用哪种颜色/线型画的
         self.swatch = QtWidgets.QLabel()
-        self.swatch.setFixedSize(24, 10)
+        self.swatch.setFixedSize(20, 10)
         self.swatch.setVisible(False)
         head.addWidget(self.swatch)
         self.title = _TitleLabel()
@@ -748,7 +769,8 @@ class SlicePanel(QtWidgets.QFrame):
         self.remove_source = QtWidgets.QToolButton()
         self.remove_source.setObjectName("RailBtn")
         self.remove_source.setFixedSize(22, 22)
-        self.remove_source.setText("×")
+        self.remove_source.setIcon(QtGui.QIcon(icons.close(14, style.TEXT_DIM)))
+        self.remove_source.setIconSize(QtCore.QSize(14, 14))
         self.remove_source.setCursor(QtCore.Qt.PointingHandCursor)
         head.addWidget(self.remove_source)
         lay.addWidget(self.header)
@@ -777,19 +799,55 @@ class SlicePanel(QtWidgets.QFrame):
     def set_title(self, text: str, color: tuple[int, int, int, int] | None = None,
                   show: bool = True,
                   line_style: tuple[str, str] | None = None) -> None:
+        self.header.setVisible(bool(show) and bool(text))
         self.title.setText(text)
         self.title.setVisible(bool(show) and bool(text))
         self.remove_source.setVisible(bool(show) and bool(text))
         if show and text:
             self.remove_source.setAccessibleName(f"从对比移除 {text.split('　')[0]}")
+        if self._accent != color:
+            self._accent = color
+            self.update()
         css = f"color: rgb({color[0]}, {color[1]}, {color[2]});" if color else ""
         if self.title.styleSheet() != css:
             self.title.setStyleSheet(css)
-        if line_style is None:
-            self.swatch.setVisible(False)
-        else:
-            self.swatch.setPixmap(line_swatch_pixmap(line_style))
-            self.swatch.setVisible(True)
+        if self._line_style != line_style:
+            self._line_style = line_style
+            if line_style:
+                self.swatch.setPixmap(line_swatch_pixmap(line_style, self.swatch.width()))
+            self.swatch.setVisible(line_style is not None)
+
+    def set_selected(self, selected: bool) -> None:
+        """Mirror the source rail selection without changing panel geometry."""
+        if self._selected == selected:
+            return
+        self._selected = selected
+        self.update(QtGui.QRegion(self.rect()).subtracted(QtGui.QRegion(self.view.geometry())))
+
+    def frame_ink(self):
+        if not self._selected or not self._accent or self.header.isHidden():
+            return QtGui.QColor(style.LINE)
+        color = QtGui.QColor(*self._accent)
+        color.setAlpha(176)
+        return color
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._selected or not self._accent or self.header.isHidden():
+            return
+        # A source-colored frame remains visible with the sidebar collapsed.
+        # The tint is confined to the header, outside the seismic image.
+        color = self.frame_ink()
+        with QtGui.QPainter(self) as painter:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            edge = QtCore.QRectF(self.rect()).adjusted(.75, .75, -.75, -.75)
+            outline = QtGui.QPainterPath()
+            outline.addRoundedRect(edge, 5, 5)
+            painter.setPen(QtGui.QPen(color, 1.5))
+            painter.drawPath(outline)
+            painter.setClipPath(outline)
+            color.setAlpha(20)
+            painter.fillRect(0, 0, self.width(), self.view.y(), color)
 
     def set_hover(self, text: str) -> None:
         """鼠标在画面上移动：更新读数并把它贴到右下角（见 :meth:`_place_hud`）。"""
@@ -868,6 +926,7 @@ class SlicePanel(QtWidgets.QFrame):
         """清空数据时把这一块彻底复位：图、叠加曲线、绿线、标题与坐标读数。"""
         self.view.reset()
         self.reset_hover()
+        self.set_selected(False)
         self.set_title("", show=False)
 
     def restyle(self) -> None:
@@ -882,6 +941,7 @@ class SlicePanel(QtWidgets.QFrame):
             self.grab_handle.setPixmap(icons.swap(14, style.TEXT_MUTE))
         else:
             self.grab_handle.setPixmap(icons.grab(14, style.TEXT_MUTE))
+        self.remove_source.setIcon(QtGui.QIcon(icons.close(14, style.TEXT_DIM)))
         self.view.restyle()
 
 

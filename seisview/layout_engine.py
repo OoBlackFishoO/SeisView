@@ -12,11 +12,13 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from shiboken6 import isValid as _qt_valid
 
 from . import icons, style
+from .motion import PaneSplitter, ResetSweep
 from .layout_config import (CAPSULE_KEY, GROUP_OF, KEY_PAIR, PANEL_LABELS,
                             PANEL_ORDER, PANEL_PRIORITY, PINNED_OF,
                             WORKSPACE_MARGIN)
 from .view2d import SlicePanel
 from .volume import volume_rank
+from .workspace import defer_plot_layouts
 from .widgets import (LAYOUT_TITLE, THREE_KEYS,
                       pair_layout, three_free_pair)
 
@@ -180,7 +182,7 @@ class LayoutEngine:
         root = getattr(h, "work_tree", None)
         inner = (h._tree or {}).get("inner")
         if root is None:
-            root = h.work_tree = QtWidgets.QSplitter()
+            root = h.work_tree = PaneSplitter()
             root.setHandleWidth(4)
             h._work_host_layout.addWidget(root)
 
@@ -195,7 +197,7 @@ class LayoutEngine:
         if len(h._layout_vis()) == 3:
             horizontal = preset in ("A", "AL")
             if inner is None:
-                inner = QtWidgets.QSplitter()
+                inner = PaneSplitter()
                 inner.setHandleWidth(4)
                 root.addWidget(inner)
             arrange(inner, not horizontal, [leaves[k] for k in slots[:2]])
@@ -226,6 +228,17 @@ class LayoutEngine:
         root, slots = h.work_tree, h._slots()
         leaves = {k: getattr(h, h._LEAF_OF[k]) for k in slots}
         h._tree.update(slots=slots, preset=plan.preset)
+        # Rotating the root and moving its pinned child creates several
+        # intermediate sizes. Avoid reallocating an OpenGL framebuffer for each.
+        with defer_plot_layouts(leaves.values()):
+            self._place_drop(plan, slots, leaves, root)
+            h._sync_panel_chips()
+            h._sync_header_pads()
+        h._update_references()
+        h._save_ui_state()
+
+    def _place_drop(self, plan, slots, leaves, root):
+        h = self.host
         if GROUP_OF[plan.preset] == 2:
             root.insertWidget(0, leaves[plan.first])
             horizontal = root.orientation() == QtCore.Qt.Horizontal
@@ -250,10 +263,6 @@ class LayoutEngine:
             sizes = [a.width(), c.width()] if horizontal else [a.height(), c.height()]
             root.setSizes(sizes[::-1] if leading else sizes)
             h._hold_content_min()
-        h._sync_panel_chips()
-        h._sync_header_pads()
-        h._update_references()
-        h._save_ui_state()
 
     def _apply_layout(self, key: str, first: str | None = None) -> None:
         """切到某个具体摆法；块数不够/多出来时**顺带对齐块数**（直接跳转，不置灰）。
@@ -434,6 +443,7 @@ class LayoutEngine:
                 icon.addPixmap(pixmap, QtGui.QIcon.Disabled)
             btn.setIcon(icon)
             btn.setAccessibleName(PANEL_LABELS[key])
+            btn.setAccessibleDescription("当前数据不可用" if not allowed else "已显示" if on else "已收起")
             btn.setToolTip(self.host._capsule_tip(key, on, allowed))
         # 圆点表示"剖面区里有几块" —— 低维对比数据不占剖面区，不该算进去
         n = len(self.host.render_slots())
@@ -454,6 +464,7 @@ class LayoutEngine:
         self.host.capsule.swap_btn.setEnabled(can_swap)
         self.host.capsule.swap_btn.setVisible(can_swap or n == 4)
         self.host.workspace.place_capsule()
+        self.host.capsule.swap_btn.setAccessibleName("交换面板")
         self.host.capsule.swap_btn.setToolTip(
             f"交换：「{PANEL_LABELS[f1]}」↔「{PANEL_LABELS[f2]}」" if can_swap
             else "至少显示两个面板才能交换位置")
@@ -471,6 +482,7 @@ class LayoutEngine:
         if getattr(self.host, "_reset_anim", None) is not None:
             return                      # 旋转动画在跑：图标交给它逐帧画，别抢
         cap.reset_btn.setIcon(self._reset_icon())
+        cap.reset_btn.setAccessibleName("恢复默认布局")
         cap.reset_btn.setToolTip("恢复默认布局")
 
     def _animate_reset_button(self) -> None:
@@ -489,27 +501,15 @@ class LayoutEngine:
         self._stop_reset_anim()
         if style.reduce_motion:
             return
-        anim = QtCore.QVariantAnimation(self.host)
-        anim.setDuration(style.MOTION["sweep"])
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(style.ease_out())
-
-        def _frame(value) -> None:
-            try:
-                cap.reset_btn.setIcon(self._reset_icon(70.0 + 360.0 * float(value)))
-            except RuntimeError:               # 窗口已关：动画随宿主一起没了
-                pass
+        anim = ResetSweep(cap.reset_btn, 18)
 
         def _done() -> None:
             self.host._reset_anim = None
             try:
-                cap.reset_btn.setIcon(self._reset_icon())
                 cap.reset_btn.setEnabled(True)
             except RuntimeError:               # pragma: no cover
                 pass
 
-        anim.valueChanged.connect(_frame)
         anim.finished.connect(_done)
         cap.reset_btn.setEnabled(False)
         self.host._reset_anim = anim
@@ -1086,8 +1086,8 @@ class LayoutEngine:
             frame = self.host.frameGeometry()
             win_w = min(win_w, avail.width() - max(0, frame.width()-self.host.width()) if anchor else avail.width()*.96)
             win_h = min(win_h, avail.height() - max(0, frame.height()-self.host.height()) if anchor else avail.height()*.94)
-        win_w = max(win_w, float(self.host.MIN_SIZE[0]))
-        win_h = max(win_h, float(self.host.MIN_SIZE[1]))
+        win_w = max(win_w, float(self.host.minimumWidth()))
+        win_h = max(win_h, float(self.host.minimumHeight()))
 
         # For a single automatically sized section, a short screen can take
         # height away from the plot after the trace has reached its minimum.
@@ -1100,7 +1100,11 @@ class LayoutEngine:
             lost = max(0., height + ch - win_h)
             plot_w = fit["slice"]["nat_w"] - _SECTION_PAD_W
             plot_h = fit["slice"]["nat_h"] - _SECTION_PAD_H
-            fit["slice"]["nat_w"] = max(450., fit["slice"]["nat_w"] - lost * plot_w / plot_h)
+            # Leave a small allowance for variation in tick label widths. On
+            # short screens the old 450 px floor stretched a nearly square
+            # section to 1.6:1 even with sufficient room for all three panes.
+            min_section = fit["slice"]["min_w"] + WORKSPACE_MARGIN
+            fit["slice"]["nat_w"] = max(min_section, fit["slice"]["nat_w"] - lost * plot_w / plot_h)
             fitted = self.host._natural_along(self.host.work_tree, True, shown, fit)
             win_w = min(win_w, max(self.host.MIN_SIZE[0], min_w, left_w + fitted + cw))
 
@@ -1349,6 +1353,9 @@ class LayoutEngine:
             panel.view.rangeEdited.connect(lambda p=panel: self.host.sync_viewports(p.slot))
             panel.picked.connect(lambda c, r, p=panel: self.host._on_pick(p.slot, c, r))
             panel.hovered.connect(lambda c, r, p=panel: self.host._on_hover(p.slot, c, r))
+            panel.view.hover_left.connect(self.host.probe.clear)
+            panel.view.getViewBox().sigRangeChanged.connect(self.host.probe.invalidate)
+            panel.view.getViewBox().sigResized.connect(self.host.probe.invalidate)
             panel.view.referenceDragged.connect(
                 lambda c, p=panel: self.host._on_reference_drag(p.slot, c))
             panel.view.traceStepped.connect(
@@ -1382,6 +1389,7 @@ class LayoutEngine:
         h.body_split.setVisible(not empty)
         h.slice_empty.setVisible(empty)
         h.btn_open.setVisible(not empty)
+        h._fit_topbar()
         h.welcome_settings.setVisible(empty)
         h.btn_recent.setText("最近文件" if empty else "最近")
         if empty:
@@ -1438,9 +1446,15 @@ class LayoutEngine:
             pad = int(max(cap.width(), cap.sizeHint().width()) + 2 * WORKSPACE_MARGIN)
         owner = self.host._top_right_owner()
         for key, item in self.host._head_pads.items():
-            item.changeSize(pad if key == owner else 0, 0,
-                            QtWidgets.QSizePolicy.Policy.Fixed,
+            width = pad if key == owner else 0
+            if item.sizeHint().width() == width:
+                continue
+            item.changeSize(width, 0, QtWidgets.QSizePolicy.Policy.Fixed,
                             QtWidgets.QSizePolicy.Policy.Minimum)
+            # QSpacerItem.changeSize does not invalidate the previous layout.
+            # Reclaim the toolbar's old slot as soon as it moves to a new pane.
+            getattr(self.host, key + "_head").invalidate()
+        self.host._fit_trace_legend()
 
     def _effective_shown(self) -> dict[str, bool]:
         return dict(self.host._content_shown)

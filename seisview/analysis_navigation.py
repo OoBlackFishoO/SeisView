@@ -21,6 +21,15 @@ class SliceTrack(PlayheadTrack):
         return (self._reference is not None and self._reference != self._pos
                 and abs(x-self._x_of(self._reference, self.width())) <= 5)
 
+    def _probe_at(self, x):
+        if not self._dragging and self._on_marker(x):
+            return self._reference
+        return super()._probe_at(x)
+
+    def _clear_pointer(self):
+        self._pressed_marker = None
+        super()._clear_pointer()
+
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton and self._on_marker(event.position().x()):
             self._pressed_marker = event.position().x()
@@ -99,6 +108,7 @@ class AnalysisNavigation(QtWidgets.QFrame):
         self._motion.timeout.connect(self.preview)
         self.track.seek.connect(self._seek)
         self.track.seekFinished.connect(self._commit)
+        self.track.stepped.connect(self.index.stepBy)
         self.index.valueChanged.connect(self._commit)
         self.hide()
 
@@ -138,6 +148,14 @@ class AnalysisNavigation(QtWidgets.QFrame):
         # Retain positions for other sources still using the old grid.
         grids = {self.key(ds.vol, axis) for ds in datasets for axis in ds.pos}
         self._local = {k: v for k, v in self._local.items() if k in grids}
+
+    def select_slice(self, ds, mode, index):
+        """Adopt the processing page's local slice without changing the workspace."""
+        key = self.key(ds.vol, mode)
+        if ds.pos[mode] == index:
+            self._local.pop(key, None)
+        else:
+            self._local[key] = index
 
     def position(self, ds, mode):
         return self._local.get(self.key(ds.vol, mode), ds.pos[mode])

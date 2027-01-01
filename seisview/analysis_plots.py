@@ -61,6 +61,34 @@ class PlotKey(QtWidgets.QWidget):
                 x += width+gap
 
 
+def _axis_ink(axis):
+    axis.setTextPen(style.TEXT_DIM)
+    axis.setPen(style.LINE_HI)
+    if axis.labelText or axis.labelUnits:
+        axis.setLabel(axis.labelText, units=axis.labelUnits, color=style.TEXT_DIM)
+
+
+def restyle_colorbar(bar):
+    _axis_ink(bar.axis)
+    if bar.axis is not bar.getAxis("left"):
+        _axis_ink(bar.getAxis("left"))
+
+
+def restyle_plots(root):
+    """Recolor cached and parked canvases in place, preserving linked ranges."""
+    for widget in root.findChildren(pg.PlotWidget):
+        widget.setBackground(style.GL_BG)
+        for side in ("left", "bottom"):
+            _axis_ink(widget.getAxis(side))
+        title = widget.getPlotItem().titleLabel
+        if title.text:
+            title.setText(title.text, color=style.TEXT)
+        if isinstance(widget, Plot):
+            widget.fit_button.restyle()
+        if isinstance(widget, Section) and widget.wave_line is not None:
+            widget.wave_line.setPen(style.ACCENT)
+
+
 class Plot(pg.PlotWidget):
     def __init__(self):
         super().__init__(background=style.GL_BG, enableMenu=False)
@@ -73,8 +101,7 @@ class Plot(pg.PlotWidget):
         self.setMinimumSize(230, 170)
         for side in ("left", "bottom"):
             axis = self.getAxis(side)
-            axis.setTextPen(style.TEXT_DIM)
-            axis.setPen(style.LINE_HI)
+            _axis_ink(axis)
             axis.enableAutoSIPrefix(False)
 
     def axes(self, x, y):
@@ -162,6 +189,7 @@ class Section(Plot):
 
     def __init__(self):
         super().__init__()
+        self.wave_line = None
         self.drag = None
         self._last_drag = None
         self.selecting = False
@@ -206,11 +234,12 @@ class Section(Plot):
         self.clear()
         self.rows, self.cols = face.shape
         self.wave = self.cols == 1
+        self.wave_line = None
         self.vb.invertY(not self.wave)
         if self.wave:
             self.axes(labels[1], "振幅")
             samples = face[:, 0]
-            self.plot(samples, pen=style.ACCENT, autoDownsample=True)
+            self.wave_line = self.plot(samples, pen=style.ACCENT, autoDownsample=True)
             finite = samples[np.isfinite(samples)]
             limit = float(np.max(np.abs(finite))) if finite.size else 1.
             limit = limit*1.08 or 1.
@@ -428,8 +457,13 @@ class SpectrumPlot(Plot):
 
     def __init__(self):
         super().__init__()
+        for side in ("left", "bottom"):
+            self.getAxis(side).setStyle(maxTickLevel=1)
         self.samples = []
+        self.comparison = None
+        self._bar_style = ("viridis", "dB")
         self.legend = self.addLegend(offset=(-10, 10), labelTextColor=style.TEXT)
+        self._compact_key = self._show_key = False
         self.image = pg.ImageItem(axisOrder="row-major")
         self._bar = None
         self.cursors = []
@@ -440,6 +474,21 @@ class SpectrumPlot(Plot):
             self.cursors.append(line)
         self._grid = self._curve_style = None
         self._curves = []
+        self._isolated = None
+
+    def restyle(self):
+        if self._bar is not None:
+            restyle_colorbar(self._bar)
+        self.legend.setLabelTextColor(style.TEXT)
+        for _, label in self.legend.items:
+            label.setText(label.text, color=style.TEXT)
+        if self._curve_style:
+            for curve, (index, _, _) in zip(self._curves, self._curve_style[-1]):
+                pen = QtGui.QPen(curve.opts["pen"])
+                pen.setColor(QtGui.QColor(style.SCREEN_LINES[index] if index >= 0 else style.ACCENT))
+                curve.setPen(pen)
+        if self._isolated is not None:
+            self._isolated.setBrush(style.ACCENT)
 
     @property
     def bar(self):
@@ -454,11 +503,21 @@ class SpectrumPlot(Plot):
             self._bar.hide()
         return self._bar
 
-    def curves(self, lines, unit, names, active):
+    def compact_legend(self, compact):
+        """The compact strip already labels each curve in its own source colour."""
+        self._compact_key = compact
+        self.legend.setVisible(self._show_key and not compact)
+
+    def curves(self, lines, unit, names, active, *, ylabel="振幅", limits=None, points=None,
+               quantity="magnitude"):
         self._hide_cursor()
+        self.comparison = None
         self.sample_data = (lines, unit)
         pens = view2d.screen_line_styles(len(names))
-        style_key = unit, active, tuple((i, names[i], pens[i]) for i, _, _ in lines)
+        if limits is not None:
+            pens = [(color, "solid") for color, _ in pens]
+            pens[-1] = (style.ACCENT, "solid")
+        style_key = unit, ylabel, active, limits is None, tuple((i, names[i], pens[i]) for i, _, _ in lines)
         if self._curve_style == style_key:
             # Scrubbing changes the samples, not the axes, pens or legend.
             for curve, (_, freq, amp) in zip(self._curves, lines):
@@ -467,14 +526,17 @@ class SpectrumPlot(Plot):
             self.clear()
             self.samples = []
             self.image.clear()
+            self.vb.setBackgroundColor(None)
             if self._bar is not None:
                 self._bar.hide()
-            self.legend.show()
+            self._show_key = limits is None
+            self.legend.setVisible(self._show_key and not self._compact_key)
             self.setTitle(None)
             self.showGrid(x=True, y=True, alpha=.16)
-            self.axes(f"频率 ({unit})", "振幅")
+            self.axes(f"频率 ({unit})", ylabel)
             self.addItem(self.cursors[0], ignoreBounds=True)
             self._curves = []
+            self._isolated = None
             for i, freq, amp in lines:
                 width = (2.5 if i == active else 1.4) if len(lines) > 1 else 1.8
                 curve = self.plot(freq, amp, pen=view2d.line_pen(pens[i], width),
@@ -482,26 +544,58 @@ class SpectrumPlot(Plot):
                 curve.setZValue(int(i == active))
                 self._curves.append(curve)
             self._curve_style = style_key
-        high = max(float(amp.max()) for _, _, amp in lines)
-        grid = (0., float(lines[0][1][-1]), 0., high*1.1 or 1., unit)
+        if points is not None and len(points):
+            if self._isolated is None:
+                self._isolated = pg.ScatterPlotItem(size=5, pen=None, brush=style.ACCENT)
+                self.addItem(self._isolated, ignoreBounds=True)
+            _, x, y = lines[0]
+            visible = points[::max(1, (len(points)+4095)//4096)]
+            self._isolated.setData(x[visible], y[visible])
+        elif self._isolated is not None:
+            self._isolated.clear()
+        low, high = limits if limits is not None else (0., max(float(amp.max()) for _, _, amp in lines))
+        grid = (0., float(lines[0][1][-1]), low*1.1, high*1.1 or 1., unit, ylabel, quantity)
         if grid != self._grid:
-            # A new peak changes the fit target, not an explicitly zoomed band.
-            same_band = self._grid and self._grid[:2] == grid[:2] and self._grid[-1] == unit
+            # Hold the selected frequency interval, including when switching
+            # between magnitude and gain. Their vertical ranges are unrelated.
+            same_band = (self._grid and self._grid[:2] == grid[:2] and self._grid[4] == unit
+                         and not self.fit_button.isHidden())
+            same_units = self._grid and self._grid[5:] == grid[5:]
             self._grid = grid
-            if same_band and not self.fit_button.isHidden():
+            if same_band:
                 self.full = grid[:2], grid[2:4]
                 self.fit_button.set_home(self.full)
+                if not same_units:
+                    self.setYRange(*grid[2:4], padding=0)
             else:
-                self.vb.setLimits(xMin=None, xMax=None, yMin=None, yMax=None,
+                self.vb.setLimits(xMin=grid[0], xMax=grid[1], yMin=None, yMax=None,
                                   minXRange=None, minYRange=None)
                 self.fit(*grid[:4])
 
     def heat(self, samples, names, current, axis, unit, depth):
+        self.comparison = None
+        spec = samples[current]
+        title = escape(names[current])
+        if len(samples) > 1:
+            value = f"峰值 {spec.db.max():.2f} dB" if spec.peak else "去均值后无能量"
+            title += f"　 ·　{value}"
+        self._show_heat(samples, spec, axis, unit, spec.db, (-depth, 0), "viridis", "dB", title)
+
+    def pair_heat(self, pair, values, axis, unit, levels, palette, ylabel):
+        self.comparison = pair
+        self._show_heat((pair.a, pair.b), pair.a, axis, unit, values, levels, palette, ylabel, None)
+
+    def _show_heat(self, samples, spec, axis, unit, values, levels, palette, ylabel, title):
         self._hide_cursor()
+        gap = render.GAIN_GAP if palette == "balance" and ylabel == "dB" else None
+        if self.vb.state["background"] != gap:
+            self.vb.setBackgroundColor(gap)
         if not self.samples:
             self._curve_style = None
             self._curves.clear()
+            self._isolated = None
             self.clear()
+            self._show_key = False
             self.legend.hide()
             self.showGrid(x=False, y=False)
             self.addItem(self.image)
@@ -509,21 +603,23 @@ class SpectrumPlot(Plot):
                 self.addItem(line, ignoreBounds=True)
             self.bar.show()
         self.samples = samples
-        spec = samples[current]
         self.sample_data = (spec, unit, axis)
         xname = f"{axis[0]} ({axis[1]})" if axis[1] else axis[0]
         self.axes(xname, f"频率 ({unit})")
-        title = escape(names[current])
-        if len(samples) > 1:
-            value = f"峰值 {spec.db.max():.2f} dB" if spec.peak else "去均值后无能量"
-            title += f"　 ·　{value}"
         self.setTitle(title, color=style.TEXT, size="12px")
-        self.image.setImage(spec.db, levels=(-depth, 0), autoLevels=False)
-        self.bar.setLevels((-depth, 0))
+        if self._bar_style != (palette, ylabel):
+            self._bar_style = palette, ylabel
+            self.bar.setColorMap(pg.ColorMap(np.linspace(0, 1, 256), render.lut(palette)))
+            self.bar.getAxis("left").setLabel(ylabel)
+            self.bar.axis.setWidth(60 if ylabel != "dB" else 45)
+            for line in self.cursors:
+                line.setPen(pg.mkPen((32, 77, 92, 220) if palette == "balance" else (255, 255, 255, 190)))
+        self.image.setImage(values, levels=levels, autoLevels=False)
+        self.bar.setLevels(levels)
         x, y = spec.x, spec.freq
         dx, dy = (x[1]-x[0])/2, (y[1]-y[0])/2
         x0, x1, y0, y1 = x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy
-        grid = (x0, x1, y0, y1, xname, unit, spec.db.shape)
+        grid = (x0, x1, y0, y1, xname, unit, values.shape)
         if self._grid != grid:
             keep = (self._grid and self._grid[4:6] == grid[4:6] and not self.fit_button.isHidden())
             previous = self.vb.viewRange() if keep else None
@@ -534,6 +630,13 @@ class SpectrumPlot(Plot):
                 span = [(max(lo, a), min(hi, b)) for (lo, hi), (a, b) in zip(previous, self.full)]
                 if all(b-a >= cell for (a, b), cell in zip(span, (2*dx, 2*dy))):
                     self.setRange(xRange=span[0], yRange=span[1], padding=0)
+
+    def _pair_reading(self, key):
+        pair = self.comparison
+        value = pair.values[key]
+        display = ("—" if not np.isfinite(value) else
+                   f"{value:+.2f} dB" if pair.operation == "gain" else f"{value:.5g}")
+        return f"{pair.a.values[key]:.5g}", f"{pair.b.values[key]:.5g}", display
 
     def _hide_cursor(self):
         for line in self.cursors:
@@ -564,8 +667,11 @@ class SpectrumPlot(Plot):
             x = f"{name}  {data.x[ix]:.5g} {suffix}".rstrip()
             if data.edge is not None and min(data.x[ix]-data.x[0], data.x[-1]-data.x[ix]) < data.edge[iy]:
                 x += " · 边缘"
-            levels = (spec.db[iy, ix] for spec in self.samples)
-            values = tuple(f"{db:.2f} dB" if db > -120 else "≤ −120 dB" for db in levels)
+            if self.comparison is not None:
+                values = self._pair_reading((iy, ix))
+            else:
+                levels = (spec.db[iy, ix] for spec in self.samples)
+                values = tuple(f"{db:.2f} dB" if db > -120 else "≤ −120 dB" for db in levels)
             self.reading.emit(f"频率  {data.freq[iy]:.5g} {unit}", x, values)
         else:
             freq = data[0][1]
@@ -575,8 +681,9 @@ class SpectrumPlot(Plot):
                 return
             self.cursors[0].setValue(freq[i])
             self.cursors[0].show()
-            self.reading.emit(f"频率  {freq[i]:.5g} {unit}", "振幅",
-                              tuple(f"{a[i]:.5g}" for _, _, a in data))
+            values = (self._pair_reading(i) if self.comparison is not None else
+                      tuple(f"{a[i]:.5g}" for _, _, a in data))
+            self.reading.emit(f"频率  {freq[i]:.5g} {unit}", "振幅", values)
 
     def save_png(self, path, caption):
         self._hide_cursor()

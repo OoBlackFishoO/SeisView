@@ -6,9 +6,28 @@ SeisView is a desktop visualization and conversion tool for seismic data. It pro
 
 ![Side-by-side comparison](assets/workspace-compare.png)
 
+## Find a tool
+
+Press **Ctrl+K** in the main or analysis window and search by Chinese name, abbreviation or shortcut. Try “Morlet 对比”, “相位对比”, “NMO” or “SSIM”. Use ↑ and ↓ to select, Enter to open and Esc to return. In the search field, **Ctrl+Tab** changes the category and **Ctrl+D** toggles a bookmark. Favorites and recent tools store command IDs only.
+
+Press **F1** to see the offline guide for the current method, including its specific A/B mode. In the tool list, toggle 指南 with F1 and use ↑ or ↓ to review each tool's inputs, controls and interpretation tips. F1 is also available in the velocity, migration and shearlet windows, including during geometry setup. In-app notes are in Chinese.
+
+With no data open, choose an analysis tool and click 用示例体验 or press **Ctrl+Enter**. The first group of examples covers a single volume, a twofold amplitude gain and a delay of three samples (6 ms) with zero fill. Choose 剖面处理 on the welcome screen to explore [CMP velocity and NMO](docs/velocity.en.md), [zero-offset migration](docs/migration.en.md) and [shearlets](docs/shearlet.en.md).
+
+With focus on a main plot, Space toggles playback and **Page Up / Page Down** step through slices. When the track has keyboard focus, ← and → step through slices and Home and End jump to the first and last slices. On short displays the spectrum readout spans both plots.
+
 ## Four-way comparison
 
 Open or drop up to four compatible datasets. With one dataset open, click ＋ 添加对比数据 below the filename to add another. Comparison controls appear when the second dataset loads. Single traces join the waveform comparison without occupying a section cell.
+
+With index synchronization enabled, hover over a section to read raw amplitudes from matching grids and slices in the status bar. With two matches, the status bar also shows the second value minus the first. AGC, display clipping and decimation leave these values unchanged.
+
+The 对比 panel has two independent options. Both are off by default and saved with the workspace.
+
+- **鼠标位置联动** marks the corresponding sample on other visible sections with a hollow circle. This also works with independent navigation when the grid, orientation and slice index match. Hovering preserves the active dataset, trace and zoom.
+- **高亮当前剖面** adds a colored outline and header tint to the active section. The dataset list identifies the active source even when all sections have matching borders.
+
+Hover over a sample and press **Ctrl+C** to copy zero-based shot, receiver and time indices, raw amplitudes and the difference when available. The tab-separated table retains full precision and leaves missing values blank. With both synchronization and mouse linking off, only the hovered dataset is copied. Text fields keep their own copy shortcut.
 
 The three view switches stay in the upper-right toolbar. The 3D switch stays dimmed when only 2D sections are open. Loading a volume enables it again.
 
@@ -36,14 +55,14 @@ Press **F6** to open the analysis window. Its bottom track uses zero-based shot 
 
 **质量分析** uses raw samples within the selected region. Drag the timeline or move the region for a live preview. Regions above 100,000 samples use a coarser preview grid. The final map uses the full selection and export waits for that calculation. Moving between shots updates the markers on cached shot curves. SNR, PSNR, local Pearson correlation, SSIM and per-shot curves compare matching grids A and B. The error is B minus A. PSNR uses the absolute peak of A over the selected region. SSIM uses twice this peak for its range, population moments and rectangular windows. Click the curves to inspect a shot. Structural coherence, zero-lag semblance and apparent dip need only one section. Dip is measured in index coordinates, positive down to the right. Interpret it as a local event orientation. Export maps as PNG or NPY with JSON and shot curves as PNG or CSV. Analysis controls remember their values across sessions.
 
-Press **F6** and choose 信号分析 (signals), 变换域分析 (Radon transforms), 属性与测量 (attributes, measurements and statistics), 对比分析 (difference and correlation), or 质量分析 (quality diagnostics). Drag a window on the left section to analyze raw samples. Tools that need a time axis open a shot gather when the workspace shows a time slice. Check the sample interval and spatial spacing in 数据 → 物理标尺 before interpreting physical units.
+Press **F6** and choose 信号分析 (signals), 变换域分析 (Radon transforms), 属性与测量 (attributes, measurements, statistics and zero-offset sections), 对比分析 (difference and correlation), or 质量分析 (quality diagnostics). Drag a window on the left section to analyze raw samples. Tools that need a time axis open a shot gather when the workspace shows a time slice. Check the sample interval and spatial spacing in 数据 → 物理标尺 before interpreting physical units.
 
 Heatmaps bound zoom and pan to the data. Double-click to reset. Hover to read a value, then move away to return to your pinned pick. Seeking on the same grid preserves zoom. While dragging the track, each preview shows the section and result for one slice. Radon previews during slice navigation use all selected channels at 41 scan parameters. A pause or release fills the remaining columns, reusing the preview. Narrow peaks between preview columns may appear only in the completed result. Export waits for completion.
 
 Each analysis tool retains its own selection, including separate gates for single-trace and averaged amplitude spectra. Dragging a Radon gate previews all selected traces at 5, 9, 21 or 41 parameters, depending on the workload. Release to complete the scan. A yellow point marks the strongest absolute stack. A hollow ring marks a manual pick. Toggle 显示轨迹 to show or hide its dashed trajectory.
 
 - **线性 Radon** scans 161 slopes along `t = τ + p(x − x_center)`. The stack averages linearly interpolated traces with zero padding outside the selection. Click the τ–p map to trace an event back to the section. The map shows absolute amplitude relative to the peak, with a default display range of 40 dB. Select a range from 30 to 100 dB. The NPY file preserves signed stack amplitudes.
-- **变换域分析 → 抛物线 / 双曲线** adds parabolic and hyperbolic stacking. The apex follows the gate center until you enter a channel index. Click 居中 to resume automatic centering. Parabolic moveout is measured at the gate edge farthest from the apex. The hyperbolic scan assumes uniform spacing and zero time at the first sample of the complete trace. Interpret velocity as a curve parameter. Check the geometry before using physical units. [Radon trajectories](https://pylops.readthedocs.io/en/v1.9.1/api/generated/pylops.signalprocessing.Radon2D.html)
+- **变换域分析 → 抛物线 / 双曲线** adds parabolic and hyperbolic stacking. The apex follows the gate center until you enter a channel index. Click 居中 to resume automatic centering. Parabolic moveout is measured at the gate edge farthest from the apex. The hyperbolic scan assumes uniform spacing. With calibrated sampling and a common recording delay, it uses the header start time by default. Clear the start-time checkbox to use zero at the first sample. The JSON sidecar records the effective origin in `time_origin_ms`. Interpret velocity as a curve parameter. Check the geometry before using physical units. [Radon trajectories](https://pylops.readthedocs.io/en/v1.9.1/api/generated/pylops.signalprocessing.Radon2D.html)
 - **互相关时移** compares aligned gathers at the same slice index. Positive lag means the target arrives later. An isolated peak with neighbors of like polarity supports three-point parabolic interpolation. The signed Pearson coefficient and gain refer to the strongest absolute integer peak. Check the trace order and physical origins. Revisit weak or ambiguous matches and peaks at the lag limit. CSV retains integer delays alongside the fractional estimates, with blanks for unavailable estimates.
 - **单道自相关** computes linear autocorrelation on one demeaned trace window, normalized by zero-lag energy. Inspect a lag, limit the range, display nonnegative lags only and save PNG or CSV. A yellow dot marks the strongest nonzero positive peak, a possible repeat interval. The dim dot mirrors it across the dashed zero-lag line. A hollow ring marks a manual pick.
 - **互相关时移** links A (reference), B (target) and the lag map. Click or drag the green line on any of the three plots to select a trace. The peak marker, readout and expanded waveforms follow the selected trace. A horizontal double arrow indicates the draggable line. Use 框选 and drag on either section to set a shared gate. Drawing, moving or resizing the gate previews the lag map using all selected traces and at least eight time samples. Trace selection resumes automatically. Clicks and drags beyond the gate select its nearest boundary trace. Moving or resizing the gate also keeps the selected trace inside its horizontal bounds. The lag overlay switches between dots and lines as you zoom. Open 图例与显示 to set the threshold, force either style or hide the overlay. Click 详情 in the footer for the fractional offset, integer peak, signed coefficient and gain. Weak picks fade. The line breaks at weak picks, missing traces and large jumps. Expand 单道波形 and enable 对齐 B to shift the displayed B waveform without modifying the input. A positive lag means B arrives later.
@@ -146,6 +165,8 @@ Click **浏览一份数据** to view the built-in synthetic data. Running `pytho
 | `.sgy` / `.segy` | Standard SEG-Y |
 | `.su` | Seismic Unix, no file header |
 
+For complex NPY, NPZ or MAT variables, choose the real part, imaginary part, magnitude or phase in radians for display and analysis. Full matrix conversion to NPY, NPZ or MAT preserves the complex values. Conversion of complex matrices to SEG-Y and SU is blocked.
+
 If a reader reports multiple arrays, including NPZ members or MAT variables, check several rows or use Ctrl or Shift to select them. The workspace holds up to four datasets. When opening multiple files, use ＋ 变量 to add a different member from the same source. In the sidebar, double-click a variable to compare it. If it is already loaded, ＋ 对比 is disabled and double-clicking the row locates the corresponding panel. Use 替换当前 to replace just the active dataset.
 
 When a `.npy` / `.npz` / `.mat` file is opened for the first time, SeisView asks for the physical meaning of each axis (shot, receiver, time) and remembers each variable separately. New members with the same shape can share one axis confirmation.
@@ -157,7 +178,11 @@ When a `.npy` / `.npz` / `.mat` file is opened for the first time, SeisView asks
 - The shot, receiver and time dimensions are taken from `FieldRecord`, the in-shot `TraceNumber` order and the samples.
 - When sources and receivers are at different positions, the receiver axis represents the in-shot trace number, and a time slice is a shot/trace index plane.
 - Reliable trace numbering preserves gaps as NaN. Review the summary when trace numbering is ambiguous.
-- Regular datasets with supported encodings load on demand. Other files may require a full read.
+- The reader verifies byte order, extended textual header count and fixed record lengths. Regular datasets with supported encodings load on demand. Some formats need a full read. Variable-length traces and indeterminate extended headers are unsupported.
+- Spacing estimates use sampled X/Y coordinates after sorting by shot and channel, accounting for coordinate scalars, gaps and feet. Verify irregular lines and angular coordinates. SU has no binary measurement-system flag, so verify linear units are metres.
+- Ambiguous SU files prompt for byte order when record size, trace headers and amplitudes cannot resolve it. Where incomplete shots share a plausible channel range, inspect the missing positions and confirm the channel grid or keep compact ordering. These choices are stored for this version of the file.
+- Verify conflicting sample intervals before analysis and resample if the actual intervals differ. When preserving geometry in SU, blank trace intervals are filled from a consistent source interval.
+- The main time axis is relative to the record start. Before subtracting, the difference view checks recording delays, trace order and available coordinates across the volume. If they disagree, 仍按索引比较 explicitly compares matching sample indices without resampling. Check full registration and amplitude units separately.
 
 ## Interface and controls
 
@@ -197,11 +222,30 @@ Press **F6** or choose 分析. You can minimize the analysis window and use the 
 - **Component preview** lets you select a band in the amplitude spectrum for the entire section. On the f-k spectrum, click a bin to see its slope or choose a propagation direction or a custom fan to filter the selection. Keep or exclude the component, hold 按住原图 to compare and use 清除 to reset. Input samples remain unchanged. Finite windows and transition bands can introduce leakage.
 - **f-k** uses a two-dimensional Hann taper on a time section with at least two channels and four time samples, up to 8 million samples. Positive wavenumbers represent propagation in the positive horizontal direction. Units are cycles per metre or per channel if spatial calibration is unavailable.
 - **Two-point measurements** report index differences, calibrated distances and time differences when available. Apparent velocity uses absolute distance divided by absolute time difference. Time slices omit velocity.
+- **Zero-offset section** (切片方向 → 零偏移距剖面) takes one unprocessed trace per shot from a shot × receiver × time cube. Click a column on the right to inspect its source on the left. The same-index mode assumes coincident shot and receiver indices. When known pitches differ, the default uses exact matches on two regular grids with the same origin and direction. Only integer receivers satisfying `shot × shot pitch = receiver × receiver pitch` qualify. For SEG-Y and SU, the tool first looks for unique matches in the trace headers using X/Y coordinates or the offset field when populated. Check the assumed trace order if the headers are missing. Unmatched or ambiguous shots keep empty columns. The raw output matrix is limited to 512 MiB. The example uses receiver 24 at shot 12.
 - **Regional statistics** use the same section and inclusive indices across compatible datasets. Energy sums the squared finite amplitudes. Pearson correlation and relative L2 error use common finite samples. Colored dots and numbers identify datasets in a fixed order. Hover over a header for its full name. Changing the reference moves the highlight and recalculates comparisons. Copied results and CSV files retain full names and the reference label.
 
 Move the pointer over any spectrum to see values below the plot for the same frequency bin across datasets. Readings remain visible when the pointer leaves. A new selection, trace or spectrum type clears them.
 
-With two to four datasets, click 切换 or press **Ctrl+Tab** to cycle through them in load order. The source selector also switches the section and spectrum together. Matching grids retain the slice, channel and selection. Amplitude spectra overlay by default and the active curve is thicker. Clear 叠加 for one curve.
+With two to four datasets, click 下一份 or press **Ctrl+Tab** to cycle through them in load order. The source selector also switches the section and spectrum together. Matching grids retain the slice, channel and selection. Amplitude spectra overlay by default and the active curve is thicker. Clear 叠加 for one curve.
+
+**Compare spectra** with 频谱对比 in the amplitude, STFT, Morlet CWT, f-x or f-k view. Choose reference A and target B. Both use the same slice, selection, transform settings and linear magnitude scale. The left panel shows A. Use A, B and 结果 on the right to inspect either input or the result. **Ctrl+Tab** swaps the two sources. Check channel order, time origin, units and sampling before comparing. SeisView does not align or resample the inputs.
+
+- **Magnitude difference** subtracts the magnitude of A from that of B. Red indicates an increase and blue a decrease.
+- **Gain** computes 20 log₁₀ of the B/A magnitude ratio. Bins below the common peak threshold in either spectrum are blank. In the comparison example, doubling the input gives +6.02 dB and swapping gives −6.02 dB.
+- **Residual spectrum** transforms the raw sample difference B − A. It reveals differences such as reversed polarity even when the two magnitude spectra match.
+
+Lower 色限 to 25% to reveal weak features beside a strong peak. The two inputs share a peak reference. Differences and residuals use their own absolute peak. Gain maps use a symmetric dB range and show excluded bins in gray. Color limits affect only the rendering.
+
+Save a three-panel PNG or the result alone. Amplitude CSV files include both spectra and the result. Two-dimensional results are saved as NPY with JSON metadata for coordinates, source order and calculation settings. Invalid gain values are empty in CSV and NaN in NPY.
+
+**Compare transforms and attributes.** Choose 变换对比 for a linear, parabolic or hyperbolic Radon scan or 属性对比 for instantaneous amplitude, phase or frequency. A and B share the gate, parameters and input scale. Press Ctrl+Tab to swap. The single-input Radon map shows dB relative to the peak. Paired maps use signed stack amplitudes. Phase differences follow the shortest arc in [−180°, 180°]. For A = 179° and B = −179°, the result is +2°. The phase-difference map is white at zero, blue for negative angles and orange for positive ones. Both ends meet at purple (±180°). Readouts and numerical exports retain the sign of a half-turn. An invalid input produces an invalid difference. Heatmaps show these samples in gray, while single-trace curves leave a gap. Frequency uses Hz or cycles per sample. Color limits affect only the display.
+
+**Transform tools** are available directly from 变换域分析 or Ctrl+K. Shearlets and velocity analysis use the entire time section within the analysis window. Switch sources and slices here, then choose 返回原分析 to return to your previous method, slice and selection. Choose 零偏移距成像 to open Stolt migration in a separate window.
+
+- **Velocity analysis and normal moveout** use one sorted CMP gather. Check the sampling and full offsets, then click 确认 CMP 并试算 to preview constant-velocity NMO. Choose 调整速度 to see the spectrum. Try another peak or confirm the first pick and add others. Exports exclude trial corrections. See [velocity analysis and NMO](docs/velocity.en.md).
+- **Zero-offset migration** requires a regular zero-offset line or a post-stack approximation with time starting at zero. Confirm the sample interval, image-point spacing and constant medium velocity. Pin a location to show the predicted diffraction on the input. See [2D Stolt migration](docs/migration.en.md).
+- **Shearlets** separate events by scale and direction. Click 沿线选方向 and draw along a reflection. Compare the selected contribution (保留该方向) and remainder (去掉该方向). Expand 方向与尺度 for individual bands, coefficients and energies. See [directional decomposition](docs/shearlet.en.md).
 
 Time-frequency, f-x and f-k maps use the full panel. Pan or zoom once and switch datasets to compare the same view. Double-click to reset. 统一色标 uses the highest spectral amplitude across aligned selections as 0 dB. A factor of two corresponds to 6.02 dB. Check that amplitude units agree. Hover for same-bin readings across datasets. Clear 统一色标 to normalize to the current dataset alone. Incompatible grids are excluded from joint comparisons and reopen at their own slice when selected. The main export button previews a high-resolution PNG using the active tool’s layout. Click the image for a 1:1 view, drag to pan and click again to fit. Switch the labels and background in the preview. Save always writes the entire image and remembers these options. Canceling the file chooser returns to the preview. Use its arrow to choose a result alone, a composite with selection and pick markers, or another format.
 
@@ -212,6 +256,11 @@ Time-frequency, f-x and f-k maps use the full panel. Pan or zoom once and switch
 | Spectrogram, f-x and f-k | SVG or the current dB matrix as NPY with axes, units, sampling, window and normalization in a JSON sidecar |
 | Autocorrelation | Waveform and correlation curve, or a CSV of the displayed lag range |
 | Radon and instantaneous attributes | Section and result, or NPY and JSON. A 2 × 2 PNG shows the selected data, envelope, phase and frequency together |
+| Paired transforms and attributes | PNG showing A, B and B − A together or the result alone. The NPY and JSON always describe B − A, including when A or B is selected. |
+| Velocity and NMO | CSV picks, NPZ arrays with axes and live fold, or a three-panel PNG with the corrected gather or mean stack |
+| Zero-offset section | All shots as PNG, or raw amplitudes as NPY (sample × shot) with JSON receiver indices and validity per shot |
+| Zero-offset migration | NPZ with amplitudes, envelope, coordinates and pin, or a paired PNG with predicted arrivals |
+| Shearlets | NPZ with coefficients, reconstruction, remainder, analysis window and energy fractions, or a paired PNG |
 | Cross-correlation | Both inputs and the lag map, plus the trace overlay when expanded. Matrix and axis data or per-trace CSV are also available |
 | Measurement | Measurement line and result table together, or copy the values |
 | Region | Save a PNG table with its reference labeled in the column header, copy the values or save CSV. The upper-right selector sets the reference for correlation and relative error |
@@ -226,6 +275,10 @@ Use 剖面排版 next to the export button to compose seismic sections at the cu
 Spectra require finite samples. From a time slice, spectra use the current shot gather. Measurement and statistics tables can be copied to a spreadsheet.
 
 ## Export and conversion
+
+For SEG-Y or SU sources, the default preserves the original 240-byte trace headers, order, delay, sampling interval and missing trace positions. Samples are written as IEEE float32. Manual workspace overrides do not replace file scales in this mode. SU cannot retain the binary feet flag, so keep such files in SEG-Y.
+
+To rebuild headers, choose a fixed receiver line (receiver X = R × spacing), a rolling line (receiver X = source X + R × spacing), or no coordinates. Rebuilt geometry starts at zero time and zero coordinates. Offsets are rounded to whole metres. For matrix input, the default is a fixed receiver line. Analysis JSON includes source names, variables, scales and version. Processing NPZ files also include the app version.
 
 The top-bar **Export / Convert** button (`Ctrl+E`) provides the following content types:
 
@@ -261,7 +314,7 @@ Use the arrow keys to nudge a selection, Delete to remove it and Ctrl+Z or Ctrl+
 
 **Linked panels**　Open 联动与范围 in a 1 × 2, 1 × 3 or 2 × 2 sheet to link shot indices or display windows. Trace and sample indices start at zero and include both endpoints. Density panels can share color limits or use individual bounds. Axis sharing remains independent. Residuals use matching windows and a common color map. Select a magnifier and click 联动各图 to move, resize or style the group together. Unlinking keeps the individual marks. Check the origin and trace order before linking. Incompatible grids block linked windows and insets.
 
-**Figure projects**　Use 保存工程 or **Ctrl+S** to save a .svfig project and **Ctrl+Shift+S** to save a copy. It records paths, variables, axis assignments, scales, panel positions, layout, typography, color limits and marks. Paths are relative where possible. Arrays and undo history are excluded. Reopening uses the current contents of the source files and prompts for missing files. Keep the corresponding input versions for reproducible results.
+**Figure projects**　Use 保存工程 or **Ctrl+S** to save a .svfig project and **Ctrl+Shift+S** to save a copy. It records paths, variables, axis assignments, scales, panel positions, layout, typography, color limits and marks. Paths are relative where possible. Arrays and undo history are excluded. Reopening checks file metadata and samples the beginning, middle and end. A changed source prompts you to use the new data, relocate the file or cancel. Sampling cannot detect every local edit. Keep the corresponding input versions for reproducible results.
 
 Density plots open on the current view with Chinese labels, a top horizontal axis, inward ticks, a four-sided frame and no color bar. Common-shot sections measure distance from the midpoint of the receiver array using the receiver spacing. The vertical axis shows zero-based sample indices and can switch to seconds. [See a synthetic grayscale section](assets/section-example.png).
 
@@ -307,7 +360,7 @@ Figure export provides the following settings:
 
 ## Build the Windows application
 
-Run `build.bat`; the output is:
+In a fresh Python 3.10 environment, install `python -m pip install -r requirements.lock.txt -r requirements.build.txt`. Run `build.bat` and test the extracted application with `SeisView.exe --desktop-check`. The executable is located here.
 
 ```text
 dist\SeisView\SeisView.exe
@@ -326,6 +379,19 @@ Run `python -X faulthandler -m unittest discover -s tests -t tests -v` from the 
 Run `python tests/benchmark_workspace.py --steps 36` to exercise four synthetic volumes of 9 shots × 601 traces × 1,024 samples with AGC off and with a 101-sample window. It checks shot order, cache counts and the final pixels after a rapid seek. The report includes elapsed time, GUI-thread section updates and actual intervals for a 10 ms timer. Offscreen timings do not measure monitor frame rates.
 
 ## Changelog
+
+### v0.10.0 compared with v0.9.13
+
+- **Spectral comparisons** Compare two datasets in the amplitude spectrum, STFT, Morlet CWT, f-x and f-k views. Inspect amplitude differences, gain or the spectrum of the residual. The two input spectra share an amplitude scale. Swap inputs and export the three panels or their numerical values.
+- **Radon and instantaneous attribute comparisons** Compare signed amplitudes for linear, parabolic and hyperbolic Radon transforms, as well as instantaneous amplitude, phase and frequency. Phase differences follow the shortest angle. Hyperbolic Radon can use the recorded time origin or start at zero and records the choice on export.
+- **Zero-offset profiles and imaging** Assemble one coincident trace per shot by matching indices, known spacing or header coordinates. Missing traces stay blank. Click through to the original shot or send a suitable section directly to 2D constant-velocity Stolt migration. Check focused points against predicted diffraction curves.
+- **Velocity analysis and NMO** Confirm full offsets for a single sorted CMP gather, scan velocities and try a velocity before accepting a pick. Compare original and corrected gathers, inspect the stack, and import or export picks.
+- **Shearlets** Draw along an event to retain or remove a direction. Explore scales, coefficients, reconstructed components and their energy fractions.
+- **Tool search and examples** Press Ctrl+K to find and bookmark tools or F1 for an offline guide. Try the new time-shift, velocity picking, migration and shearlet examples without importing a file.
+- **Linked readouts** Compare raw amplitudes and differences in the status bar. Press Ctrl+C to copy the location and values. Linked cursor markers and active section highlighting can be enabled independently. Both start off and are saved with the workspace.
+- **Data I/O** Improved SEG-Y and SU checks for byte order, extended text headers, sample intervals and coordinates. Review shared trace numbers when traces are missing. Conversion preserves original headers and order by default. Reordering preserves integer and double precision values. Inspect individual complex components or preserve the complex data in whole-volume NPY, NPZ and MAT exports.
+- **Data checks** Confirm index-based differences when recording origins or acquisition coordinates conflict. When a figure project detects a changed source file, choose whether to use it, locate a replacement or cancel.
+- **Navigation and stability** Smoother layout changes, better use of small windows, a slice-number preview on hover and preserved selections and zoom across theme changes. Fixed three-panel drag and drop, changes to the statistics reference when switching tools and a possible crash on the first transform.
 
 ### v0.9.13 compared with v0.8.11
 

@@ -1,5 +1,6 @@
 """Portable, editable figures. Only references and drawing settings go on disk."""
 from dataclasses import asdict
+import hashlib
 import json
 import math
 import os
@@ -7,11 +8,12 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import loaders, montage, tasks
+from . import __version__, loaders, montage, tasks
 from .models import MAX_DATASETS
 from .figure_assistant import apply_patch, controls, value
 from .figure_marks import Mark
 from .file_refresh import read_checked, source_roles
+from .sample import DELAYED
 from .volume import compare_plan
 from .workbench import display_state, prepare_display_limits
 
@@ -46,20 +48,45 @@ def fields(d):
                 low=("", d.levels.low), high=("", d.levels.high))
 
 
+def _fingerprint(path):
+    """Portable replacement check. Bound I/O even when the volume spans many GB."""
+    size = Path(path).stat().st_size
+    digest = hashlib.sha256()
+    chunk = 65536
+    with open(path, "rb") as stream:
+        for pos in sorted({0, max(0, (size-chunk)//2), max(0, size-chunk)}):
+            stream.seek(pos)
+            digest.update(stream.read(chunk))
+    return digest.hexdigest()
+
+
+def _identity(stamp):
+    # Keep the absolute source location out of portable .svfig files.
+    return stamp.rsplit("|", 3)[-3:] if stamp else []
+
+
 def reference(ds, folder=None):
     v = ds.vol
     item = dict(key=ds.key, name=v.name, alias=ds.alias, mode=ds.mode, pos=dict(ds.pos),
                 shape=list(v.shape), scales=[v.dt, v.dx, v.ds],
                 scale_sources=list(v.meta.get("scale_sources", ())))
+    if v.meta.get("complex_component"):
+        item["component"] = v.meta["complex_component"]
     if ds.path:
         try:
             item["path"] = os.path.relpath(ds.path, folder) if folder else str(Path(ds.path).absolute())
         except ValueError:  # separate drives
             item["path"] = str(Path(ds.path).absolute())
         item["roles"] = source_roles(ds)
+        stamp = loaders.source_version(ds.path)
+        expected = v.meta.get("file_version") or v.meta.get("header_version")
+        require(stamp and (not expected or expected == stamp), "原始文件已变化或丢失，请重新载入后保存工程。")
+        item["stamp"] = _identity(stamp)
+        item["sample_digest"] = _fingerprint(ds.path)
+        require(loaders.source_version(ds.path) == stamp, "保存时原始文件已变化，请重新导入。")
     else:
-        item["demo"] = v.meta.get("demo_gain")
-        require(item["demo"] in (1, 2), "请先将临时数据保存为文件，再创建工程。")
+        item["demo"] = v.meta.get("demo_kind", v.meta.get("demo_gain"))
+        require(item["demo"] in (1, 2, DELAYED), "请先将临时数据保存为文件，再创建工程。")
     return item
 
 
@@ -92,7 +119,7 @@ def capture(d, folder):
 
 
 def save(d, path):
-    data = json.dumps(capture(d, path.parent), ensure_ascii=False, allow_nan=False,
+    data = json.dumps(dict(capture(d, path.parent), app_version=__version__), ensure_ascii=False, allow_nan=False,
                       indent=2).encode("utf-8")
     require(len(data) <= MAX_BYTES, "工程过大，请减少标注后重试。")
     out = QtCore.QSaveFile(str(path))
@@ -174,7 +201,7 @@ def add_button(d, row):
     return button
 
 
-def parse(path, locate=None):
+def parse(path, locate=None, changed=None):
     with path.open("rb") as f:
         raw = f.read(MAX_BYTES + 1)
     require(len(raw) <= MAX_BYTES, "工程文件过大。")
@@ -192,7 +219,7 @@ def parse(path, locate=None):
             require(type(n) is int and n > 0 and type(src["pos"][axis]) is int
                     and 0 <= src["pos"][axis] < n and number(scale, 0, 1e12) and scale > 0)
         if "path" not in src:
-            require(src["demo"] in (1, 2))
+            require(src["demo"] in (1, 2, DELAYED))
             continue
         roles = src["roles"]
         require(isinstance(roles, list) and "time" in roles and len(roles) == len(set(roles))
@@ -209,8 +236,24 @@ def parse(path, locate=None):
                     raise tasks.Cancelled()
                 target = Path(name)
                 require(target.suffix.lower() in loaders.SUPPORTED_SUFFIXES)
-            found[file] = str(target)
-        src["path"] = found[file]
+            stamp = loaders.source_version(target)
+            require(stamp, f"无法读取 {target.name}")
+            mismatch = ((src.get("stamp") and src["stamp"] != _identity(stamp)) or
+                        (src.get("sample_digest") and _fingerprint(target) != src["sample_digest"]))
+            if mismatch and target == file:
+                if not changed:
+                    raise ValueError(f"工程引用的源文件已变化：{file.name}")
+                name = changed(file)
+                if not name:
+                    raise tasks.Cancelled()
+                target = Path(name)
+                require(target.suffix.lower() in loaders.SUPPORTED_SUFFIXES)
+                if target != file:
+                    stamp = loaders.source_version(target)
+            require(stamp and stamp == loaders.source_version(target), "源文件在检查时发生变化，请重试。")
+            found[file] = str(target), stamp, bool(mismatch)
+        src["path"], src["stamp"], src["replaced"] = found[file]
+        src.pop("sample_digest", None)
         if file.suffix.lower() == ".npy":
             src["key"] = Path(src["path"]).stem
     return data
@@ -219,19 +262,28 @@ def parse(path, locate=None):
 def _read_source(src, ctx, clim):
     ctx.check()
     if "path" in src:
-        if src.get("stamp") and loaders.source_version(src["path"]) != src["stamp"]:
+        version = loaders.source_version(src["path"])
+        stamp = src.get("stamp")
+        if ((stamp and stamp != version and stamp != _identity(version)) or
+                (src.get("sample_digest") and _fingerprint(src["path"]) != src["sample_digest"])):
             raise ValueError(f"源文件已变化或被移动，请重新打开 {Path(src['path']).name}")
+        if src.get("replaced"):
+            loaders.clear_caches()  # A replaced file may even have the previous mtime.
         v, infos = read_checked(src["path"], src["key"], src["roles"], src["shape"],
-                                src["scales"], ctx, clim=clim)
-        from . import calibration
-        calibration.describe(v, saved=src.get("scale_sources"))
+                                src["scales"], ctx, clim=clim, component=src.get("component"),
+                                sources=src.get("scale_sources", ()) if src.get("replaced") else ())
+        require(v.meta.get("file_version") == version, "源文件在读取时发生变化，请重试。")
+        if not src.get("replaced"):
+            from . import calibration
+            calibration.describe(v, saved=src.get("scale_sources"))
     else:
-        from .sample import build_sample_volume
+        from .sample import build_sample_volume, comparison_volume
         v, infos = build_sample_volume(), []
-        v.meta["demo_gain"] = src["demo"]
+        if src["demo"] == 1:
+            v.meta["demo_gain"] = 1
+        else:
+            v = comparison_volume(v, delayed=src["demo"] == DELAYED)
         v.dt, v.dx, v.ds = src["scales"]
-        if src["demo"] == 2:
-            v.data *= 2
         require(list(v.shape) == src["shape"], "示例数据版本已改变。")
     v.name = src["name"]
     return v, infos
@@ -283,7 +335,25 @@ def open_project(h, path):
                 h, f"请重新定位数据文件 · {file.name}", str(path.parent),
                 "地震数据 (*.npy *.npz *.mat *.sgy *.segy *.su)")[0]
 
-        data = parse(path, locate)
+        def changed(file):
+            box = QtWidgets.QMessageBox(h)
+            box.setWindowTitle("核对绘图工程的数据")
+            box.setTextFormat(QtCore.Qt.PlainText)
+            box.setText(f"{file.name} 与保存工程时的文件不同")
+            box.setInformativeText("使用新数据会重新读取振幅与文件标尺。请核对图中标注及色限。")
+            box.setDetailedText(str(file))
+            use = box.addButton("使用新数据", QtWidgets.QMessageBox.AcceptRole)
+            relink = box.addButton("重新定位", QtWidgets.QMessageBox.ActionRole)
+            cancel = box.addButton("取消", QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is use:
+                return file
+            if box.clickedButton() is relink:
+                return locate(file)
+            return None
+
+        data = parse(path, locate, changed)
         restore_group(h, data, "正在打开绘图工程")
         h._remember_session()
         h.export_service.open_dialog(project=(path, data))

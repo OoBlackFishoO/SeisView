@@ -35,7 +35,7 @@ def _amplitudes(block, window):
     return values
 
 
-def amplitude(section, dt, check=lambda: None):
+def amplitude(section, dt, check=lambda: None, *, subtract=None):
     """Mean of one-sided amplitudes, avoiding cancellation between opposed traces."""
     _check(section, dt)
     n, cols = section.shape
@@ -45,6 +45,8 @@ def amplitude(section, dt, check=lambda: None):
     for i in range(0, cols, chunk):
         check()
         block = _finite(section[:, i:i+chunk].T)
+        if subtract is not None:
+            block = block - _finite(subtract[:, i:i+chunk].T)
         values += _amplitudes(block, window).sum(axis=0)
     return fft.rfftfreq(n, dt), values/cols
 
@@ -91,6 +93,18 @@ class Spectrum:
     edge: np.ndarray | None = None  # Morlet edge margin in horizontal-axis units
 
 
+@dataclass(frozen=True)
+class Magnitude:
+    """Linear amplitudes before conversion to display dB or application of a floor."""
+    x: np.ndarray | None
+    freq: np.ndarray
+    values: np.ndarray
+    edge: np.ndarray | None = None
+
+    def as_db(self, allow_silent):
+        return replace(_image(self.x, self.freq, self.values, allow_silent), edge=self.edge)
+
+
 def _image(x, freq, amp, allow_silent):
     peak = amp.max()
     if peak == 0 and allow_silent:
@@ -117,6 +131,10 @@ def common_reference(images):
 
 
 def spectrogram(trace, dt, start=0, length=0, *, allow_silent=False):
+    return stft_magnitude(trace, dt, start, length).as_db(allow_silent)
+
+
+def stft_magnitude(trace, dt, start=0, length=0):
     _check(trace, dt)
     n = len(trace)
     if n < 8:
@@ -127,7 +145,7 @@ def spectrogram(trace, dt, start=0, length=0, *, allow_silent=False):
     hop = min(max(1, length//8, math.ceil(n/4096)), n-length)
     frames = np.lib.stride_tricks.sliding_window_view(_finite(trace), length)[::hop]
     centers = start + np.arange(len(frames))*hop + (length-1)/2
-    return _image(centers*dt, fft.rfftfreq(length, dt), _amplitudes(frames, _window(length)).T, allow_silent)
+    return Magnitude(centers*dt, fft.rfftfreq(length, dt), _amplitudes(frames, _window(length)).T)
 
 
 MORLET_ROWS = 128
@@ -164,6 +182,19 @@ def _short_morlet_bank(n, size, omega):
 
 
 def morlet(trace, dt, start=0, omega=6, *, allow_silent=False, check=lambda: None):
+    image, scale = _morlet_transform(trace, dt, start, omega, check)
+    image = image.as_db(allow_silent)
+    return replace(image, peak=image.peak*scale)
+
+
+def morlet_magnitude(trace, dt, start=0, omega=6, *, check=lambda: None):
+    image, scale = _morlet_transform(trace, dt, start, omega, check)
+    # The transform is computed on a scaled trace to keep the float32 FFT
+    # well conditioned. Restore its actual amplitude before comparing sources.
+    return replace(image, values=np.multiply(image.values, scale, dtype=np.float64))
+
+
+def _morlet_transform(trace, dt, start, omega, check):
     """Complex Morlet CWT magnitude over one gate at every input sample."""
     if trace.ndim != 1:
         raise ValueError("Morlet CWT 需要一条地震道。")
@@ -195,11 +226,14 @@ def morlet(trace, dt, start=0, omega=6, *, allow_silent=False, check=lambda: Non
             result = fft.ifft(coeff, axis=1, overwrite_x=True, workers=1)
             np.abs(result[:, :n], out=amp[part])
     check()
-    image = _image((start+np.arange(n))*dt, freqs/dt, amp, allow_silent)
-    return replace(image, peak=image.peak*scale, edge=np.sqrt(2.)*scales*dt)
+    return Magnitude((start+np.arange(n))*dt, freqs/dt, amp, np.sqrt(2.)*scales*dt), scale
 
 
 def fk(section, dt, spacing, *, allow_silent=False):
+    return fk_magnitude(section, dt, spacing).as_db(allow_silent)
+
+
+def fk_magnitude(section, dt, spacing):
     """Positive temporal frequency. cos(2π(ft-kx)) peaks at +k, in cycles per unit."""
     _check(section, dt)
     nt, nx = section.shape
@@ -216,7 +250,7 @@ def fk(section, dt, spacing, *, allow_silent=False):
     values = fft.rfft(centered, axis=0, overwrite_x=True)
     values = fft.ifft(values, axis=1, overwrite_x=True)
     amp = fft.fftshift(np.abs(values), axes=1)
-    return _image(fft.fftshift(fft.fftfreq(nx, spacing)), fft.rfftfreq(nt, dt), amp, allow_silent)
+    return Magnitude(fft.fftshift(fft.fftfreq(nx, spacing)), fft.rfftfreq(nt, dt), amp)
 
 
 def _blocks(data):

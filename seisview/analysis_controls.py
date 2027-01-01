@@ -9,9 +9,56 @@ Qt = QtCore.Qt
 ROW_HEIGHT = 32
 
 
+class TransformTabs(QtWidgets.QFrame):
+    """Keep actions in the same positions on Radon and full-section pages."""
+    curves = ("linear", "parabolic", "hyperbolic")
+    pages = ("shearlet", "velocity")
+
+    def __init__(self, inspector, *, processing=False):
+        from .analysis_dialog import button, segments
+        from .tool_catalog import TOOLS_BY_KEY
+        super().__init__()
+        self.inspector = inspector
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.items = {}
+
+        def action(key, title):
+            item = button(title, "AnalysisTab")
+            item.setCursor(Qt.PointingHandCursor)
+            item.clicked.connect(lambda: inspector.navigate_to(key))
+            row.addWidget(item)
+            return item
+
+        active = self.pages if processing else self.curves
+        for keys, start in ((self.curves, 0), (self.pages, 1)):
+            titles = [TOOLS_BY_KEY[k].title.removesuffix(" Radon") for k in keys]
+            if keys == active:
+                self.group = segments(row, titles, start=start)
+                self.items.update(zip(keys, self.group.buttons()))
+            else:
+                self.items.update((k, action(k, title)) for k, title in zip(keys, titles))
+        self.items["migration"] = action("migration", TOOLS_BY_KEY["migration"].title)
+        for key in self.curves:
+            self.items[key].setAccessibleName(TOOLS_BY_KEY[key].title)
+            self.items[key].setToolTip(TOOLS_BY_KEY[key].hint)
+
+    def sync(self):
+        from .tool_catalog import TOOLS_BY_KEY, unavailable
+        for key in (*self.pages, "migration"):
+            tool = TOOLS_BY_KEY[key]
+            reason = unavailable(tool, self.inspector.host, inspector=self.inspector)
+            item = self.items[key]
+            item.setEnabled(not reason)
+            suffix = "（在独立窗口打开）" if key == "migration" else ""
+            item.setToolTip(reason or tool.hint+suffix)
+
+
 def swap_button(description, callback):
     swap = ActionButton()
     swap.setObjectName("Ghost")
+    swap.setProperty("swapIcon", True)
     swap.setAccessibleName(description)
     swap.setToolTip(description)
     swap.setIcon(QtGui.QIcon(icons.swap(17, style.TEXT)))
@@ -29,6 +76,12 @@ class SourcePicker(AnalysisComboBox):
         super().__init__(parent)
         self.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(5)
+
+    def restyle(self):
+        with QtCore.QSignalBlocker(self):
+            for row in range(self.count()):
+                slot = self.itemData(row)
+                self.setItemIcon(row, style.source_icon(row if slot is None else slot))
 
     def initStyleOption(self, option):
         super().initStyleOption(option)
@@ -131,7 +184,12 @@ class RangeButton(ActionButton):
         d.instructions.setVisible(measure)
         d.reset.setVisible(not difference)
         d.reset.setText("清除测点" if measure else "")
-        d.reset.setIcon(QtGui.QIcon() if measure else QtGui.QIcon(icons.reset_view(17, style.TEXT_DIM)))
+        if measure or difference or style.reduce_motion:
+            d.reset_sweep.stop()
+        if measure or difference:
+            d.reset.setIcon(QtGui.QIcon())
+        else:
+            d.reset_sweep.refresh()
         d.reset.setIconSize(QtCore.QSize(17, 17))
         d.reset.setFixedWidth(d.reset.fontMetrics().horizontalAdvance("清除测点")+22 if measure else 38)
         d.reset.setAccessibleName("清除测点" if measure else "全范围")

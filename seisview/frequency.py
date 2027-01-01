@@ -22,6 +22,10 @@ def _check(section, dt):
 
 
 def fx(section, dt, first=0, *, per_trace=False, check=lambda: None):
+    return fx_magnitude(section, dt, first, per_trace=per_trace, check=check).as_db(True)
+
+
+def fx_magnitude(section, dt, first=0, *, per_trace=False, check=lambda: None):
     """Keep each column of the same one-sided spectrum used in the amplitude tab."""
     _check(section, dt)
     nt, nx = section.shape
@@ -37,7 +41,7 @@ def fx(section, dt, first=0, *, per_trace=False, check=lambda: None):
             np.divide(values, peaks, out=values, where=peaks > 0)
         amp[:, i:i+block] = values.T
     check()
-    return analysis._image(first + np.arange(nx), fft.rfftfreq(nt, dt), amp, True)
+    return analysis.Magnitude(first + np.arange(nx), fft.rfftfreq(nt, dt), amp)
 
 
 def _ramp(x):

@@ -304,10 +304,10 @@ class CorrelationView(QtWidgets.QWidget):
         self.clear_ridge()
         d.section.line.setPen(trace_pen())
         d.section.trace_gate.hide()
-        d.section.setMinimumHeight(170)
+        d.section.setMinimumHeight(112 if d.readout.compact else 170)
         p.plot.setMinimumHeight(135)
         d.section_head.insertWidget(d.section_head.indexOf(d.single_name), d.source, 1)
-        d.column.addWidget(d.section, 1)
+        d.column.insertWidget(1, d.section, 1)
         layout = p.layout()
         layout.insertWidget(layout.indexOf(p.help), p.stack, 1)
         for w in (d.section, p.stack):
@@ -332,6 +332,12 @@ class CorrelationView(QtWidgets.QWidget):
         self.clear_ridge()
         for curve in self.traces:
             curve.setData([], [])
+
+    def restyle(self):
+        if self._identity is not None:
+            self._identity = None
+            self._sync_identity()
+        self._legend(getattr(self, "_ridge_symbol", None))
 
     def _sync_identity(self):
         pair = self.d.source.currentIndex(), self.panel.target.currentData()
@@ -471,6 +477,7 @@ class CorrelationView(QtWidgets.QWidget):
             item.setData([], [])
 
     def _legend(self, ridge=None):
+        self._ridge_symbol = ridge
         items = [("box", "#ffb34c", "共同选区")]
         if not self.d.section.wave:
             items.append(("trace", GREEN, "当前道"))

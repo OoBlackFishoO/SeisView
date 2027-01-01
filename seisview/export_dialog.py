@@ -327,10 +327,7 @@ class ExportDialog(QtWidgets.QDialog):
         build_figure_form(self)
 
         # ---- SEG-Y / SU 专用参数
-        # 排版按"哪些是必填、哪些勾了才要填"分成两层：
-        #   ① 采样间隔 —— 任何情况下都要写，单独一行，标注"必填"
-        #   ② 规则坐标 —— 勾选才需要填下面两个间距，所以两个间距缩进放在复选框下面
-        # 这样不用读文字说明也能看出依赖关系。
+        # 保留道头时只读文件采样间隔，重建道头时才开放编辑。
         self.seis_box = QtWidgets.QFrame()
         self.seis_box.setObjectName("Panel")
         sbox = QtWidgets.QVBoxLayout(self.seis_box)
@@ -342,7 +339,7 @@ class ExportDialog(QtWidgets.QDialog):
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        lab_dt = QtWidgets.QLabel("采样间隔（必填）")
+        lab_dt = self.dt_title = QtWidgets.QLabel("采样间隔（必填）")
         lab_dt.setObjectName("Hint")
         self.spin_dt_us = WheelSafeSpinBox()
         self.spin_dt_us.setRange(1, 65535)
@@ -351,6 +348,8 @@ class ExportDialog(QtWidgets.QDialog):
         self.spin_dt_us.setMinimumWidth(120)
         row.addWidget(lab_dt)
         row.addWidget(self.spin_dt_us, 1)
+        self.file_dt = QtWidgets.QLabel()
+        row.addWidget(self.file_dt, 1)
         sbox.addLayout(row)
 
         self.need_label = QtWidgets.QLabel(
@@ -364,10 +363,18 @@ class ExportDialog(QtWidgets.QDialog):
         sline.setStyleSheet(f"color: {style.LINE}; background: {style.LINE}; max-height: 1px;")
         sbox.addWidget(sline)
 
-        self.chk_coords = MarkedCheckBox("写入坐标道头")
-        self.chk_coords.setChecked(True)
-        self.chk_coords.toggled.connect(self._sync_coords_enabled)
-        sbox.addWidget(self.chk_coords)
+        self.geometry_choice = WheelSafeComboBox()
+        self.geometry_choice.setAccessibleName("采集几何")
+        if self._vol.meta.get("header_version") and self._source_path:
+            self.geometry_choice.addItem("保留原始道头与道序", "original")
+        self.geometry_choice.addItem("固定检波点 · 炮检同起点", "fixed")
+        self.geometry_choice.addItem("随炮移动 · 每炮首道与炮点重合", "rolling")
+        self.geometry_choice.addItem("仅写炮号、道号和采样参数", "none")
+        sbox.addWidget(self.geometry_choice)
+        self.geometry_hint = QtWidgets.QLabel()
+        self.geometry_hint.setObjectName("Hint")
+        self.geometry_hint.setWordWrap(True)
+        sbox.addWidget(self.geometry_hint)
 
         self.coords_body = QtWidgets.QFrame()
         self.coords_body.setObjectName("SubPanel")
@@ -380,13 +387,13 @@ class ExportDialog(QtWidgets.QDialog):
         grid.setVerticalSpacing(6)
         self.spin_dx = WheelSafeDoubleSpinBox()
         self.spin_dx.setRange(0.0, 1e6)
-        self.spin_dx.setDecimals(3)
+        self.spin_dx.setDecimals(4)
         self.spin_dx.setValue(float(self._vol.dx))
         self.spin_dx.setSuffix(" m")
         self.spin_dx.setMinimumWidth(110)
         self.spin_ds = WheelSafeDoubleSpinBox()
         self.spin_ds.setRange(0.0, 1e6)
-        self.spin_ds.setDecimals(3)
+        self.spin_ds.setDecimals(4)
         self.spin_ds.setValue(float(self._vol.ds))
         self.spin_ds.setSuffix(" m")
         self.spin_ds.setMinimumWidth(110)
@@ -398,6 +405,9 @@ class ExportDialog(QtWidgets.QDialog):
             grid.addWidget(w, i, 1)
         body.addLayout(grid)
         sbox.addWidget(self.coords_body)
+        self.geometry_choice.currentIndexChanged.connect(self._sync_coords_enabled)
+        self.spin_dx.valueChanged.connect(self._sync_coords_enabled)
+        self.spin_ds.valueChanged.connect(self._sync_coords_enabled)
 
         self.body_lay.addWidget(self.seis_box)
         self.body_lay.addStretch(1)
@@ -476,8 +486,11 @@ class ExportDialog(QtWidgets.QDialog):
     def ds(self) -> float:
         return float(self.spin_ds.value())
 
+    def geometry_mode(self) -> str:
+        return self.geometry_choice.currentData()
+
     def with_coords(self) -> bool:
-        return self.chk_coords.isChecked()
+        return self.geometry_mode() != "none"
 
     def slice_axis(self) -> str:
         return self.combo_axis.currentData() or "shot"
@@ -772,13 +785,43 @@ class ExportDialog(QtWidgets.QDialog):
         return int(self._entries[self._active]["pos"].get(axis, 0))
 
     # ---------------------------------------------------------------- 状态同步
-    def _sync_coords_enabled(self) -> None:
-        """勾了「写入坐标道头」才需要填下面两个间距 —— 没勾就把它们置灰。
-
-        用置灰而不是隐藏：对话框高度不会跳，而且能看出"这里有两个参数，
-        勾上就能填"。（:disabled 的样式在 style.py 里，现在看得出来了。）
-        """
-        self.coords_body.setEnabled(self.chk_coords.isChecked())
+    def _sync_coords_enabled(self):
+        mode = self.geometry_mode()
+        self.coords_body.setVisible(mode in ("rolling", "fixed"))
+        self.spin_dt_us.setVisible(mode != "original")
+        self.file_dt.setVisible(mode == "original")
+        self.dt_title.setText("原始采样间隔" if mode == "original" else "采样间隔（必填）")
+        if mode == "original":
+            interval = self._vol.meta["header_scales"][0]
+            self.file_dt.setText(f"{interval*1e6:g} µs" if interval else "未记录，保留原值")
+            text = "沿用文件中的采样间隔、起始时间、炮检坐标和偏移距。缺道保持缺失。"
+            if self.fmt() == "su" and interval and self._vol.meta.get("blank_intervals"):
+                text += "SU 无卷头，将为间隔为空的道补写文件采样间隔。"
+            if self._vol.meta.get("dt_conflict"):
+                text = "原文件的采样间隔有冲突，请核对后统一时间采样。"
+            if calibration.conflicts(self._vol):
+                text += "工作区手动修改的间距不会写入原始道头。"
+            if self._vol.meta.get("feet") and self.fmt() == "su":
+                text = "SU 无法保存英尺单位。请改选 SEG-Y 或确认按米重新生成坐标。"
+        else:
+            text = "重建道头，时间从 0 开始。"
+            if mode == "none":
+                text += "不写入坐标和偏移距。"
+            elif mode == "rolling":
+                text += "检波排列随炮点平移，每炮取 R0 为零偏移距道。"
+            else:
+                text += "各炮共用同一排检波点。"
+                if self.dx() and self._vol.ns > 1:
+                    r = self.ds() / self.dx()
+                    match = f"R{round(r)}" if abs(r-round(r)) < 1e-7 and r < self._vol.nr else "无重合道"
+                    text += f"零偏移距示例　S0 → R0，S1 → {match}。"
+        count = self._vol.ns * self._vol.nr
+        if mode == "original":
+            count -= self._vol.meta.get("missing", 0)
+        self.need_label.setText(f"每道 {self._vol.nt} 个采样、共 {count} 道")
+        self.geometry_hint.setText(text)
+        if self.fmt() in exporter.SEISMIC_KEYS:
+            self.receipt.update_plan(self)
 
     def _sync_range(self, reset: bool = False) -> None:
         """把片层范围的上下限对到当前方向的片数，并按需摆好初值 / 置灰。"""
@@ -845,6 +888,8 @@ class ExportDialog(QtWidgets.QDialog):
         self.sheet.sync()
         self._sync_bar_controls()
         self.seis_box.setVisible(seis)
+        if seis:
+            self._sync_coords_enabled()
         self.slices_body.setVisible(content == "slices")
         self.figure_body.setVisible(self.is_image())
         lines = content in ("wiggle_image", "wave_image")
@@ -982,7 +1027,7 @@ class ExportDialog(QtWidgets.QDialog):
             output = f"{count} 个 {suffix} 文件"
             self.scale_label.setText(f"{detail}    ·    {output}")
         else:
-            self.scale_label.setText(exporter.describe(self._vol.data, self.fmt()))
+            self.scale_label.setText(exporter.describe(self._vol.matrix, self.fmt()))
 
     def _refresh_slice_texts(self) -> None:
         """逐剖面：只显示一两个即将生成的文件名示例。"""
@@ -1123,15 +1168,17 @@ class ExportDialog(QtWidgets.QDialog):
             return "\n".join(lines)
 
         n_shot, n_r, n_t = (int(v) for v in self._vol.shape)
-        size = exporter.size_text(int(self._vol.data.size) * 4)
+        size = exporter.size_text(self._vol.matrix.nbytes if fmt in exporter.MATRIX_KEYS else self._vol.data.size*4)
+        if self._vol.complex_data is not None:
+            lines.append("矩阵转换保留实部与虚部。")
         lines.append(f"内容：整卷数据 {n_shot} 炮 × {n_r} 道 × {n_t} 采样（约 {size}）")
         lines.append(f"保存到：{self.path()}")
         if fmt in exporter.SEISMIC_KEYS:
-            lines.append(f"采样间隔：{self.dt_us()} µs")
-            coords = ("附带规则坐标（道距 "
-                      f"{self.dx():g} m、炮距 {self.ds():g} m）" if self.with_coords()
-                      else "不带坐标")
-            lines.append(f"道头：写炮号 / 道号 / 采样参数；{coords}")
+            if self.geometry_mode() != "original":
+                lines.append(f"采样间隔：{self.dt_us()} µs")
+                if self.with_coords():
+                    lines.append(f"道距 {self.dx():g} m、炮距 {self.ds():g} m")
+            lines.extend([self.geometry_choice.currentText(), self.geometry_hint.text()])
         return "\n".join(lines)
 
     def _confirm(self) -> bool:
@@ -1175,6 +1222,8 @@ class ExportDialog(QtWidgets.QDialog):
             files = paths[0].name if paths else ""
         location = str(paths[0].parent) if paths else self.path()
         info = [names if exists else files, self.scale_label.text(), location]
+        if content == "volume" and self.fmt() in exporter.SEISMIC_KEYS:
+            info[1:1] = [self.geometry_choice.currentText(), self.geometry_hint.text()]
         box.setInformativeText("\n".join(part for part in info if part))
         box.setDetailedText(body)
         info_label = box.findChild(QtWidgets.QLabel, "qt_msgbox_informativelabel")
@@ -1267,6 +1316,16 @@ class ExportDialog(QtWidgets.QDialog):
         if self._is_source_path(path, self._source_path):
             self._fail("不能覆盖当前数据源文件，请换一个文件名。")
             return
+        if content == "volume" and self.fmt() in exporter.SEISMIC_KEYS:
+            if self._vol.complex_data is not None:
+                self._fail("复数矩阵请使用 NPY、NPZ 或 MAT 保留实部与虚部。")
+                return
+            if self.geometry_mode() == "original" and self._vol.meta.get("feet") and self.fmt() == "su":
+                self._fail(self.geometry_hint.text(), self.geometry_choice)
+                return
+            if self.geometry_mode() in ("fixed", "rolling") and min(self.dx(), self.ds()) <= 0:
+                self._fail("请设置大于零的道距和炮距。", self.spin_dx if not self.dx() else self.spin_ds)
+                return
         suffix_msg = self._suffix_message(path)
         if suffix_msg:
             self._fail(suffix_msg)

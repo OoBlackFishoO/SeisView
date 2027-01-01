@@ -15,7 +15,7 @@ from PySide6 import QtCore, QtWidgets
 
 from . import calibration, loaders, style, tasks
 from .display_pipeline import DisplayPipeline
-from .loaders import LoadCancelled, LoadError
+from .loaders import ComplexRequired, LoadCancelled, LoadError
 from .models import MAX_DATASETS, Dataset
 from .volume import (SeisVolume, compare_plan, compare_refusal, compare_summary,
                      volume_rank)
@@ -27,21 +27,42 @@ _LOG = logging.getLogger("seisview.dataset")
 LARGE_LOAD_BYTES = int(1.5 * 1024 ** 3)
 
 
+COMPONENTS = {"实部": np.real, "虚部": np.imag, "幅值": np.abs, "相位（弧度）": np.angle}
+
+
+def project_volume(vol, component):
+    if not np.iscomplexobj(vol.data):
+        if component:
+            raise LoadError("原复数变量已变为实数，请重新打开。")
+        return
+    if component not in COMPONENTS:
+        raise ComplexRequired(vol.data)
+    vol.complex_data = vol.data
+    vol.data = COMPONENTS[component](vol.data)
+    vol.meta["complex_component"] = component
+    vol.meta["summary"] = (f"{vol.ns} 炮 × {vol.nr} 道 × {vol.nt} 采样\n"
+                           f"复数 · {component}用于显示与分析，矩阵转换保留复数")
+    vol.name += " · " + component
+
+
 def read_samples(path, key, roles, scales, extra, ctx, report, clim=("auto", 1.0)):
     """Read on a worker with no references to Qt widgets."""
     def reading(fraction, message):
         if fraction < 1:
             report(fraction, message)
 
-    arr = loaders.load_array(path, key, progress=reading, cancel=ctx.cancelled)
+    arr = extra.get("_array")
+    if arr is None:
+        arr = loaders.load_array(path, key, progress=reading, cancel=ctx.cancelled)
     ctx.check()
     name = f"{Path(path).stem}·{key}"
     dt, dx, ds = scales
     if arr.ndim < 2:
-        arr = np.asarray(arr).ravel().astype(np.float32, copy=False)
+        arr = np.asarray(arr).ravel()
         roles = ["time"]
     vol = loaders.build_volume(name, arr, roles, dt=dt, dx=dx, ds=ds,
                                meta={**extra.get("meta", {}), "source_roles": list(roles)})
+    project_volume(vol, extra.get("component"))
     ctx.check()
     if clim[0] != "manual":
         report(0., "正在计算显示色限…")
@@ -91,6 +112,7 @@ def restore_sources(saved, defaults, ctx, failures=None):
                 failures[i] = "轴序变化"
                 continue
             extra = loaders.load_meta(path, entry.key)
+            extra["component"] = getattr(entry, "component", "")
             scales = entry.scales or tuple(extra.get(name) or fallback
                                            for name, fallback in zip(("dt", "dx", "ds"), defaults))
             mode = saved.display.get("clim_combo", "auto")
@@ -155,10 +177,49 @@ class DatasetService:
     def list_variables(self, path: str):
         """Keep metadata and header scans off the UI thread."""
         try:
-            return self.run_load(path, lambda ctx: loaders.list_variables(path), "正在扫描文件…")
+            return self._scan_variables(path)
         except tasks.Cancelled:
             self.host.status.setText("已取消扫描。")
             return []
+
+    def _scan_variables(self, path):
+        def scan():
+            def work(ctx):
+                try:
+                    return loaders.list_variables(path)
+                except loaders.AmbiguousSU as exc:
+                    return exc.with_traceback(None)
+            result = self.run_load(path, work, "正在扫描文件…")
+            if isinstance(result, loaders.AmbiguousSU):
+                raise result
+            return result
+
+        version = loaders.source_version(path)
+        try:
+            infos = scan()
+        except loaders.AmbiguousSU as exc:
+            self.pause_progress()
+            choices = [f"{label}    {exc.descriptions[order]}" for label, order in
+                       (("小端", "little"), ("大端", "big"))]
+            item, ok = QtWidgets.QInputDialog.getItem(
+                self.host, "确认 SU 字节序", f"{Path(path).name} 的两种字节序都符合记录长度。请核对首道。", choices, 0, False)
+            if not ok:
+                return []
+            loaders.choose_headers(exc.key, "endian", ("little", "big")[choices.index(item)])
+            infos = scan()
+        if infos and infos[0].grid_preview:
+            self.pause_progress()
+            choices = ["按共用道号排列，空位保留为 NaN", "按各炮道序紧排，不推断缺道"]
+            item, ok = QtWidgets.QInputDialog.getItem(
+                self.host, "核对共用道号", f"{Path(path).name} 可能存在缺道。请确认各炮使用同一套道号。\n"
+                + infos[0].grid_preview, choices, 0, False)
+            if not ok:
+                return []
+            if loaders.source_version(path) != version:
+                raise LoadError("核对期间文件发生变化，请重新打开。")
+            loaders.choose_headers(version, "grid", item == choices[0])
+            infos = scan()
+        return infos
 
     def _source_snapshot(self) -> tuple:
         """保存「数据」卡片当前的来源状态，失败时恢复。"""
@@ -408,13 +469,24 @@ class DatasetService:
             return None
         extra = loaders.load_meta(path, key)
         dt = float(extra.get("dt") or host.spin_dt.value())
-        data = arr.reshape(1, 1, -1).astype(np.float32, copy=False)
+        data = arr.reshape(1, 1, -1)
         vol = SeisVolume(name=f"{Path(path).stem}·{key}", data=data, dt=dt,
                           dx=float(host.spin_dx.value()),
                           ds=float(host.spin_ds.value()),
                           meta={**extra.get("meta", {}), "source_roles": ["time"]})
+        if np.iscomplexobj(data):
+            if silent or not (choice := self._component()):
+                return None
+            project_volume(vol, choice)
         calibration.describe(vol, "inherited" if host.datasets else "default")
         return vol
+
+    def _component(self):
+        self.pause_progress()
+        value, ok = QtWidgets.QInputDialog.getItem(
+            self.host, "选择复数分量", "显示、分析和图片使用所选分量。\n"
+            "转换为 NPY、NPZ 或 MAT 时保留完整复数。", list(COMPONENTS), 0, False)
+        return value if ok else None
 
     def read_volume(self, path: str, key: str, roles, dt: float, dx: float,
                     ds: float, extra: dict) -> SeisVolume:
@@ -427,9 +499,24 @@ class DatasetService:
         clim = self.host.clim_combo.currentData(), self.host.spin_manual.value()
 
         def work(ctx):
-            return read_samples(path, key, roles, (dt, dx, ds), extra, ctx, ctx.report, clim)
+            try:
+                return read_samples(path, key, roles, (dt, dx, ds), extra, ctx, ctx.report, clim)
+            except ComplexRequired as exc:
+                return exc.with_traceback(None)
 
-        return self.run_load(path, work, "正在读取数据…")
+        result = self.run_load(path, work, "正在读取数据…")
+        if isinstance(result, ComplexRequired):
+            if extra.get("_silent") or not (choice := self._component()):
+                raise tasks.Cancelled()
+            # The first pass already put the data into canonical axis order.
+            # Apply the chosen component without re-reading a large NPZ or MAT.
+            extra = dict(extra, component=choice, _array=result.array)
+            original_roles = roles
+            roles = ["shot", "recv", "time"]
+            vol = self.run_load(path, work, "正在读取复数分量…")
+            vol.meta["source_roles"] = list(original_roles)
+            return vol
+        return result
 
     def resolve_roles(self, path, info, silent=False):
         host, key = self.host, info.key
@@ -508,7 +595,7 @@ class DatasetService:
                 return None
 
         try:
-            vol = self.read_volume(path, key, roles, dt, dx, ds, extra)
+            vol = self.read_volume(path, key, roles, dt, dx, ds, dict(extra, _silent=silent))
         except (LoadCancelled, tasks.Cancelled):
             host.status.setText("已取消载入。")
             return None
@@ -740,8 +827,7 @@ class DatasetService:
         host._scale_undo = None
         calibration.share_missing((ds.vol for ds in host.datasets), host.coordinates)
         Reveal.cancel(host.body_split)
-        # Capture before disabling paint, which can produce an empty frame.
-        intro = Reveal.capture(host.welcome_content) if host.slice_empty.isVisible() else None
+        arriving = host.slice_empty.isVisible()
         host._window_target = None
         host._suppress_window_resize = True
         host.setUpdatesEnabled(False)
@@ -805,8 +891,10 @@ class DatasetService:
         finally:
             host._suppress_window_resize = False
             host.setUpdatesEnabled(True)
-        if intro is not None:
-            Reveal.start(host.body_split, intro, center=True, duration=style.MOTION["home"])
+        if arriving:
+            # Let the new data show through from frame one. Old sample labels
+            # would otherwise be drawn on top of unrelated traces during entry.
+            Reveal.tint(host.body_split, style.PANEL, .57, style.MOTION["reveal"])
         if animate_layout:
             host._animate_layout_change()
         host.update()

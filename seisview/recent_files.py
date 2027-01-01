@@ -49,7 +49,7 @@ class RecentRow(QtWidgets.QPushButton):
         self.setFixedHeight(max(48, self.fontMetrics().height()*2+12))
         self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         grid = QtWidgets.QGridLayout(self)
-        grid.setContentsMargins(12, 4, 8 if menu else 12, 4)
+        grid.setContentsMargins(12 if menu else 70, 4, 8 if menu else 34, 4)
         grid.setSpacing(1)
         grid.setColumnStretch(0, 1)
         self.title, self.directory = QtWidgets.QLabel(), QtWidgets.QLabel()
@@ -57,8 +57,6 @@ class RecentRow(QtWidgets.QPushButton):
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
             label.setTextFormat(Qt.PlainText)
             label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-            if not menu:
-                label.setAlignment(Qt.AlignCenter)
             grid.addWidget(label, n, 0)
         self.clicked.connect(self.open_entry)
         if menu:
@@ -136,7 +134,7 @@ class RecentRow(QtWidgets.QPushButton):
     def _labels(self):
         if not hasattr(self, "entry"):
             return
-        width = self.width()-26
+        width = self.width()-(26 if self.menu else 106)
         if self.menu:
             width -= self.badge.sizeHint().width()+36
             if self.group:
@@ -172,7 +170,7 @@ class RecentRow(QtWidgets.QPushButton):
     def paintEvent(self, ev):
         # Only the background and keyboard ring change. Keep child labels and layout intact.
         focus = self.property("keyFocus")
-        if not self.group and not self.branch and not focus and not self.property("pointed"):
+        if self.menu and not self.group and not self.branch and not focus and not self.property("pointed"):
             return
         with QtGui.QPainter(self) as p:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -180,7 +178,24 @@ class RecentRow(QtWidgets.QPushButton):
             if self.property("pointed"):
                 p.setBrush(QtGui.QColor(style.BTN_HOVER))
             p.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 6, 6)
-            if self.group:
+            if not self.menu and hasattr(self, "entry"):
+                suffix = Path(self.entry.path).suffix[1:].upper()
+                label = "SEG-Y" if suffix in ("SGY", "SEGY") else suffix[:5]
+                box = QtCore.QRectF(10, (self.height()-26)/2, 48, 26)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QtGui.QColor(style.CARD))
+                p.drawRoundedRect(box, 5, 5)
+                font = QtGui.QFont(style.MONO_FONT)
+                font.setPixelSize(12)
+                font.setWeight(QtGui.QFont.DemiBold)
+                p.setFont(font)
+                p.setPen(QtGui.QColor(style.ACCENT))
+                p.drawText(box, Qt.AlignCenter, label)
+                p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT if self.property("pointed") else style.LINE_HI),
+                                    1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.translate(self.width()-17, self.height()/2)
+                p.drawPolyline([QtCore.QPointF(-2, -4), QtCore.QPointF(2, 0), QtCore.QPointF(-2, 4)])
+            elif self.group:
                 p.setPen(QtGui.QPen(QtGui.QColor(style.ACCENT if self.isChecked() else style.TEXT_DIM),
                                     1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
                 p.translate(18, self.height()/2)

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from golden_utils import ensure_app, make_window, synthetic_volume
+from golden_utils import ensure_app, make_window, synthetic_volume, wait_until
 from PySide6 import QtCore, QtTest, QtWidgets
 
 from seisview import loaders, style
@@ -130,8 +130,12 @@ class InterfaceTest(unittest.TestCase):
         w.recent_shortcuts.refresh([Entry("D:/data/mme_output.npy", "mme_output")])
         row = w.recent_shortcuts.buttons[0]
         self.assertEqual(row.title.text(), "mme_output.npy")
+        row.layout().activate()
         for label in (row.title, row.directory):
-            self.assertTrue(label.alignment() & QtCore.Qt.AlignHCenter)
+            self.assertTrue(label.alignment() & QtCore.Qt.AlignLeft)
+            self.assertGreaterEqual(label.x(), 60)  # Format badge.
+            self.assertLessEqual(label.geometry().right(), row.width()-30)  # Open chevron.
+        self.assertEqual(row.title.x(), row.directory.x())
         entries = [Entry(f"D:/data/file&{n}.mat", f"shot_{n}") for n in range(5)]
         w._save_recent(entries)
         self.assertTrue(w.recent_shortcuts.isVisible())
@@ -346,6 +350,66 @@ class InterfaceTest(unittest.TestCase):
         w.btn_sample.click()
         self.assertTrue(w.left_wrap.isVisible())
 
+    def test_current_source_is_identifiable_without_resizing_or_showing_single_header(self):
+        w = self.w
+        self.assertTrue(w.panels[0].header.isHidden())
+        w._append_dataset(synthetic_volume(), "", "other")
+        wait_until(lambda: not w._window_anim_running() and not w._layout_animating())
+        self.app.processEvents()
+        geometry = [p.view.geometry() for p in w.panels]
+        self.assertFalse(w.chk_highlight.isChecked())
+        self.assertTrue(all(not p._selected for p in w.panels))
+        w.chk_highlight.click()
+        for k in (0, 1, 0):
+            w._on_active_changed(k)
+            self.app.processEvents()
+            self.assertTrue(all(p.header.isVisible() for p in w.panels))
+            self.assertEqual([i for i, p in enumerate(w.panels) if p._selected], [k])
+            self.assertEqual([p.view.geometry() for p in w.panels], geometry)
+            top = w.section_grid.mapTo(w.workspace, QtCore.QPoint()).y()
+            self.assertLess(w.capsule.geometry().bottom(), top)
+        w.chk_highlight.click()
+        self.assertFalse(any(p._selected for p in w.panels))
+        self.assertEqual([p.view.geometry() for p in w.panels], geometry)
+        w.clear_data()
+        w.btn_sample.click()
+        self.assertTrue(w.panels[0].header.isHidden())
+        self.assertFalse(w.panels[0]._selected)
+
+    def test_transport_keys_preserve_text_editing_and_toggle_only_once(self):
+        w = self.w
+        Qt = QtCore.Qt
+        key = QtTest.QTest.keyClick
+        chart = w.panels[0].view
+        chart.setFocus()
+        play = w.btn_play.icon().cacheKey()
+        self.assertFalse(w.btn_play.icon().isNull())
+        key(chart, Qt.Key_Space)
+        self.assertTrue(w._timer.isActive())
+        self.assertEqual(w.btn_play.text(), "暂停")
+        self.assertNotEqual(play, w.btn_play.icon().cacheKey())
+        key(chart, Qt.Key_Space)
+        self.assertFalse(w._timer.isActive())
+        self.assertEqual(w.btn_play.icon().cacheKey(), play)
+        w._on_slice_index(1)
+        key(chart, Qt.Key_PageDown)
+        self.assertEqual(w.pos["shot"], 2)
+        key(chart, Qt.Key_PageUp)
+        self.assertEqual(w.pos["shot"], 1)
+        track = w.playhead
+        track.setFocus()
+        key(track, Qt.Key_Home)
+        key(track, Qt.Key_Left)
+        self.assertEqual(w.pos["shot"], 0)
+        key(track, Qt.Key_Right)
+        self.assertEqual(w.pos["shot"], 1)
+        key(track, Qt.Key_End)
+        self.assertEqual(w.pos["shot"], w.vol.ns-1)
+        edit = w.slice_slider.editor
+        edit.setFocus()
+        key(edit, Qt.Key_Space)
+        self.assertFalse(w._timer.isActive())
+
     def test_rapid_header_clicks_and_interrupted_group_animation(self):
         w = self.w
         card = w.cards["data"]
@@ -361,14 +425,14 @@ class InterfaceTest(unittest.TestCase):
         w._set_all_groups(False)
         QtTest.QTest.qWait(35)
         w._set_all_groups(True, keys=["density"])
-        QtTest.QTest.qWait(270)
+        wait_until(lambda: w._group_anim is None, timeout=1500)
         self.assertEqual(card.anim_height, 0)
         self.assertEqual(card._body.height(), 0)
         self.assertGreater(w.cards["density"].anim_height, 100000)
         w._set_all_groups(True)
         card.toggle()
         card.toggle()
-        QtTest.QTest.qWait(270)
+        wait_until(lambda: w._group_anim is None and not card.in_motion(), timeout=1500)
         self.assertIsNone(card._batch)
         self.assertGreater(card.anim_height, 100000)
         self.assertGreater(card._body.height(), 0)

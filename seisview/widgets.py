@@ -9,7 +9,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from . import icons, render, style
-from .motion import ButtonFeedback, ToolButton
+from .motion import ButtonFeedback, ToolButton, roll
 from .loaders import VariableInfo, guess_roles, role_options
 from .volume import ROLE_LABELS, ROLE_RECV, ROLE_SHOT, ROLE_TIME
 
@@ -534,25 +534,67 @@ class PlayheadTrack(QtWidgets.QWidget):
 
     seek = QtCore.Signal(int)
     seekFinished = QtCore.Signal(int)
+    stepped = QtCore.Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(26)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setAccessibleName("切片进度")
+        self.setAccessibleDescription("方向键移动一片，Home 和 End 跳到首尾")
+        self._keyboard = False
         self._count = 0
         self._pos = 0
         self._reference = None
         self._hover = -1
         self._dragging = False
+        self._focus = QtCore.QVariantAnimation(self)
+        self._focus.setStartValue(0.)
+        self._focus.setEndValue(1.)
+        self._focus.setDuration(style.MOTION["hint"])
+        self._focus.setEasingCurve(style.ease_out())
+        self._focus.valueChanged.connect(self.update)
+        self._number = style.mono_font()
+        self._number.setPixelSize(12)
 
     def set_range(self, count: int, pos: int = 0) -> None:
         count = max(0, int(count))
         pos = max(0, min(int(pos), max(0, count - 1)))
         if (self._count, self._pos) == (count, pos):
             return
+        if self._count != count:
+            self._clear_pointer()
         self._count, self._pos = count, pos
         self.update()
+
+    def focusInEvent(self, event):
+        self._keyboard = event.reason() in (QtCore.Qt.TabFocusReason, QtCore.Qt.BacktabFocusReason)
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._keyboard = False
+        super().focusOutEvent(event)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if not event.modifiers() and not self._dragging and self._count > 1:
+            key = event.key()
+            if key in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right, QtCore.Qt.Key_Home, QtCore.Qt.Key_End):
+                self._clear_pointer()
+                self._keyboard = True
+                self.update()
+                if key in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right):
+                    self.stepped.emit(1 if key == QtCore.Qt.Key_Right else -1)
+                else:
+                    pos = 0 if key == QtCore.Qt.Key_Home else self._count-1
+                    self.seek.emit(pos)
+                    self.seekFinished.emit(pos)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def set_position(self, pos: int) -> None:
         pos = max(0, min(int(pos), max(0, self._count - 1)))
@@ -581,6 +623,9 @@ class PlayheadTrack(QtWidgets.QWidget):
         target = self._hover if self._dragging and hovering else self._pos
         x = self._x_of(target, w)
         accent = QtGui.QColor(style.ACCENT)
+        if self._keyboard:
+            p.setPen(QtGui.QPen(accent, 1))
+            p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 5, 5)
         p.setPen(QtGui.QPen(QtGui.QColor(style.LINE_HI), 2))
         p.drawLine(5, int(mid), w - 5, int(mid))
         spacing = max(1, min(10, w // 15))
@@ -589,6 +634,7 @@ class PlayheadTrack(QtWidgets.QWidget):
             p.drawLine(tick, int(mid - 2), tick, int(mid + 2))
         p.setPen(QtGui.QPen(accent, 2))
         p.drawLine(5, int(mid), round(x), int(mid))
+        mark = None
         if self._reference is not None and self._reference != target:
             mark = round(self._x_of(self._reference, w))
             p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 2))
@@ -596,14 +642,45 @@ class PlayheadTrack(QtWidgets.QWidget):
             p.setBrush(QtGui.QColor(style.TEXT_DIM))
             p.setPen(QtCore.Qt.NoPen)
             p.drawPolygon([QtCore.QPoint(mark-4, 3), QtCore.QPoint(mark+4, 3), QtCore.QPoint(mark, 8)])
-        if hovering and self._hover != target:
+        focus = float(self._focus.currentValue())
+        if focus:
+            halo = QtGui.QColor(accent)
+            halo.setAlphaF(.18 * focus)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(halo)
+            size = 4. + focus * (6. if self._dragging else 4.)
+            p.drawEllipse(QtCore.QPointF(x, mid), size, size)
+        if hovering and self._hover != target and self._hover != self._reference:
             xh = round(self._x_of(self._hover, w))
-            p.setPen(QtGui.QPen(QtGui.QColor(style.TEXT_DIM), 1))
+            p.setPen(QtGui.QPen(accent, 1))
             p.drawLine(xh, int(mid - 6), xh, int(mid + 6))
-        radius = 5.0 if self._dragging else 4.0 if hovering else 3.5
+        radius = 5.0 if self._dragging else 3.5 + .8 * focus
         p.setBrush(accent)
         p.setPen(QtCore.Qt.NoPen)
         p.drawEllipse(QtCore.QPointF(x, mid), radius, radius)
+        if hovering and self._count > 1 and (focus or self._dragging):
+            label = str(self._hover)
+            p.setFont(self._number)
+            box = self._preview_box(p.fontMetrics().horizontalAdvance(label) + 14, x, mark)
+            if box:
+                p.setOpacity(1. if self._dragging else focus)
+                p.setPen(QtGui.QColor(style.ACCENT if self._dragging else style.LINE_HI))
+                p.setBrush(QtGui.QColor(style.CARD))
+                p.drawRoundedRect(box, 5, 5)
+                p.setPen(QtGui.QColor(style.TEXT))
+                p.drawText(box, QtCore.Qt.AlignCenter, label)
+
+    def _preview_box(self, width, handle, marker):
+        """Use free track space only. Never cover a control or resize the bar."""
+        x = round(self._x_of(self._hover, self.width()))
+        for left in (x + 11, x - 11 - width):
+            right = left + width
+            if left < 1 or right >= self.width() - 1:
+                continue
+            if any(px is not None and left-7 < px < right+7 for px in (handle, marker)):
+                continue
+            return QtCore.QRect(left, (self.height()-20)//2, width, 20)
+        return None
 
     def set_reference(self, index: int | None) -> None:
         if self._reference != index:
@@ -623,16 +700,34 @@ class PlayheadTrack(QtWidgets.QWidget):
         return int(round(max(0.0, min(1.0, frac)) * (self._count - 1)))
 
     # ------------------------------------------------------------ 交互
+    def _probe_at(self, x):
+        return self._index_of(x)
+
+    def _clear_pointer(self):
+        self._dragging = False
+        self._hover = -1
+        roll(self._focus, False, instant=True)
+
+    def hideEvent(self, ev) -> None:
+        self._clear_pointer()
+        super().hideEvent(ev)
+
     def mousePressEvent(self, ev) -> None:
         if ev.button() == QtCore.Qt.MouseButton.LeftButton and self._count > 0:
+            self._keyboard = False
             self._dragging = True
             self._hover = self._index_of(ev.position().x())
+            roll(self._focus, True, instant=True)
             self.update()
             self.seek.emit(self._hover)
 
     def mouseMoveEvent(self, ev) -> None:
-        idx = self._index_of(ev.position().x())
+        if self._count <= 0:
+            return
+        idx = self._probe_at(ev.position().x())
         if idx != self._hover:
+            if self._hover < 0:
+                roll(self._focus, True)
             self._hover = idx
             self.update()
             if self._dragging:
@@ -642,13 +737,18 @@ class PlayheadTrack(QtWidgets.QWidget):
         if self._dragging and ev.button() == QtCore.Qt.LeftButton:
             self._dragging = False
             idx = self._index_of(ev.position().x())
-            self._hover = idx if self.rect().contains(ev.position().toPoint()) else -1
             self.seekFinished.emit(idx)
+            self._hover = (self._probe_at(ev.position().x())
+                           if self.rect().contains(ev.position().toPoint()) else -1)
+            roll(self._focus, self._hover >= 0)
         self.update()
 
     def leaveEvent(self, ev) -> None:
-        self._hover = -1
-        self.update()
+        if not self._dragging:
+            self._hover = -1
+            roll(self._focus, False)
+            self.update()
+        super().leaveEvent(ev)
 
 
 # ==================================================================== 色带选择
@@ -1284,23 +1384,23 @@ class PanelCapsule(QtWidgets.QFrame):
     """
 
     KINDS = ("trace", "slice", "side3d")
-    DOT_ON = 5                # 圆点直径
-    DOT_GAP = 3
-    IDLE_OPACITY = 0.55
+    DOT_ON = 3
+    DOT_GAP = 2
+    IDLE_OPACITY = 0.88
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("Capsule")
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QtWidgets.QHBoxLayout(self)
-        lay.setContentsMargins(5, 4, 5, 4)
+        lay.setContentsMargins(3, 2, 3, 2)
         lay.setSpacing(2)
         self.buttons: dict[str, QtWidgets.QToolButton] = {}
         for kind in self.KINDS:
             btn = ToolButton()
             btn.setObjectName("CapsuleBtn")
             btn.setIconSize(QtCore.QSize(20, 20))
-            btn.setFixedSize(24, 24)
+            btn.setFixedSize(27, 24)
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             lay.addWidget(btn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
             self.buttons[kind] = btn
@@ -1312,7 +1412,7 @@ class PanelCapsule(QtWidgets.QFrame):
         self.grid_btn = ToolButton()
         self.grid_btn.setObjectName("CapsuleBtn")
         self.grid_btn.setIconSize(QtCore.QSize(20, 20))
-        self.grid_btn.setFixedSize(24, 24)
+        self.grid_btn.setFixedSize(27, 24)
         self.grid_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.grid_btn.hide()
         lay.addWidget(self.grid_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
@@ -1321,17 +1421,17 @@ class PanelCapsule(QtWidgets.QFrame):
         self.swap_btn = ToolButton()
         self.swap_btn.setObjectName("CapsuleBtn")
         self.swap_btn.setIconSize(QtCore.QSize(20, 20))
-        self.swap_btn.setFixedSize(24, 24)
+        self.swap_btn.setFixedSize(27, 24)
         self.swap_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         lay.addWidget(self.swap_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         self.reset_btn = ToolButton()
         self.reset_btn.setObjectName("CapsuleBtn")
         self.reset_btn.setIconSize(QtCore.QSize(20, 20))
-        self.reset_btn.setFixedSize(24, 24)
+        self.reset_btn.setFixedSize(27, 24)
         self.reset_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         lay.addWidget(self.reset_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-        self.setFixedHeight(32 + self.DOT_ON + 3)
+        self.setFixedHeight(31)
         self._dots = 0
         self._effect = QtWidgets.QGraphicsOpacityEffect(self)
         self._effect.setOpacity(self.IDLE_OPACITY)
@@ -1341,8 +1441,10 @@ class PanelCapsule(QtWidgets.QFrame):
         self._fade.setEasingCurve(style.ease_out())
 
     def set_slice_dots(self, count: int) -> None:
-        self._dots = count if count >= 2 else 0
-        self.update()
+        count = count if count >= 2 else 0
+        if self._dots != count:
+            self._dots = count
+            self.update()
 
     def enterEvent(self, ev) -> None:                   # noqa: N802 （Qt 接口名）
         self._fade_to(1.0)
@@ -1368,7 +1470,7 @@ class PanelCapsule(QtWidgets.QFrame):
         btn = self.buttons["slice"]
         total = self._dots * self.DOT_ON + (self._dots - 1) * self.DOT_GAP
         x = btn.geometry().center().x() - total / 2.0 + self.DOT_ON / 2.0
-        y = btn.geometry().bottom() + 3 + self.DOT_ON / 2.0
+        y = self.height() - 4.
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         color = QtGui.QColor(style.ACCENT)
@@ -1650,6 +1752,9 @@ class FoldCard(QtWidgets.QFrame):
     def is_expanded(self) -> bool:
         return self._expanded
 
+    def in_motion(self) -> bool:
+        return self._batch is not None or self._anim.state() == QtCore.QAbstractAnimation.Running
+
     def restyle(self) -> None:
         """换主题：标题行的小图标与折叠箭头重画一遍（两张图都是按当时颜色现画的）。"""
         if self._icon_name:
@@ -1700,6 +1805,8 @@ class FoldCard(QtWidgets.QFrame):
             self.end_anim()
             return
         self._anim.stop()
+        extent = max(1, self._fields.sizeHint().height())
+        self._anim.setDuration(style.travel_ms(self.ANIM_MS, abs(target-start)/extent))
         self._anim.setStartValue(start)
         self._anim.setEndValue(target)
         self._anim.start()

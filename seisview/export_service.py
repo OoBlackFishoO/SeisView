@@ -173,9 +173,10 @@ class ExportService:
                     f"{exporter.LABEL_OF.get(dlg.fmt(), dlg.fmt())} "
                     f"文件 → {dlg.path()}")
                 return
-            out = exporter.export(dlg.path(), host.vol.data, dlg.fmt(),
+            out = exporter.export(dlg.path(), host.vol.matrix, dlg.fmt(),
                                   dt_us=dlg.dt_us(), dx=dlg.dx(), ds=dlg.ds(),
-                                  with_coords=dlg.with_coords(),
+                                  geometry=dlg.geometry_mode(), source=host.datasets[host.active].path,
+                                  version=host.vol.meta.get("header_version"),
                                   progress=on_progress, cancel=prog.wasCanceled)
         except exporter.ExportError as exc:
             timer.stop()
@@ -280,7 +281,7 @@ class ExportService:
                          f"数据 {i + 1}：{text}")
 
             part = exporter.export_slices(
-                dlg.path(), ds.vol.data, dlg.fmt(), mode=axis, name=name,
+                dlg.path(), ds.vol.matrix, dlg.fmt(), mode=axis, name=name,
                 start=a, stop=b, progress=cb, cancel=cancel)
             made.extend(part)
             base_count += unit

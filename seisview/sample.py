@@ -12,6 +12,20 @@ import numpy as np
 
 from .volume import SeisVolume
 
+DELAYED = "delay_3_samples"
+
+
+def comparison_volume(base: SeisVolume, *, delayed=False) -> SeisVolume:
+    """Only one change to the original noise realization, including on project restore."""
+    if delayed:
+        data = np.zeros_like(base.data)
+        data[..., 3:] = base.data[..., :-3]  # No wraparound from the tail.
+        name, meta = "B · 延后 3 点", {"demo_kind": DELAYED}
+    else:
+        data = base.data * 2
+        name, meta = "B · 2 倍增益", {"demo_gain": 2}
+    return SeisVolume(name, data, dt=base.dt, dx=base.dx, ds=base.ds, meta=meta)
+
 
 def _ricker(dt: float, f0: float = 30.0, half_width: float = 0.06) -> np.ndarray:
     n = max(2, int(round(half_width / dt)))

@@ -4,7 +4,7 @@ from functools import partial
 import numpy as np
 from PySide6.QtCore import Qt
 
-from . import analysis, calibration, style, tasks
+from . import analysis, calibration, render, style, tasks
 from .analysis_canvas import Panel, Sheet, Stroke, Table, draw_labels, paint_layers
 from .safe_write import staged
 from .volume import display_face
@@ -138,7 +138,7 @@ def _difference(d, sheet, kind):
     p = d.difference
     i, j = p.indices
     ds = p.sources[i]
-    sheet.title = "差值分析"
+    sheet.title = "差值分析 · 仅按索引，基准不同" if p.origin_note else "差值分析"
     sheet.source = (f"A   {d.source_names[i]}", f"B   {d.source_names[j]}")
     sheet.footer, (xlabel, ylabel, step) = _metadata(ds.vol, ds.mode, p.position)
     rows, cols = p.arrays[0].shape
@@ -207,8 +207,59 @@ def _sections(d, sheet, bands):
                                   integer_x=True, integer_y=not step))
 
 
+def _spectral_pair(d, sheet, kind):
+    from .analysis_dialog import AMPLITUDE, TIME_FREQ
+    pair = d.pair.result
+    a, b = pair.indices
+    name = d.kinds.checkedButton().text()
+    if d.kind == TIME_FREQ:
+        name = "Morlet CWT" if d.morlet_omega else "STFT"
+        sheet.footer += (f"     ·     ω₀ {d.morlet_omega}" if d.morlet_omega else
+                         f"     ·     {round(1/(d.dt*pair.a.freq[1]))} 点窗")
+    sheet.title = name
+    sheet.source = f"A  {d.names[a]}", f"B  {d.names[b]}"
+    sheet.note = pair.formula
+    if pair.operation == "gain":
+        sheet.note += f"     ·     门限 −{pair.floor_db} dB     ·     有效 {pair.valid/pair.values.size:.1%}"
+        if d.kind != AMPLITUDE and pair.valid < pair.values.size:
+            sheet.note += "     ·     灰色低于门限"
+    single = kind == "result"
+    sheet.layout = "single" if single else "triple"
+    labels = ("A", "B", d.pair.operation.currentText().split()[0])
+    frequency = f"频率 ({d.unit})"
+    for i in ((2,) if single else (0, 1, 2)):
+        values = pair.array(i)
+        levels, palette, ylabel = d.pair.scale(pair, i)
+        if d.kind == AMPLITUDE:
+            if i == 2 and pair.operation == "gain":
+                limit = pair.limit or 1.
+                levels = -limit, limit
+            limits = levels[1]*1.1, levels[0]*1.1
+            panel = _curve(labels[i], frequency, ylabel, [Stroke(pair.a.freq, values, (a, b, 0)[i])],
+                           limits)
+            points = pair.singletons() if i == 2 else None
+            if points is not None and len(points):
+                panel.strokes.append(Stroke(pair.a.freq[points], values[points], 0, symbol="dot"))
+            # All plots share the selected frequency interval. The result may
+            # use a signed scale or dB, so don't apply its ordinate to A and B.
+            _use_view(panel, d.spectrum)
+            if (i == 2) != (d.pair.views.checkedId() == 2):
+                panel.bounds = (*panel.bounds[:2], *limits)
+        else:
+            axis, unit = d.spectrum.sample_data[2]
+            label = f"{axis} ({unit})" if unit else axis
+            panel = _heat(labels[i], label, frequency, pair.a.x, pair.a.freq[::-1],
+                          values[::-1], levels, palette, ylabel)
+            if i == 2 and pair.operation == "gain":
+                panel.missing_color = render.GAIN_GAP
+            _use_view(panel, d.spectrum)
+        sheet.panels.append(panel)
+
+
 def _spectrum(d, sheet, axes, kind):
     from .analysis_dialog import AMPLITUDE, TIME_FREQ, FX, FK, BANDS
+    if d.pair.active:
+        return _spectral_pair(d, sheet, kind)
     if d.kind == BANDS or kind == "component":
         return _sections(d, sheet, d.kind == BANDS)
     index = d.source.currentIndex()
@@ -356,20 +407,83 @@ def _correlation(d, sheet, axes, kind):
         sheet.layout = "pair_trace"
 
 
+def _attribute_curve(title, axis, unit, x, y, color, phase):
+    return _curve(title, axis, unit, [Stroke(x, y, color, phase=phase)],
+                  limits=(190., -190.) if phase else None)
+
+
 def _attribute(result, axes, x, y):
     unit = {"envelope": "包络", "phase": "相位 (°)",
             "frequency": "频率 (Hz)" if axes[2] else "频率 (周/点)"}
     palette = {"envelope": "viridis", "phase": "phase", "frequency": "seismic"}
     key = result.kind
     if len(x) == 1:
-        return _curve("", axes[1], unit[key], [Stroke(y, result.values[:, 0], 0)])
+        return _attribute_curve("", axes[1], unit[key], y, result.values[:, 0], 0, key == "phase")
     return _heat("", axes[0], axes[1], x, y, result.values,
-                 result.levels, palette[key], unit[key], integer_x=True, integer_y=not axes[2])
+                 result.levels, palette[key], unit[key], integer_x=True, integer_y=not axes[2],
+                 missing_color=render.GATED_COLOR)
+
+
+def _field_comparison(d, sheet, axes, kind):
+    p = d.wavefield
+    pair = p.comparison
+    if pair is None or not d.result_current():
+        raise ValueError("请等待两份数据的完整对比结果。")
+    a, b = d.pair.indices
+    sheet.source = f"A  {d.names[a]}", f"B  {d.names[b]}"
+    sheet.layout = "single" if kind == "result" else "triple"
+    sheet.note = "差值 B − A"
+    labels = ("A", "B", "B − A")
+    if p.attributes:
+        attr = pair.delta
+        unit = {"envelope": "包络", "phase": "相位 (°)",
+                "frequency": "频率 (Hz)" if axes[2] else "频率 (周/点)"}[attr.kind]
+        if pair.phase:
+            sheet.note = "最短相位差 B − A（±180°）"
+        if attr.kind != "envelope":
+            sheet.note += f"     ·     逐道门限 {attr.floor:.0%}"
+        if np.isnan(attr.values).any():
+            sheet.note += "     ·     " + ("无效采样留空" if len(p.x) == 1 else "灰色为无效采样")
+    else:
+        xlabel = (f"p ({p.p_unit})", f"边缘时差 Δt ({p.t_unit})", p.velocity_label + " (m/s)")[p.radon]
+        sheet.note = "带符号叠加振幅 B − A"
+        if p.reference:
+            sheet.footer += f"     ·     参考 Δt {p.reference[1]*1000:g} ms，Δx {p.reference[0]:g} m，仅看形态"
+        if p.radon:
+            sheet.footer += f"     ·     顶点{p.axis}号 {p.apex.value():g}"
+            if p.radon == 2 and p.delay_ms:
+                sheet.footer += f"    ·    起点 {p.result.origin_samples*(p.dt_ms or 1):g} ms"
+    for i in ((2,) if kind == "result" else (0, 1, 2)):
+        levels, palette = p.comparison_scale(i)
+        values = pair.values(i)
+        if p.attributes and len(p.x) == 1:
+            panel = _attribute_curve(labels[i], axes[1], unit, p.y, values[:, 0], (a, b, 0)[i], pair.phase)
+            # Channel images become time curves. Only transfer the time zoom.
+            lo, hi = p.plot.vb.viewRange()[1]
+            left, right = max(panel.bounds[0], lo), min(panel.bounds[1], hi)
+            if left < right:
+                panel.bounds = left, right, *panel.bounds[2:]
+        else:
+            if p.attributes:
+                panel = _heat(labels[i], axes[0], axes[1], p.x, p.y, values, levels, palette,
+                              unit, integer_x=True, integer_y=not axes[2], missing_color=render.GATED_COLOR)
+            else:
+                panel = _heat(labels[i], xlabel, f"τ ({p.t_unit})", p.x, p.y, values,
+                              levels, palette, "振幅")
+            _use_view(panel, p.plot)
+        sheet.panels.append(panel)
+    if p.attributes and len(p.x) == 1 and kind != "result":
+        first, second = sheet.panels[:2]
+        bounds = first.bounds
+        first.bounds = second.bounds = (*bounds[:2], max(bounds[2], second.bounds[2]),
+                                         min(bounds[3], second.bounds[3]))
 
 
 def _field(d, sheet, axes, kind):
     p = d.wavefield
     sheet.title = p.name
+    if d.pair.field_active:
+        return _field_comparison(d, sheet, axes, kind)
     if p.paired:
         _correlation(d, sheet, axes, kind)
         return
@@ -408,6 +522,8 @@ def _field(d, sheet, axes, kind):
             sheet.footer += f"     ·     参考 Δt {p.reference[1]*1000:g} ms，Δx {p.reference[0]:g} m，仅看形态"
         if p.radon:
             sheet.footer += f"     ·     顶点{p.axis}号 {p.apex.value():g}"
+            if p.radon == 2 and p.delay_ms:
+                sheet.footer += f"    ·    起点 {p.result.origin_samples*(p.dt_ms or 1):g} ms"
     if result.values is not None:
         _use_view(result, p.plot)
     if marked:
@@ -480,11 +596,26 @@ def _diagnostic(d, sheet, axes, kind):
 
 def snapshot(d, kind):
     """Capture GUI state once. Workers receive only arrays, values and volume references."""
-    from .analysis_dialog import DIFFERENCE, MEASURE, REGION, WAVEFIELD, DIAGNOSTIC
+    from .analysis_dialog import DIFFERENCE, MEASURE, REGION, WAVEFIELD, DIAGNOSTIC, ZERO_OFFSET
     sheet = Sheet("", "", "")
     complete = None
     if d.page == DIFFERENCE:
         _difference(d, sheet, kind)
+    elif d.page == ZERO_OFFSET:
+        p = d.zero_offset
+        sheet.title = "零偏移距剖面"
+        sheet.source = d.source_names[d.source.currentIndex()]
+        sheet.footer = (f"{p.path.description}     ·     {p.path.assumption}"
+                        f"     ·     有效 {p.valid.sum()} / {d.vol.ns} 炮")
+        settings = d.host._display_settings()
+        agc = settings.agc_window_for("shot")
+        values = partial(display_face, p.volume, "shot", 0, max_side=3200, agc_window=agc)
+        dy = d.vol.dt*1000 if d._time_known() else 1.
+        sheet.panels.append(Panel("", "炮号 S", "时间 (ms)" if d._time_known() else "采样点",
+                                  (-.5, d.vol.ns-.5, -.5*dy, (d.vol.nt-.5)*dy),
+                                  values, tuple(d.host._clim), settings.cmap,
+                                  "AGC" if agc is not None else "振幅", integer_x=True,
+                                  integer_y=not d._time_known()))
     else:
         sheet.source = d.source_names[d.source.currentIndex()]
         sheet.footer, axes = _metadata(d.vol, d.mode, d._drawn, None if d.page == MEASURE else d.selection)

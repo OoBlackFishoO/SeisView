@@ -4,6 +4,7 @@ import math
 from PySide6 import QtCore, QtWidgets
 
 from . import style
+from .motion import TabMarker
 from .montage import LAYOUTS
 from .volume import shared_clim, face_shape, can_render_face
 
@@ -63,6 +64,7 @@ class ExportNav(QtWidgets.QWidget):
             line.addStretch()
             self.stack.addWidget(page)
         self.group.idClicked.connect(lambda i: self._select(self.keys[i][self.last[i]]))
+        self.group.marker = TabMarker(self.group, pill=True)
         sep = QtWidgets.QFrame()
         sep.setFixedSize(1, 20)
         sep.setStyleSheet(f"background:{style.LINE_HI}")
@@ -276,7 +278,7 @@ class ShotSheet(QtWidgets.QWidget):
             btn.setObjectName("Ghost")
             btn.setAutoDefault(False)
             btn.setFixedWidth(30)
-            btn.clicked.connect(lambda _, step=step: self.common.stepBy(step))
+            btn.clicked.connect(lambda checked=False, step=step: self.common.stepBy(step))
             line.addWidget(btn)
             if step < 0:
                 line.addWidget(self.track, 1)
@@ -689,6 +691,17 @@ class DataReceipt(QtWidgets.QFrame):
         self.note.setObjectName("Hint")
         layout.addWidget(self.note)
 
+    def show_geometry(self, d):
+        keep = d.geometry_mode() == "original"
+        note = "保留原文件道序及每道的 240 字节道头。" if keep else "原始道头不会复制。"
+        if keep and d.fmt() == "su":
+            note += "SU 不含 SEG-Y 文本头和二进制头。"
+        if keep:
+            info = d._vol.meta
+            count = d._vol.ns * d._vol.nr - info.get("missing", 0)
+            self.info.setText(f"共 {count} 道　·　按原始道序写入")
+        self.note.setText(f"{d.geometry_choice.currentText()}　·　{note}样点写为 IEEE float32。")
+
     def update_plan(self, d):
         self.heading.setText(("SEG-Y" if d.fmt() == "sgy" else d.fmt().upper()) + " 写入预览")
         indices = range(d.entry_count()) if d.dataset_scope() == "all" else (d._active,)
@@ -710,10 +723,13 @@ class DataReceipt(QtWidgets.QFrame):
         index = entry["pos"].get(axis, 0)
         if d.content() == "slices" and not d.current_only():
             index = d.slice_range()[0]
-        self.note.setText("按所选道头参数生成规则网格。原文件中的其他道头字段不会复制。"
-                          if d.fmt() in ("sgy", "su") else
-                          "保留原始采样值和缺道标记，不写入采样间隔、道间距或显示设置。")
+        if d.fmt() in ("sgy", "su"):
+            self.show_geometry(d)
+        else:
+            self.note.setText("保留原始采样值和缺道标记，不写入采样间隔、道间距或显示设置。")
         vol = entry["vol"]
+        if vol.complex_data is not None:
+            self.note.setText("矩阵转换保留完整复数。SEG-Y 和 SU 无法保留虚部，请选择矩阵格式。")
         # Typing a filename or changing a format does not change the sample.
         key = (i, axis, index)
         if self._sample_key == key:
@@ -724,6 +740,10 @@ class DataReceipt(QtWidgets.QFrame):
             self.samples.setRowCount(0)
             return
         sample = vol.slice_view(axis, index)[:10, :4]
+        if vol.complex_data is not None:
+            data = vol.complex_data
+            sample = (data[index].T if axis == "shot" else data[:, index].T if axis == "recv"
+                      else data[:, :, index])[:10, :4]
         name = {"shot": "共炮点", "recv": "共检波点", "time": "时间切片"}[axis]
         self.sample_title.setText(f"原值节选     ·     {i+1} · {entry['display_name']}    ·    {name} {index}")
         self.samples.setRowCount(sample.shape[0])
@@ -743,7 +763,7 @@ class DataFormats(QtWidgets.QWidget):
         "npy": ("NPY", "NumPy 单数组，适合直接读取"),
         "npz": ("NPZ", "NumPy 容器，按变量名读取"),
         "mat": ("MAT", "MATLAB 矩阵，用于后续计算"),
-        "sgy": ("SEG-Y", "地震数据交换，生成规则道头"),
+        "sgy": ("SEG-Y", "地震数据交换，可保留或重建道头"),
         "su": ("SU", "Seismic Unix 道集"),
     }
 

@@ -14,6 +14,7 @@ import numpy as np
 from PySide6 import QtCore, QtTest, QtWidgets
 from shiboken6 import isValid
 
+from golden_utils import wait_until
 from seisview import main_window as mw
 
 
@@ -263,7 +264,9 @@ class GuiRegressionTest(unittest.TestCase):
     def test_hover_hud_floats_in_image_corner(self):
         """坐标读数是浮在图像右下角的 HUD：不进标题行、不越界、不拦鼠标、离开即收。"""
         self.win._solo("slice")
-        QtTest.QTest.qWait(260)
+        wait_until(lambda: not self.win._layout_animating() and not self.win._window_anim_running(),
+                   timeout=2000, message="切换到剖面时布局动画没有结束")
+        self.app.processEvents()
         panel = self.win.panels[0]
         self.assertIs(panel.hover.parent(), panel.view)      # 挂在图上而不是标题行
         self.assertFalse(panel.header.isAncestorOf(panel.hover))
@@ -290,6 +293,15 @@ class GuiRegressionTest(unittest.TestCase):
 
         panel.view.hover_left.emit()
         QtTest.QTest.qWait(30)
+        self.assertFalse(panel.hover.isVisible())
+        self.assertEqual(panel.hover.text(), "—")
+
+        # 缩放后原来的像素坐标已经失效，不能把旧读数挂在新的视口上。
+        self.win._on_hover(0, 2, 10)
+        self.assertTrue(panel.hover.isVisible())
+        before = panel.view.size()
+        self.win.resize(self.win.width() + 120, self.win.height() + 60)
+        wait_until(lambda: panel.view.size() != before, timeout=1500)
         self.assertFalse(panel.hover.isVisible())
         self.assertEqual(panel.hover.text(), "—")
 

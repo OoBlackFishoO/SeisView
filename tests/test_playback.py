@@ -76,6 +76,19 @@ class PlaybackTests(unittest.TestCase):
         w._on_active_changed(0)
         self.assertEqual(w._stats, original)
 
+    def test_fast_step_burst_keeps_net_position_when_image_preparation_lags(self):
+        w = self.w
+        w._on_slice_index(5)
+        w._toggle_play()
+        for delta in (1, 1, 1, -1, 1):
+            w._step(delta)
+        self.assertFalse(w._timer.isActive())
+        self.assertEqual(w.playback.requested, 6)
+        self.assertEqual(w.playback.queued, 1)
+        wait_until(lambda: w.playback.requested is None)
+        self.assertEqual([d.pos["shot"] for d in w.datasets], [1]*4)
+        self.assert_images()
+
     def test_zoomed_grid_restores_the_newest_hidden_planes(self):
         w = self.w
         w.section_grid.toggle(0)

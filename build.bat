@@ -16,10 +16,10 @@ if errorlevel 1 (
 )
 
 echo [2/4] 检查 PyInstaller ...
-python -c "import PyInstaller" 2>nul
+python -c "from importlib.metadata import version; from pathlib import Path; import sys; pins=[s.split('==') for s in Path('requirements.build.txt').read_text().splitlines() if '==' in s]; sys.exit(any(version(k)!=v for k,v in pins))" 2>nul
 if errorlevel 1 (
-    echo      未安装，正在安装 ...
-    python -m pip install "pyinstaller>=6" -i https://pypi.tuna.tsinghua.edu.cn/simple
+    echo      正在安装已验证的打包工具 ...
+    python -m pip install -r requirements.build.txt
     if errorlevel 1 (
         echo      安装失败，请检查网络或 Python 环境。
         pause
@@ -29,6 +29,7 @@ if errorlevel 1 (
 
 echo [3/4] 生成图标 ...
 python make_icon.py
+if errorlevel 1 exit /b 1
 
 echo [4/4] 开始打包（第一次会慢一些，几分钟）...
 python -m PyInstaller seisview.spec --noconfirm --clean

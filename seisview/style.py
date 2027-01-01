@@ -315,7 +315,46 @@ QLabel#Version, QPushButton#Version {{
     border-radius: 4px;
 }}
 QLabel#SourceName {{ font-size: 13px; font-weight: 600; color: {TEXT}; }}
-QLabel#Welcome {{ color: {TEXT}; font-size: 23px; font-weight: 600; }}
+QLabel#Welcome {{ color: {TEXT}; font-size: 26px; font-weight: 600; letter-spacing: 1px; }}
+QLabel#FileFormat {{
+    color: {TEXT_DIM}; background: {CARD}; font: 600 12px "{MONO_FONT}";
+    padding: 3px 7px; border-radius: 4px;
+}}
+QPushButton#FinderButton {{
+    background: {CARD}; border: 1px solid {LINE}; border-radius: 6px; padding: 0;
+}}
+QPushButton#FinderButton:hover, QPushButton#FinderButton:focus {{
+    background: {BTN_HOVER}; border-color: {LINE_HI};
+}}
+QPushButton#FinderButton:pressed {{ background: {BTN_PRESSED}; border-color: {ACCENT}; }}
+QFrame#ToolFinder {{
+    color: {TEXT}; background: {PANEL}; border: 1px solid {LINE_HI};
+}}
+QFrame#ToolGuide {{
+    background: {CARD}; border: none; border-radius: 7px;
+}}
+QLabel#GuideNote, QLabel#GuideStep {{
+    background: transparent; color: {TEXT}; font-size: 13px; padding: 0;
+}}
+QLabel#GuideStep {{ color: {ACCENT}; font-weight: 600; }}
+QLineEdit#FinderQuery {{
+    background: transparent; border: none; font-size: 16px; padding: 3px 6px;
+    min-height: 30px; max-height: 30px;
+    color: {TEXT}; selection-background-color: {ACCENT_DIM}; selection-color: {ON_ACCENT};
+}}
+QListWidget#FinderResults, QListWidget#FinderResults QWidget {{
+    background: {PANEL}; border: none; outline: 0;
+}}
+QPushButton#FinderClose, QPushButton#FinderFilter {{
+    padding: 4px 10px; background: transparent; color: {TEXT_DIM};
+    border: 1px solid transparent; border-radius: 5px; min-height: 18px;
+}}
+QPushButton#FinderClose {{
+    padding: 2px 8px; border-color: {LINE_HI}; font-size: 12px;
+}}
+QPushButton#FinderClose:hover, QPushButton#FinderFilter:hover {{ background: {CARD}; color: {TEXT}; }}
+QPushButton#FinderFilter:checked {{ background: {ACCENT_DIM}; color: {ON_ACCENT}; }}
+QPushButton#FinderFilter:focus, QPushButton#FinderClose:focus {{ border-color: {ACCENT}; }}
 QToolTip {{
     background-color: {CARD};
     color: {TEXT};
@@ -367,10 +406,27 @@ QFrame#TaskTabs QPushButton {{
     padding: {4 if compact else 5}px 13px; color: {TEXT_DIM}; background: transparent;
 }}
 QFrame#TaskTabs QPushButton:hover {{ color: {TEXT}; background: {PANEL}; }}
-QFrame#TaskTabs QPushButton:checked {{ background: {ACCENT}; color: {BG}; font-weight: 600; }}
+QFrame#TaskTabs QPushButton:checked {{ background: transparent; color: {TEXT}; font-weight: 600; }}
 QFrame#TaskTabs QPushButton:focus {{ border-color: {LINE_HI}; }}
 QFrame#TaskTabs QPushButton:pressed {{ background: {ACCENT_DIM}; color: {ON_ACCENT}; }}
 QDialog#AnalysisWindow {{background: {BG};}}
+QScrollArea#GatherFields, QScrollArea#GatherFields > QWidget,
+QScrollArea#GatherFields > QWidget > QWidget {{background: {PANEL}; border: none;}}
+QStackedWidget#GeometryFields, QStackedWidget#GeometryFields > QWidget {{background: transparent;}}
+QFrame#SpectrumReadout, QStackedWidget#FieldReading, QFrame#DifferenceDetails {{
+    background: {CARD}; border-radius: 5px;
+}}
+QLabel#AnalysisSummary {{color:{ACCENT}; font-size:13px;}}
+QLabel#BandMessage {{background:{PANEL}; color:{TEXT_DIM};}}
+QLabel#AnalysisWarning {{color:{WARN};}}
+QToolButton#AnalysisExport {{
+    background:{ACCENT}; color:{BG}; border:none; border-radius:5px;
+    padding:8px 30px 8px 14px; font-weight:600;
+}}
+QToolButton#AnalysisExport:hover {{background:{QtGui.QColor(ACCENT).lighter(108).name()};}}
+QToolButton#AnalysisExport:disabled {{background:{CARD}; color:{TEXT_MUTE};}}
+QToolButton#AnalysisExport::menu-button {{width:21px; border-left:1px solid {BG};}}
+QToolButton#AnalysisExport::menu-button:hover {{background:{ACCENT_DIM};}}
 QFrame#AnalysisInspector {{
     background: {PANEL}; border: 1px solid {LINE_HI}; border-radius: 7px;
 }}
@@ -422,7 +478,7 @@ QPushButton#AnalysisTab {{
 QPushButton#AnalysisTab:hover {{background: {CARD}; color: {TEXT};}}
 QPushButton#AnalysisTab:focus {{border-color: {LINE_HI};}}
 QPushButton#AnalysisTab:checked {{
-    color: {ACCENT}; border-bottom-color: {ACCENT}; font-weight: 600;
+    color: {ACCENT}; font-weight: 600;
 }}
 QPushButton#AnalysisOption {{
     color: {TEXT_DIM}; background: transparent; border: 1px solid transparent;
@@ -498,11 +554,16 @@ QToolButton#OpenStart, QToolButton#OpenFile {{
     padding: 3px 29px 3px 9px;
 }}
 QToolButton#OpenStart {{
-    background: {ACCENT_DIM};
+    background: {ACCENT};
+    color: {BG};
+    padding-left: 35px;
+    font-size: 14px;
     border-color: {ACCENT};
+    border-radius: 7px;
     font-weight: 600;
 }}
-QToolButton#OpenFile:hover, QToolButton#OpenStart:hover {{
+QToolButton#OpenStart:hover {{ background: {PRIMARY_HOVER}; color: {ON_ACCENT}; }}
+QToolButton#OpenFile:hover {{
     background: {BTN_HOVER};
     border-color: {ACCENT};
 }}
@@ -572,9 +633,10 @@ QPushButton#Primary {{
 QPushButton#Primary:hover {{
     background-color: {PRIMARY_HOVER};
 }}
+QWidget#SamplePage {{ background: transparent; }}
 QPushButton#SampleButton {{
-    background: {PANEL};
-    border: 1px solid {LINE_HI};
+    background: {CARD};
+    border: 1px solid {LINE};
     border-radius: 8px;
     padding: 0;
     min-width: 144px;
@@ -706,6 +768,11 @@ QToolButton#CapsuleBtn {{
 }}
 QToolButton#CapsuleBtn:hover {{
     background: {CARD};
+}}
+QToolButton#CapsuleBtn:focus, QToolButton#CapsuleBtn:pressed {{
+    background: {CARD};
+    border: 1px solid {ACCENT};
+    padding: 0;
 }}
 /* 胶囊上的分隔线与「分屏」按钮 */
 QFrame#CapsuleSep {{
@@ -984,7 +1051,13 @@ def apply_theme(app, key: str = DEFAULT_THEME) -> str:
     会按本地记下的偏好再调一次 :func:`set_theme`。
     """
     app.setStyle(_WorkspaceStyle("Fusion"))
-    app.setFont(QtGui.QFont(UI_FONT, 9))
+    font = QtGui.QFont(UI_FONT, 9)
+    if app.platformName() == "windows":
+        # The workbench uses cached frames while moving panels. Grayscale
+        # antialiasing keeps small labels free of RGB fringes in those frames.
+        font.setStyleStrategy(QtGui.QFont.PreferAntialias | QtGui.QFont.NoSubpixelAntialias)
+        font.setHintingPreference(QtGui.QFont.PreferNoHinting)
+    app.setFont(font)
     return set_theme(key, app)
 
 

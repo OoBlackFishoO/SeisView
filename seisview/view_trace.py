@@ -8,6 +8,20 @@ from PySide6 import QtCore, QtWidgets
 from . import style, view2d
 
 
+class _TraceTimeAxis(pg.AxisItem):
+    """Keep the unit on the tick itself when there is no room for a title."""
+
+    compact = False
+    known = True
+
+    def tickStrings(self, values, scale, spacing):
+        result = super().tickStrings(values, scale, spacing)
+        if not self.compact:
+            return result
+        suffix = "s" if self.known else "点"
+        return [text + suffix if text else "" for text in result]
+
+
 class TraceView(QtWidgets.QWidget):
     """单道波形绘图区：**横轴时间、纵轴振幅**。
 
@@ -26,12 +40,14 @@ class TraceView(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        self.plot = pg.PlotWidget(background=style.GL_BG, enableMenu=False)
+        self.time_axis = _TraceTimeAxis("bottom")
+        self.plot = pg.PlotWidget(background=style.GL_BG, enableMenu=False,
+                                  axisItems={"bottom": self.time_axis})
         self.plot.hideButtons()
         self.fit_button = view2d.FitButton(self.plot, self.reset_view, automatic=True)
         self.plot.scene().sigMouseClicked.connect(self._click)
         self.plot.showGrid(x=True, y=True, alpha=0.14)
-        self.plot.setMinimumHeight(70)
+        self.plot.setMinimumHeight(1)
         vb = self.plot.getViewBox()
         vb.setDefaultPadding(0.02)
         self.plot.setLabel("bottom", "时间 T (s)", color=style.TEXT_DIM)
@@ -42,6 +58,11 @@ class TraceView(QtWidgets.QWidget):
                 axis.setTextPen(pg.mkPen(style.TEXT_DIM))
                 axis.setPen(pg.mkPen(style.TEXT_DIM))
                 axis.enableAutoSIPrefix(False)
+                # Replaying fine translucent grid lines can cost more than all
+                # four curves. Leave the labelled ticks and one minor level,
+                # and reuse the raster until a range, font or geometry changes.
+                axis.setStyle(maxTickLevel=1)
+                axis.setCacheMode(QtWidgets.QGraphicsItem.DeviceCoordinateCache)
             except Exception:                        # pragma: no cover
                 pass
         # 振幅 0 基准线：横轴是时间，所以这条线是**水平**的
@@ -53,6 +74,21 @@ class TraceView(QtWidgets.QWidget):
         # 论文图另有自己的图例（view2d.build_*_figure），不受这里影响。
         self._curves: list[pg.PlotDataItem] = []
         lay.addWidget(self.plot)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().height() < 85
+        if self.time_axis.compact != compact:
+            self.time_axis.compact = compact
+            self.time_axis.showLabel(not compact)
+            self.time_axis.setStyle(tickTextOffset=1 if compact else 2,
+                                    maxTickLevel=0 if compact else 1)
+            self.plot.getAxis("left").showLabel(not compact)
+
+    def set_time_axis(self, known):
+        self.time_axis.known = known
+        self.plot.setLabel("bottom", "时间 T (s)" if known else "采样点 T", color=style.TEXT_DIM)
+        self.time_axis.showLabel(not self.time_axis.compact)
 
     def _click(self, ev):
         if ev.double() and ev.button() == QtCore.Qt.LeftButton:
@@ -83,8 +119,9 @@ class TraceView(QtWidgets.QWidget):
         """换主题：画布底、坐标轴、零基准线重刷（屏上没有图例）。"""
         self.fit_button.restyle()
         self.plot.setBackground(style.GL_BG)
-        self.plot.setLabel("bottom", "时间 T (s)", color=style.TEXT_DIM)
+        self.set_time_axis(self.time_axis.known)
         self.plot.setLabel("left", "振幅", color=style.TEXT_DIM)
+        self.plot.getAxis("left").showLabel(not self.time_axis.compact)
         for side in ("bottom", "left"):
             try:
                 axis = self.plot.getAxis(side)

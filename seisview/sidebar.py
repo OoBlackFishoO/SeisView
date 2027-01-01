@@ -12,6 +12,7 @@ from .models import MAX_DATASETS
 from .layout_config import KEY_PAIR, PANEL_ORDER
 from .volume import SLICE_LABELS
 from .preferences import PreferencesDialog
+from .tool_catalog import SECTION_TOOLS
 from .widgets import FoldCard, SegmentedControl, THREE_KEYS
 
 _PERSIST_UI = not os.environ.get("SEISVIEW_NO_PERSIST")
@@ -284,9 +285,14 @@ class SidebarController:
         # 之后再滚 —— 否则此刻范围还是 0，怎么设都被夹在顶端，"贴顶"根本没发生。
         if not was_closed:
             QtCore.QTimer.singleShot(
-                FoldCard.ANIM_MS + 20 if grew and not style.reduce_motion else 0,
+                FoldCard.ANIM_MS + 20 if grew and not style.reduce_motion else 0, card,
                 lambda c=card, t=token: self._jump_to_card(c, t))
-        QtCore.QTimer.singleShot(700, self.host._clear_active_group)
+
+        def finish_highlight() -> None:
+            if token == self._jump_token:
+                self.host._clear_active_group()
+
+        QtCore.QTimer.singleShot(700, self.host, finish_highlight)
         self.host.status.notify(f"已跳到「{self.host.GROUP_TITLES[key]}」设置。")
 
     def _jump_to_card(self, card: QtWidgets.QWidget, token: int) -> None:
@@ -299,15 +305,9 @@ class SidebarController:
                 self._scroll_to_card(card)
 
         _beat()
-        QtCore.QTimer.singleShot(60, _beat)
-
-        def _last() -> None:
-            if token != self._jump_token:
-                return
-            _beat()
-            # guard 按时间自然过期：过早清零会让更晚的 _keep_anchor 把滚动拉回去
-
-        QtCore.QTimer.singleShot(160, _last)
+        # 绑定到卡片，窗口销毁时取消待执行的滚动及锚点恢复。
+        QtCore.QTimer.singleShot(60, card, _beat)
+        QtCore.QTimer.singleShot(160, card, _beat)
 
     def _schedule_scroll_to_card(self, card: QtWidgets.QWidget, delay: int = 0) -> None:
         """滚动到某张卡片贴顶：分两拍做。
@@ -317,8 +317,8 @@ class SidebarController:
         """
         def _do() -> None:
             self.host._scroll_to_card(card)
-            QtCore.QTimer.singleShot(0, lambda: self.host._scroll_to_card(card))
-        QtCore.QTimer.singleShot(max(0, int(delay)), _do)
+            QtCore.QTimer.singleShot(0, card, lambda: self.host._scroll_to_card(card))
+        QtCore.QTimer.singleShot(max(0, int(delay)), card, _do)
 
     def _clear_active_group(self) -> None:
         if self.host._active_group is None:
@@ -441,7 +441,7 @@ class SidebarController:
             bar.setValue(max(0, target))
 
         # 展开动画结束后布局才算最终高度，再下一轮事件循环滚动范围才更新
-        QtCore.QTimer.singleShot(0 if style.reduce_motion else FoldCard.ANIM_MS + 15, _keep_anchor)
+        QtCore.QTimer.singleShot(0 if style.reduce_motion else FoldCard.ANIM_MS + 15, card, _keep_anchor)
 
     def _update_group_summaries(self) -> None:
         """给每张卡片的收起态写一行摘要：不展开也知道里面是什么值。
@@ -642,6 +642,7 @@ class SidebarController:
         """
         self.host._sync_rail()
         self.host.btn_prefs.setIcon(QtGui.QIcon(icons.gear(18, style.TEXT_DIM)))
+        self.host.btn_start.setIcon(QtGui.QIcon(icons.tool("open", 18, style.BG)))
         self.host.btn_reset.setIcon(QtGui.QIcon(icons.reset_view(18, style.TEXT_DIM)))
         self.host._sync_panel_chips()
         for lab in self.host.findChildren(QtWidgets.QLabel, "GrabHandle"):
@@ -657,10 +658,19 @@ class SidebarController:
             seg.restyle()
         for panel in self.host.panels:
             panel.restyle()
+        self.host.tools.restyle_transport()
         self.host.trace_view.restyle()
         self.host._sync_trace_legend(force=True)
         if self.host.view3d is not None:
             self.host.view3d.restyle()
+        if self.host._analysis is not None:
+            self.host._analysis.restyle()
+        # A system theme change can also arrive while a processing dialog
+        # is open from the welcome screen, with no analysis window at all.
+        for key in SECTION_TOOLS:
+            dialog = getattr(self.host, f"_{key}_window", None)
+            if dialog is not None:
+                dialog.restyle()
         # 切片图是按当时的底色烘进 RGBA 的，缓存作废重画一遍
         if self.host.datasets:
             self.host.tools.sync_source()
@@ -756,7 +766,10 @@ class SidebarController:
                     chrome, duration, on_done=_finished)
                 self.host._save_ui_state()
                 return
-            if abs(new_win - old_win) > 1:
+            # Even when a one-pixel step needs no window animation, land exactly
+            # on the endpoint. A quick reversal otherwise loses that pixel on
+            # each fold, and the next fold takes the smaller width as its origin.
+            if new_win != old_win:
                 self.host._resize_keeping_anchor(int(new_win), self.host.height())
             right_w = max(1, self.host.width() - new_left - chrome)
             actual_delta = self.host.width() - old_win
